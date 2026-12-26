@@ -158,6 +158,7 @@ def test_tracker_and_upload(monkeypatch):
     qb.add(dict(url=torrents.torrent_url("rel_demo"), tag="test"))
     qb.ensure_tracker("hash")
     assert b"application/x-bittorrent" in calls[0].content
+    assert b'name="stopped"\r\n\r\nfalse' in calls[0].content
     assert (
         calls[2].url.path.endswith("addTrackers")
         and b"tracker.anibt.net" in calls[2].content
@@ -195,3 +196,31 @@ def test_tracker_seeder_tie_and_outage(monkeypatch):
     monkeypatch.setattr(httpx, "post", fail)
     torrents.stats(from_rows)
     assert "seeders" not in from_rows[0]
+
+
+def test_preview_qb_read_only(engine, monkeypatch):
+    monkeypatch.setenv("QB_URL", "http://localhost")
+    monkeypatch.delenv("QB_USER", raising=False)
+    monkeypatch.setattr(app, "qb_checked", None)
+    monkeypatch.setattr(app, "qb_report", None)
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("version"):
+            return httpx.Response(200, text="v5.3.2")
+        return httpx.Response(
+            200,
+            json=[
+                dict(name="private title", state="downloading"),
+                dict(name="other", state="stoppedUP"),
+            ],
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client)
+    state = app.command("state", {})
+    assert b"private title" not in state.body and b'"downloading":1' in state.body
+    assert app.downloader_status()["total"] == 2
+    assert calls == [("GET", "/api/v2/app/version"), ("GET", "/api/v2/torrents/info")]
+    assert not engine.state["live"]

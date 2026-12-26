@@ -4,6 +4,7 @@ import os
 import shutil
 import socket
 import subprocess
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -50,6 +51,12 @@ def guard():
 
 def directory(show):
     folder = ROOT / show.title / f"Season {show.season}"
+    if show.automatic:
+        name = unicodedata.normalize("NFKC", show.title)
+        if not name.startswith(".") and not any(c in name for c in "/\\"):
+            canonical = ROOT / name / f"Season {show.season:02}"
+            if canonical.exists() or not folder.exists():
+                folder = canonical
     if folder.resolve() != folder:
         raise ValueError("拒绝符号链接")
     return folder
@@ -163,9 +170,9 @@ def identity(path):
 
 
 class QB:
-    def __init__(self):
+    def __init__(self, timeout=15):
         self.url = os.environ["QB_URL"].rstrip("/") + "/api/v2/"
-        self.client = httpx.Client(timeout=15)
+        self.client = httpx.Client(timeout=timeout, trust_env=False)
         if os.getenv("QB_USER"):
             if (
                 self.client.post(
@@ -184,11 +191,31 @@ class QB:
     def tasks(self):
         return self.client.get(self.url + "torrents/info").raise_for_status().json()
 
+    def status(self):
+        version = (
+            self.client.get(self.url + "app/version").raise_for_status().text.strip()
+        )
+        if not version.removeprefix("v").replace(".", "").isdigit():
+            raise ValueError("无法识别 qBittorrent 版本")
+        tasks = self.tasks()
+        if not isinstance(tasks, list):
+            raise ValueError("无法读取下载任务")
+        return dict(
+            connected=True,
+            version=version,
+            total=len(tasks),
+            downloading=sum(
+                item["state"] in ("downloading", "forcedDL") for item in tasks
+            ),
+        )
+
     def add(self, j):
         data = {
             "savepath": REMOTE + "/" + j["tag"],
             "tags": j["tag"],
             "autoTMM": "false",
+            "stopped": "false",
+            "paused": "false",
         }
         files = None
         torrent = None

@@ -101,7 +101,8 @@ class Show(Subscription):
         )
 
     def target(self, n):
-        return f"{self.name} S{self.season:02}E{n:02}"
+        tag = f" [bangumiid={self.bgm}]" if self.automatic and self.bgm > 0 else ""
+        return f"{self.name} S{self.season:02}E{n:02}{tag}"
 
 
 def pattern(p):

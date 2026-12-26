@@ -288,3 +288,16 @@ def test_auto_delivery(env):
     folder = io.directory(s)
     assert (folder / (s.target(1) + ".mkv")).is_file()
     assert "字幕" in (folder / "Subs" / (s.target(1) + ".chs.srt")).read_text()
+
+
+def test_automatic_intake_identity_and_legacy_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(io, "ROOT", tmp_path)
+    s = Show(title="作品！", automatic=True, bgm=123, feeds=[dict(url=URL)])
+    assert s.target(14) == "作品！ S01E14 [bangumiid=123]"
+    canonical = tmp_path / "作品!" / "Season 01"
+    assert io.directory(s) == canonical
+    legacy = tmp_path / s.title / "Season 1"
+    legacy.mkdir(parents=True)
+    assert io.directory(s) == legacy
+    canonical.mkdir(parents=True)
+    assert io.directory(s) == canonical

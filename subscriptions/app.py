@@ -5,9 +5,10 @@ import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from uuid import uuid4
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
@@ -23,6 +24,31 @@ st = engine.state
 PREVIEW = os.getenv("PREVIEW") == "1"
 if PREVIEW and st["live"]:
     raise RuntimeError("不可使用生产状态作为验收副本")
+
+
+qb_lock = Lock()
+qb_report = None
+qb_checked = None
+
+
+def downloader_status():
+    # Keep qB task details and credentials out of the shared client response.
+    global qb_report, qb_checked
+    if not os.getenv("QB_URL"):
+        return None
+    with qb_lock:
+        if qb_checked is not None and time.monotonic() - qb_checked < 10:
+            return qb_report
+        try:
+            qb = QB(timeout=2)
+            try:
+                qb_report = qb.status()
+            finally:
+                qb.client.close()
+        except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError):
+            qb_report = {"connected": False}
+        qb_checked = time.monotonic()
+        return qb_report
 
 
 @asynccontextmanager
@@ -163,6 +189,8 @@ def command(action, b):
             return {"count": len(incoming), "plan": plan}
         if not b.get("stopped"):
             raise ValueError("请先停用原调度器")
+    if action == "state":
+        downloader = downloader_status()
     with engine.lock:
         shows = st["shows"]
         if action == "state":
@@ -171,6 +199,7 @@ def command(action, b):
                     **st,
                     "items": summaries(st),
                     "anibt": engine.personal.status,
+                    "downloader": downloader,
                     "kinds": kinds(),
                     "preview": PREVIEW,
                     "inventory": {},
