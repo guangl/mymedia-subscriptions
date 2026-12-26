@@ -36,7 +36,7 @@ class Unavailable(Exception):
     pass
 
 
-def _read(origin, path, deadline, referer=None):
+def read_html(origin, path, deadline, referer=None):
     # Only locally constructed paths, including the opaque ID from _DB_DETAIL.
     if (
         origin not in (_DB, _BUS)
@@ -80,7 +80,12 @@ def _read(origin, path, deadline, referer=None):
     if _BLOCKED.search(html):
         _retry_at[origin] = monotonic() + 60
         raise Unavailable
-    return Page(html, bus=origin == _BUS)
+    return html
+
+
+def _read(origin, path, deadline, referer=None):
+    html = read_html(origin, path, deadline, referer)
+    return Page(html, bus=origin == _BUS) if html is not None else None
 
 
 def _same(value, code):

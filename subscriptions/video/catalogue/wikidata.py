@@ -6,13 +6,15 @@ from time import monotonic
 
 from .request import get
 
+__all__ = ["FILM_FILTER", "LANGUAGES", "claims", "film_metadata", "movies"]
+
 # Keep the film classes in sync with MyMedia's metadata collector.
 _FILMS = ("Q11424", "Q20650540", "Q202866", "Q93204", "Q506240", "Q24862", "Q24869")
-_FILTER = "|".join(f"P31={value}" for value in _FILMS)
-_LANGUAGES = ("zh-cn", "zh-hans", "zh", "en", "ja")
+FILM_FILTER = "|".join(f"P31={value}" for value in _FILMS)
+LANGUAGES = ("zh-cn", "zh-hans", "zh", "en", "ja")
 
 
-def _claims(item: dict, prop: str):
+def claims(item: dict, prop: str):
     for claim in item["claims"].get(prop, []):
         if claim.get("rank") != "deprecated":
             value = claim["mainsnak"].get("datavalue", {}).get("value")
@@ -20,20 +22,20 @@ def _claims(item: dict, prop: str):
                 yield value
 
 
-def _film(item: dict) -> dict | None:
-    if not any(kind.get("id") in _FILMS for kind in _claims(item, "P31")):
+def film_metadata(item: dict) -> dict | None:
+    if not any(kind.get("id") in _FILMS for kind in claims(item, "P31")):
         return None
     labels = item.get("labels", {})
-    names = (labels.get(lang, {}).get("value") for lang in _LANGUAGES)
+    names = (labels.get(lang, {}).get("value") for lang in LANGUAGES)
     original = next(
-        (v["text"] for v in _claims(item, "P1476") if v.get("text")),
+        (v["text"] for v in claims(item, "P1476") if v.get("text")),
         labels.get("en", {}).get("value"),
     )
     title = next((name for name in names if name), original)
     # Ignore imprecise decades and later home-video releases.
     years = (
         int(match[1])
-        for v in _claims(item, "P577")
+        for v in claims(item, "P577")
         if v.get("precision", 0) >= 9
         and (match := re.match(r"\+([0-9]{4})-", v.get("time", "")))
         and 1870 <= int(match[1]) <= 2199
@@ -52,7 +54,7 @@ def _search(query: str, window: int):
         format="json",
         action="query",
         list="search",
-        srsearch=f'"{query}" haswbstatement:{_FILTER}',
+        srsearch=f'"{query}" haswbstatement:{FILM_FILTER}',
         srnamespace=0,
         srprop="",
         srlimit=8,
@@ -69,12 +71,12 @@ def _search(query: str, window: int):
         action="wbgetentities",
         ids="|".join(ids),
         props="labels|claims",
-        languages="|".join(_LANGUAGES),
+        languages="|".join(LANGUAGES),
     )["entities"]
     rows = []
     for qid in ids:
         item = entries.get(qid, {})
-        if item.get("id") == qid and "claims" in item and (row := _film(item)):
+        if item.get("id") == qid and "claims" in item and (row := film_metadata(item)):
             rows.append(dict(ref=f"wikidata:{qid}", **row))
     return rows
 

@@ -1,0 +1,256 @@
+"""Look up performers only on private catalogues. Never mix their IDs or images."""
+
+import re
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from time import monotonic
+from unicodedata import normalize
+from urllib.parse import quote, urlencode
+
+import httpx
+
+from ..video import av, library
+from ..video.av import sources
+from ..video.av.pages import Page
+
+_ID = r"[A-Za-z0-9_-]{1,64}"
+_REF = re.compile(rf"(javdb|javbus):({_ID})")
+_ORIGIN = {"javdb": "https://javdb.com", "javbus": "https://www.javbus.com"}
+_PREFIX = {"javdb": "/actors/", "javbus": "/star/"}
+_ERROR = "私密人物来源暂不可用或需验证"
+_FAILURE = (sources.Unavailable, httpx.HTTPError, OSError, ValueError)
+_PAGES = 3
+_MAX_TITLES = 48
+_VOID = set(
+    "area base br col embed hr img input link meta param source track wbr".split()
+)
+_UNRELATED = set(
+    "related related-videos recommendation recommendations recommended suggestions".split()
+)
+_FEMALE = {"actor-female", "icon-female", "fa-venus", "female"}
+_MALE = {"actor-male", "icon-male", "fa-mars", "male"}
+
+
+def _guard(kind, role):
+    if kind != "av" or role != "actress" or not library.private_enabled():
+        raise ValueError("未开启私密人物订阅")
+
+
+def _name(value):
+    if not isinstance(value, str) or len(value) > 96:
+        return ""
+    text = " ".join(normalize("NFKC", value).split())
+    if not text.isprintable() or re.search(r"[<>/\\:?#&=]", text):
+        return ""
+    return text if any(c.isalpha() for c in text) else ""
+
+
+@dataclass
+class _Actor:
+    identifier: str
+    title: str | None
+    classes: set = field(default_factory=set)
+    parts: list[str] = field(default_factory=list)
+
+
+class _Profiles(HTMLParser):
+    """Only accept performer links, never arbitrary search text or artwork."""
+
+    def __init__(self, html, site):
+        super().__init__()
+        self.site = site
+        self.stack = []
+        self.actor = None
+        self.names = {}
+        self.identities = set()
+        self.next_links = set()
+        self.empty = False
+        self.cards = set()
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if len(self.stack) >= 128:
+            raise sources.Unavailable
+        attrs = dict(attrs)
+        classes = set((attrs.get("class") or "").split())
+        classes.add(attrs.get("id"))
+        skip = bool(
+            self.stack
+            and self.stack[-1][1]
+            or tag in {"script", "style", "template", "aside", "footer", "noscript"}
+            or classes & _UNRELATED
+        )
+        in_list = ("movie-list" if self.site == "javdb" else "waterfall") in classes
+        if self.stack:
+            in_list |= self.stack[-1][2]
+        if tag not in _VOID:
+            self.stack.append((tag, skip, in_list))
+        if skip:
+            return
+        href = attrs.get("href") or ""
+        rel = (attrs.get("rel") or "").split()
+        if tag == "link" and "canonical" in rel:
+            self.identities.add(href)
+        if tag == "meta" and attrs.get("property") == "og:url":
+            self.identities.add(attrs.get("content") or "")
+        if (
+            tag in {"link", "a"}
+            and ("next" in rel or classes & {"next", "pagination-next"})
+            and href
+        ):
+            self.next_links.add(href)
+        if classes & {"empty-message", "alert-warning"}:
+            self.empty = True
+        if tag == "a":
+            if in_list and ("box" if self.site == "javdb" else "movie-box") in classes:
+                self.cards.add(href)
+            path = href.removeprefix(_ORIGIN[self.site])
+            match = re.fullmatch(
+                _PREFIX[self.site] + rf"({_ID})/?(?:\?locale=zh)?", path
+            )
+            self.actor = _Actor(match[1], attrs.get("title")) if match else None
+        if self.actor:
+            self.actor.classes.update(classes)
+            if tag == "img" and not self.actor.title:
+                self.actor.title = attrs.get("title") or attrs.get("alt")
+
+    def handle_data(self, data):
+        if self.actor and self.stack and not self.stack[-1][1]:
+            self.actor.parts.append(data)
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
+        if tag != "a" or not self.actor:
+            return
+        actor, self.actor = self.actor, None
+        if actor.classes & _MALE or not (
+            actor.classes & _FEMALE
+            or self.site == "javbus"
+            and "avatar-box" in actor.classes
+        ):
+            return
+        name = _name("".join(actor.parts)) or _name(actor.title)
+        if name and len(self.names) < 100:
+            if self.names.setdefault(actor.identifier, name) != name:
+                self.names[actor.identifier] = ""
+
+
+def _read(site, path, deadline):
+    html = sources.read_html(_ORIGIN[site], path, deadline)
+    if not html:
+        raise sources.Unavailable
+    return _Profiles(html, site), html
+
+
+def search(kind, role, q):
+    _guard(kind, role)
+    query = _name(q)
+    if not query:
+        raise ValueError("请输入有效的女优姓名")
+    paths = {
+        "javdb": "/search?" + urlencode(dict(q=query, f="actor", locale="zh")),
+        "javbus": "/search/" + quote(query, safe=""),
+    }
+    deadline = monotonic() + 20
+    empty = False
+    for site, path in paths.items():
+        try:
+            page, _ = _read(site, path, deadline)
+        except _FAILURE:
+            continue
+        empty |= page.empty
+        rows = [
+            dict(ref=site + ":" + key, name=name, hint="")
+            for key, name in page.names.items()
+            if name and query.casefold() in name.casefold()
+        ]
+        if rows:
+            return rows[:30]
+    if empty:
+        return []
+    raise ValueError(_ERROR)
+
+
+def _codes(html, site, cards):
+    # Reuse the number parser from individual subscriptions. Reject conflicting
+    # identifiers for the same detail URL and ignore dates in JavBus cards.
+    bus = site == "javbus"
+    page = Page(html, bus=bus)
+    entries = {}
+    pattern = rf"/({_ID})/?" if bus else rf"/v/({_ID})/?(?:[?#].*)?"
+    for text, href in page.cards:
+        if href not in cards:
+            continue
+        path = href.removeprefix(_ORIGIN[site])
+        if not (match := re.fullmatch(pattern, path)):
+            continue
+        try:
+            code = av.normalize(text)
+            if bus and av.normalize(match[1]) != code:
+                continue
+        except ValueError:
+            continue
+        if entries.setdefault(match[1], code) != code:
+            entries[match[1]] = ""
+    return [code for code in entries.values() if code]
+
+
+def _path(site, profile, page):
+    if site == "javbus":
+        return profile if page == 1 else f"{profile}/{page}"
+    return profile + ("?locale=zh" if page == 1 else f"?page={page}&locale=zh")
+
+
+def credits(kind, role, ref):
+    _guard(kind, role)
+    if not isinstance(ref, str) or not (match := _REF.fullmatch(ref)):
+        raise ValueError("无效的私密人物编号")
+    site, key = match.groups()
+    profile = _PREFIX[site] + key
+    deadline = monotonic() + 32
+    rows = {}
+    try:
+        for number in range(1, _PAGES + 1):
+            path = _path(site, profile, number)
+            page, html = _read(site, path, deadline)
+            # No redirects are allowed. An actor catalogue must identify itself
+            # as this profile on every page, including its pagination links.
+            owners = {
+                url.removeprefix(_ORIGIN[site]).split("?")[0].rstrip("/")
+                for url in page.identities
+            }
+            if (
+                not page.cards
+                or not owners
+                or not owners <= {profile, path.split("?")[0]}
+            ):
+                raise sources.Unavailable
+            codes = _codes(html, site, page.cards)
+            if not codes:
+                raise sources.Unavailable
+            for code in codes:
+                rows[code] = dict(kind="av", ref="av:" + code, title=code)
+            if not page.next_links or number == _PAGES or len(rows) >= _MAX_TITLES:
+                break
+            target = _path(site, profile, number + 1)
+            # Reconstruct the URL, never request any href from the page.
+            allowed = {target}
+            if site == "javdb":
+                for query in (
+                    f"?page={number + 1}",
+                    f"?locale=zh&page={number + 1}",
+                    f"?page={number + 1}&locale=zh",
+                ):
+                    allowed.update({query, profile + query})
+            if any(
+                url.removeprefix(_ORIGIN[site]) not in allowed
+                for url in page.next_links
+            ):
+                raise sources.Unavailable
+    except _FAILURE:
+        raise ValueError(_ERROR) from None
+    return list(rows.values())[:_MAX_TITLES]

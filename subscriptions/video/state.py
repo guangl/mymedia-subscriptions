@@ -1,5 +1,6 @@
 """Keep private delivery data and internal indexer details off the wire."""
 
+from ..people.rules import visible
 from .library import private_enabled
 
 MOUNT_ERROR = "私密媒体库不可用，请检查独立挂载、标记和剩余空间"
@@ -22,7 +23,9 @@ def public_state(st, *, compact=False):
     hidden = set()
     if not private_enabled():
         hidden = {key for key, sub in st["shows"].items() if sub["kind"] == "av"}
-    result = dict(st, inventory={})
+    result = dict(
+        st, inventory={}, people=visible(st.get("people", {}), private_enabled())
+    )
     for name in ("shows", "status"):
         result[name] = {k: v for k, v in st[name].items() if k not in hidden}
     for key, info in result["status"].items():
@@ -43,7 +46,8 @@ def public_state(st, *, compact=False):
         # Keep all show fields for Web backup. Only the in-process summary
         # needs status. Never serialize the per-release decisions in this view.
         result = {
-            k: result[k] for k in ("live", "interval", "events", "shows", "status")
+            k: result[k]
+            for k in ("live", "interval", "events", "shows", "status", "people")
         }
     jobs = {}
     for tag, job in st["jobs"].items():

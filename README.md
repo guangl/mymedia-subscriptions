@@ -32,6 +32,27 @@
 
 私密订阅禁用外部封面和通知。管理权限由整个服务共享，管理列表和导出备份中仍含番号，下载器也能看到任务。只允许可信设备访问。请限制状态文件、备份、暂存目录和媒体目录的读取权限。
 
+### 人物订阅
+
+在片屿「添加订阅」中选择电影的导演或演员、电视剧的演员，或私密库中 AV 番号的女优。先搜索姓名，通过来源编号和作品消歧，再选择已有作品单独订阅，或点「订阅新作」。首次确认会记下当前片单。后续出现的新条目会变成普通电影、剧集分季或番号订阅。来源补录和片单变化也可能让旧作首次出现。
+
+- 电影通过 Wikidata 核对导演和演职员声明。电视剧通过 TVmaze 确认单季主演或有明确季号的客串，不推测多季主演的出演范围。配置 `TMDB_API_KEY` 后使用 TMDB 检索新人物，按导演职位和演员表区分身份，按演出记录核实季号。已保存的人物固定使用原来的来源编号。
+- 私密人物检索会把姓名发到 JavDB，必要时再查 JavBus。选定后仅检查原站的对应人物页。关闭私密库会停止检查和隐藏私密人物，保留服务器状态。私密姓名和订阅记录仅应在可信网络、受保护的状态文件中管理。
+- 每次返回最多 48 项。Wikidata 取最近创建的电影条目，TMDB 电影按上映日期筛选，电视剧最多核实最近 10 条演出记录或剧目，私密来源最多查 3 页。来源失败保留上次记录。调度按检查间隔每轮处理最早到期的一条。单个人物可随时手动检查，验收副本会新增作品订阅，但不会下载。
+- 多个角色、人物或已有订阅命中同一作品和季时不会重复创建。手动删除作品后，现有人物规则会记住这次取消。暂停或取消人物订阅不影响已添加的作品。Web 导出备份只包含作品，请另外备份 `STATE` 文件以保留人物规则和已检查记录。
+
+片屿网关需转发 `POST /api/subscriptions/people` 到服务的 `POST /api/people`。完整与精简状态都有 `people` 数组，不返回内部已检查记录。请求示例如下，编号仅用于演示。
+
+| 操作 | 请求体 |
+| --- | --- |
+| 搜索人物 | `{"op":"search","kind":"movie","role":"director","q":"示例"}` |
+| 查看作品 | `{"op":"works","kind":"movie","role":"director","ref":"tmdb:123"}` |
+| 订阅新作 | `{"op":"follow","kind":"movie","role":"director","ref":"tmdb:123","name":"示例"}` |
+| 暂停或恢复 | `{"op":"toggle","key":"人物订阅编号","enabled":false}` |
+| 手动检查或取消 | `{"op":"refresh","key":"人物订阅编号"}` 或 `{"op":"unfollow","key":"人物订阅编号"}` |
+
+其他可用组合有 `movie/actor`、`series/actor` 和 `av/actress`。作品列表可直接交给原来的 `save` 操作逐一订阅。
+
 ### 可选目录
 
 基本配置继续使用 `compose.yaml`。电影、电视剧可在宿主机配置 `MOVIE_LIBRARY` 和 `SERIES_LIBRARY`，叠加 `compose.video.yaml` 后分别挂载到 `/movies` 和 `/series`。此文件同时需要两个目录。只需要一种时可在自己的 Compose 中添加对应的挂载和变量。私密库采用独立的 `AV_LIBRARY` 和 `compose.private.yaml`，容器内路径是 `/private/.private-video`。直接运行 Python 时，私密目录名也需为 `.private-video`。
@@ -52,6 +73,7 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 - subscriptions/model.py 定义通用订阅字段和番剧规则、ANI-RSS 导入、正则、偏移及版本排序。
 - subscriptions/summary.py 统一生成作品、媒体类型、进度、更新时间与状态。历史任务按订阅编号一次分组。
+- [人物订阅](subscriptions/people/)的 service.py 管理检查和新增作品，rules.py 负责身份与去重，public.py 和 private.py 分别接入公开与私密来源。测试见 [调度与并发](tests/test_people_service.py)、[身份与状态](tests/test_people_rules.py)、[公开来源](tests/test_people_public.py)及[私密来源](tests/test_people_private.py)。
 - subscriptions/management.py 负责新建、重复检查、备份恢复和模拟检查。
 - subscriptions/video/model.py 定义作品身份与文件名。catalogue/ 提供片名和分集信息，resources.py 管理普通影视索引，av/ 管理私密来源。
 - subscriptions/video/service.py 协调每轮核对，library.py 管理挂载和目录盘点，matching.py 同时校验候选和实际文件，state.py 管理客户端可见的任务字段和提示。

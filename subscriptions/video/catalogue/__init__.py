@@ -7,7 +7,7 @@ from .request import get, tmdb_key
 from .seasons import check_season, season_info
 from .wikidata import movies
 
-__all__ = ["label", "search", "season_info"]
+__all__ = ["clean_text", "label", "release_year", "search", "season_info"]
 
 
 def _source(kind: str) -> str:
@@ -22,7 +22,7 @@ def label(kind: str) -> str:
     return SOURCES[_source(kind)]
 
 
-def _year(value) -> int:
+def release_year(value) -> int:
     match = isinstance(value, str) and re.match(r"([0-9]{4})(?:-|$)", value)
     return int(match[1]) if match and 1870 <= int(match[1]) <= 2199 else 0
 
@@ -39,7 +39,7 @@ def _tmdb(kind, q):
             title=item.get(key) or item.get("original_" + key),
             originalTitle=item.get("original_" + key),
             image=f"https://image.tmdb.org/t/p/w342{item.get('poster_path') or ''}",
-            year=_year(item.get("release_date" if movie else "first_air_date")),
+            year=release_year(item.get("release_date" if movie else "first_air_date")),
         )
 
 
@@ -52,11 +52,11 @@ def _tvmaze(q):
             ref=f"tvmaze:{show['id']}",
             title=show.get("name"),
             image=(show.get("image") or {}).get("medium"),
-            year=_year(show.get("premiered")),
+            year=release_year(show.get("premiered")),
         )
 
 
-def _clean(value) -> str:
+def clean_text(value) -> str:
     return (
         " ".join(value.split())
         if isinstance(value, str) and "\x00" not in value
@@ -70,7 +70,7 @@ def search(kind: str, q: str, season: int = 1) -> list[dict]:
         check_season(season)
     if not isinstance(q, str) or len(q) > 120 or "\x00" in q:
         raise ValueError("请输入不超过 120 个字符的片名")
-    q = _clean(q)
+    q = clean_text(q)
     if not q:
         return []
     try:
@@ -82,7 +82,7 @@ def search(kind: str, q: str, season: int = 1) -> list[dict]:
             candidates = movies(q)
         result = {}
         for item in candidates:
-            title = _clean(item.get("title"))
+            title = clean_text(item.get("title"))
             ref = item["ref"]
             if (
                 not title
@@ -94,7 +94,7 @@ def search(kind: str, q: str, season: int = 1) -> list[dict]:
             result[ref] = dict(
                 kind=kind,
                 title=title,
-                originalTitle=_clean(item.get("originalTitle")) or title,
+                originalTitle=clean_text(item.get("originalTitle")) or title,
                 ref=ref,
                 source=SOURCES[source],
                 season=season if kind == "series" else 1,
