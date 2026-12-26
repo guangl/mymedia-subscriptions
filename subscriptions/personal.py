@@ -72,7 +72,7 @@ def read_feed(params):
 
 
 def managed(show):
-    return any(f["url"] == ENDPOINT for f in show["feeds"])
+    return any(f["url"] == ENDPOINT for f in show.get("feeds", []))
 
 
 class Personal:
@@ -173,7 +173,8 @@ class Personal:
                     except ValueError:
                         continue
                     if any(
-                        (x["title"], x["season"]) == (title, show.season)
+                        x.get("kind") == "anime"
+                        and (x["title"], x["season"]) == (title, show.season)
                         for x in shows.values()
                     ):
                         continue

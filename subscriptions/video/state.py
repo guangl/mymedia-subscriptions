@@ -1,0 +1,118 @@
+"""Keep private delivery data and internal indexer details off the wire."""
+
+from .library import private_enabled
+
+MOUNT_ERROR = "私密媒体库不可用，请检查独立挂载、标记和剩余空间"
+SUBMIT_ERROR = "私密任务提交失败，请检查下载器"
+DELIVERY_ERROR = "私密任务未能完成，请核对下载状态、文件名和目录"
+SOURCE_ERRORS = frozenset(
+    (
+        "JavDB 暂不可用或需验证",
+        "JavBus 暂不可用或需验证",
+        MOUNT_ERROR,
+        "未启用私密媒体库",
+    )
+)
+
+
+JOB_FIELDS = ("key", "tag", "at", "progress", "state", "error", "speed")
+
+
+def public_state(st, *, compact=False):
+    hidden = set()
+    if not private_enabled():
+        hidden = {key for key, sub in st["shows"].items() if sub["kind"] == "av"}
+    result = dict(st, inventory={})
+    for name in ("shows", "status"):
+        result[name] = {k: v for k, v in st[name].items() if k not in hidden}
+    for key, info in result["status"].items():
+        if result["shows"].get(key, {}).get("kind") == "av":
+            errors = [
+                e if e in SOURCE_ERRORS else "无法检查私密订阅"
+                for e in info.get("errors", [])
+            ]
+            result["status"][key] = dict(info, errors=errors, decisions=[])
+    if not compact:
+        result["seen"] = {k: v for k, v in st["seen"].items() if k not in hidden}
+        result["history"] = {
+            k: v
+            for k, v in st["history"].items()
+            if st["shows"].get(k, {}).get("kind") == "anime"
+        }
+    else:
+        # Keep all show fields for Web backup. Only the in-process summary
+        # needs status. Never serialize the per-release decisions in this view.
+        result = {
+            k: result[k] for k in ("live", "interval", "events", "shows", "status")
+        }
+    jobs = {}
+    for tag, job in st["jobs"].items():
+        if job.get("kind") == "av":
+            if job["key"] in hidden or job["key"] not in st["shows"]:
+                continue
+            job = {k: job[k] for k in JOB_FIELDS if k in job}
+            job["title"] = "私密视频"
+            if job.get("error") and job["error"] not in (SUBMIT_ERROR, DELIVERY_ERROR):
+                job["error"] = DELIVERY_ERROR
+        elif compact:
+            job = {k: job[k] for k in (*JOB_FIELDS, "title", "path") if k in job}
+        elif job.get("kind") in ("series", "movie"):
+            job = {k: v for k, v in job.items() if k not in ("url", "hash")}
+        jobs[tag] = job
+    result["jobs"] = jobs
+    return result
+
+
+def hint(kind, info, status, *, preview=False):
+    """Short explanations for the management view. No raw release names or paths."""
+    if status == "已完成":
+        return (
+            "已按本季集数补齐。" if kind == "series" else "已确认入库，自动检查已结束。"
+        )
+    if status == "已暂停":
+        return "恢复订阅后继续检查，已入库文件会保留。"
+    if status == "异常":
+        errors = info.get("errors", [])
+        if not errors:
+            return "请在下载任务中检查失败原因。"
+        if kind == "av":
+            return (
+                "、".join(e for e in dict.fromkeys(errors) if e in SOURCE_ERRORS)
+                or "无法检查私密订阅，请稍后重试。"
+            )
+        if "无法核实该季已播集数，稍后再试" in errors:
+            return "暂时无法核实已播集数，已暂停本次匹配。"
+        if any("Prowlarr" in e or "Torrents.csv" in e for e in errors):
+            return "无法访问资源索引，请检查来源配置或稍后重试。"
+        return "请检查媒体库的挂载、标记文件和剩余空间。"
+    if status == "下载中":
+        return "请在下载任务中查看进度。"
+    if not info.get("at"):
+        return "使用「模拟检查」查看匹配结果。" if preview else "等待调度检查。"
+    if preview:
+        matches = info.get("matches", [])
+        if matches:
+            return (
+                f"模拟匹配到 {len(matches)} 集，未提交下载。"
+                if kind == "series"
+                else "模拟匹配成功，未提交下载。"
+            )
+    if kind == "series":
+        aired = len(info.get("aired", []))
+        gaps = info.get("gaps", [])
+        if not aired:
+            return "暂无确认已播的集数。"
+        if gaps:
+            numbers = "、".join(map(str, gaps[:6]))
+            missing = (
+                f"第 {numbers} 集"
+                if len(gaps) <= 6
+                else f"第 {numbers} 等 {len(gaps)} 集"
+            )
+            return f"已播 {aired} 集，待补{missing}"
+        return f"已跟上当前播出进度，共 {aired} 集。"
+    if preview:
+        return "本次模拟未找到符合条件的资源。"
+    if info.get("selected"):
+        return "已匹配资源，等待提交下载。"
+    return "尚未找到符合条件的资源，将按设置的间隔继续检查。"

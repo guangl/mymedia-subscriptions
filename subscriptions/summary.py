@@ -2,9 +2,12 @@
 
 import re
 
+from .video.state import hint
+
 TYPES = {
     "anime": "番剧",
     "movie": "电影",
+    "av": "AV 番号",
     "series": "电视剧",
     "novel": "小说",
     "comic": "漫画",
@@ -15,10 +18,10 @@ TYPES = {
 def progress(kind, sub, info):
     if "progressLabel" in info:
         return info["progressLabel"]
-    if kind == "movie":
+    if kind in ("movie", "av"):
         return "已入库" if info.get("available") else "等待入库"
     if "have" not in info:
-        return "—"
+        return "等待检查" if kind == "series" else "—"
     count = len(info["have"])
     total = sub.get("total")
     unit = {
@@ -31,17 +34,27 @@ def progress(kind, sub, info):
     return (f"{count} / {total}" if total else f"已入库 {count}") + " " + unit
 
 
-def summaries(state):
+def display_title(sub):
+    if sub["kind"] == "series":
+        return f"{sub['title']} · 第 {sub['season']} 季"
+    if sub["kind"] == "movie" and sub.get("year"):
+        return f"{sub['title']} ({sub['year']})"
+    return re.sub(
+        r"(?<=\S)(?:\s*[（(]\d{4}[）)]|\s*\[tmdbid=\d+\])+$", "", sub["title"]
+    )
+
+
+def summaries(state, *, preview=False):
     rows = []
+    active = {}
+    for job in state["jobs"].values():
+        if job["state"] not in ("取消", "完成"):
+            active.setdefault(job["key"], []).append(job)
     for key, sub in state["shows"].items():
         kind = sub["kind"]
         info = state["status"].get(key, {})
         errors = info.get("errors", [])
-        jobs = [
-            j
-            for j in state["jobs"].values()
-            if j["key"] == key and j["state"] not in ("取消", "完成")
-        ]
+        jobs = active.get(key, [])
         if errors or any(j["state"] == "异常" for j in jobs):
             status = "异常"
         elif jobs:
@@ -59,11 +72,7 @@ def summaries(state):
                 id=key,
                 kind=kind,
                 typeName=TYPES[kind],
-                title=re.sub(
-                    r"(?<=\S)(?:\s*[（(]\d{4}[）)]|\s*\[tmdbid=\d+\])+$",
-                    "",
-                    sub["title"],
-                ),
+                title=display_title(sub),
                 image=sub.get("image", ""),
                 progress=progress(kind, sub, info),
                 updated=sub.get("updated", 0),
@@ -71,4 +80,6 @@ def summaries(state):
                 enabled=sub["enabled"],
             )
         )
+        if kind in ("movie", "series", "av"):
+            rows[-1]["hint"] = hint(kind, info, status, preview=preview)
     return sorted(rows, key=lambda x: (not x["enabled"], -x["updated"], x["title"]))

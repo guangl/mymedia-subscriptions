@@ -8,10 +8,14 @@ from uuid import uuid4
 
 import httpx
 
-from . import anibt, mikan, personal, torrents
+from . import anibt, mikan, personal, torrents, transfers
 from .io import QB, REMOTE, directory, fetch, guard, install
 from .model import Show, inventory, parse, select
 from .providers import BGM, feed
+from .video import library
+from .video import service as video
+from .video.model import Video, parse_show
+from .video.state import DELIVERY_ERROR, MOUNT_ERROR, SUBMIT_ERROR
 
 
 def error(e):
@@ -38,6 +42,9 @@ class Engine:
     def __init__(self, path):
         self.file = Path(path)
         self.file.parent.mkdir(exist_ok=True, parents=True)
+        # Writers acquire the operation lock before the state lock. The latter
+        # protects mutable dictionaries, never a downloader call or video copy.
+        self.operations = threading.Lock()
         self.lock = threading.RLock()
         self.state = (
             json.loads(self.file.read_text()) if self.file.exists() else initial()
@@ -57,7 +64,11 @@ class Engine:
 
     def log(self, key, msg, notify=False):
         st = self.state
-        title = st["shows"].get(key, {}).get("title", "系统")
+        sub = st["shows"].get(key, {})
+        if sub.get("kind") == "av":
+            # Even exception messages or paths can contain an identifier.
+            return
+        title = sub.get("title", "系统")
         text = f"{title} · {msg}"
         now = int(time.time())
         if (
@@ -229,7 +240,9 @@ class Engine:
                     }
                 )
                 if any(
-                    v["title"] == new.title and v["season"] == new.season
+                    v.get("kind") == "anime"
+                    and v["title"] == new.title
+                    and v["season"] == new.season
                     for v in st["shows"].values()
                 ):
                     continue
@@ -237,9 +250,58 @@ class Engine:
                 self.log(key, f"已续订 S{new.season}", True)
                 break
 
-    def scan(self, key, qb, remaining):
+    def review_video(self, key, show, scan, *, preview=False, refresh=False):
+        with self.lock:
+            info = self.state["status"].get(key, {}).copy()
+            history = self.state["history"].get(key, {}).copy()
+            busy = self.busy(key)
+        return video.review(
+            show, info, history, busy, scan, preview=preview, refresh=refresh
+        )
+
+    def scan_video(self, key, show, qb, remaining, scan):
         st = self.state
-        s = Show(**st["shows"][key])
+        try:
+            guard(show)
+            result = self.review_video(key, show, scan)
+            have = {}
+            if not result.errors and result.picks and remaining:
+                # Check the mount again after network I/O, before taking the
+                # state lock. A disconnected disk must never look like an empty library.
+                guard(show)
+                have = library.inventory(show, scan.libraries)
+        except (OSError, ValueError) as exc:
+            with self.lock:
+                if st["shows"].get(key) == show.model_dump() and st["live"]:
+                    info = st["status"].setdefault(key, {})
+                    info.update(
+                        at=time.time(),
+                        errors=[MOUNT_ERROR if show.kind == "av" else error(exc)],
+                    )
+            return remaining
+        with self.lock:
+            entry = st["shows"].get(key)
+            if not st["live"] or not show.enabled or entry != show.model_dump():
+                return remaining
+            entry["total"] = show.total = result.total
+            busy = self.busy(key)
+            info = result.status(show, busy)
+            st["status"][key] = info
+            if video.finish(entry, info, busy):
+                self.log(key, "已入库", True)
+                return remaining
+            if result.errors or not result.picks or not remaining:
+                return remaining
+        return self.submit(key, show, qb, remaining, result.picks, have)
+
+    def scan(self, key, qb, remaining, scan=None):
+        st = self.state
+        with self.lock:
+            if key not in st["shows"]:
+                return remaining
+            s = parse_show(st["shows"][key])
+        if isinstance(s, Video):
+            return self.scan_video(key, s, qb, remaining, scan or video.Scan())
         try:
             self.metadata(key, s)
         except Exception as e:
@@ -306,99 +368,91 @@ class Engine:
                 st["shows"][key]["enabled"] = False
                 self.log(key, "已完结", True)
                 return remaining
-            for n, r in sorted(picks.items()):
-                if remaining <= 0:
-                    break
-                if (
-                    n in self.busy(key)
-                    or n in inventory(directory(s), s.season)
-                    and not s.upgrade
-                ):
-                    continue
-                if any(
-                    j["url"] == r["url"] and j["state"] not in ("完成", "取消")
-                    for j in st["jobs"].values()
-                ):
-                    continue
-                tag = "af-" + uuid4().hex
-                job = dict(
-                    **r, key=key, tag=tag, state="提交中", at=time.time(), progress=0
-                )
-                st["jobs"][tag] = job
-                self.save()
+            current = inventory(directory(s), s.season) if picks and remaining else {}
+        return self.submit(key, s, qb, remaining, picks, current)
+
+    def submit(self, key, s, qb, remaining, picks, have):
+        st = self.state
+        for n, release in sorted(picks.items()):
+            if remaining <= 0:
+                break
+            with self.operations:
+                with self.lock:
+                    if not st["live"] or st["shows"].get(key) != s.model_dump():
+                        break
+                    job = transfers.reserve(self, key, s, n, release, have)
+                    if job is None:
+                        continue
                 remaining -= 1
                 try:
                     qb.add(job)
-                    job["state"] = "等待下载器"
-                    self.log(key, f"E{n} 已提交", True)
                 except Exception as e:
-                    job.update(state="异常", error=error(e))
-                    self.log(key, f"E{n} 提交异常 " + error(e), True)
-                self.save()
-            return remaining
+                    with self.lock:
+                        job.update(
+                            state="异常",
+                            error=SUBMIT_ERROR if s.kind == "av" else error(e),
+                        )
+                        self.log(key, f"E{n} 提交异常 " + error(e), True)
+                        self.save()
+                else:
+                    with self.lock:
+                        job["state"] = "等待下载器"
+                        self.log(key, f"E{n} 已提交", True)
+                        self.save()
+        return remaining
 
     def sync(self, qb, tasks):
-        st = self.state
-        for j in list(st["jobs"].values()):
-            with self.lock:
-                if not st["live"]:
-                    return
-                if j["state"] in ("完成", "取消", "异常"):
-                    continue
-                key = j["key"]
+        by_tag = {}
+        for task in tasks:
+            for tag in task.get("tags", "").split(", "):
+                by_tag.setdefault(tag, task)
+        with self.lock:
+            tags = list(self.state["jobs"])
+        for tag in tags:
+            # State readers remain live while ffprobe, cross-volume copies and
+            # tracker I/O run. A conflicting write waits for just this job.
+            with self.operations:
+                with self.lock:
+                    if not self.state["live"]:
+                        return
+                    job = self.state["jobs"].get(tag)
+                    if not job or job["state"] in ("完成", "取消", "异常"):
+                        continue
                 try:
-                    task = next(
-                        (t for t in tasks if j["tag"] in t["tags"].split(", ")), None
-                    )
-                    if task is None:
-                        if time.time() - j["at"] > 180:
-                            raise ValueError("未找到对应任务，请检查重复种子或下载器")
-                        continue
-                    if task["save_path"].rstrip("/") != REMOTE + "/" + j["tag"]:
-                        raise ValueError("保存路径不符")
-                    j.update(
-                        progress=task["progress"],
-                        speed=task.get("dlspeed", 0),
-                        eta=task.get("eta", 0),
-                        hash=task["hash"],
-                        state=task["state"],
-                    )
-                    if task["state"] in ("error", "missingFiles"):
-                        raise ValueError("下载器报告错误")
-                    if task["progress"] < 1:
-                        if torrents.release_id(j.get("url", "")) and not j.get(
-                            "trackerChecked"
-                        ):
-                            try:
-                                qb.ensure_tracker(task["hash"])
-                            except Exception:
-                                self.log(key, "AniBT Tracker 核对失败，保留原下载任务")
-                            j["trackerChecked"] = True
-                        if (
-                            time.time() - max(task.get("last_activity", 0), j["at"])
-                            > 86400
-                        ):
-                            self.log(key, f"E{j['n']} 下载停滞", True)
-                        continue
-                    if task["state"] not in (
-                        "uploading",
-                        "stalledUP",
-                        "pausedUP",
-                        "stoppedUP",
-                        "forcedUP",
-                        "queuedUP",
-                    ):
-                        continue
-                    hist = st["history"].setdefault(key, {})
-                    num = str(j["n"])
-                    hist[num] = install(Show(**st["shows"][key]), j, hist.get(num))
-                    st["shows"][key]["updated"] = time.time()
-                    j.update(state="完成", path=hist[num]["path"])
-                    self.log(key, "E" + num + " 已入库", True)
-                except Exception as e:
-                    j.update(state="异常", error=error(e))
-                    self.log(key, f"E{j['n']} " + error(e), True)
-                self.save()
+                    self.sync_task(qb, job, by_tag.get(tag))
+                except Exception as exc:
+                    with self.lock:
+                        job.update(
+                            state="异常",
+                            error=DELIVERY_ERROR
+                            if job.get("kind") == "av"
+                            else error(exc),
+                        )
+                        self.log(job["key"], f"E{job['n']} " + error(exc), True)
+                        self.save()
+
+    def sync_task(self, qb, job, task):
+        key = job["key"]
+        with self.lock:
+            action = transfers.advance(self, job, task, REMOTE)
+            if action is None:
+                return
+            if action == "install":
+                show = parse_show(self.state["shows"][key])
+                previous = self.state["history"].get(key, {}).get(str(job["n"]))
+        if action == "tracker":
+            try:
+                qb.ensure_tracker(job["hash"])
+            except Exception:
+                with self.lock:
+                    self.log(key, "AniBT Tracker 核对失败，保留原下载任务")
+            with self.lock:
+                job["trackerChecked"] = True
+            return
+        receipt = install(show, job, previous)
+        with self.lock:
+            transfers.complete(self, show, job, receipt)
+            self.save()
 
     def cycle(self):
         st = self.state
@@ -412,6 +466,7 @@ class Engine:
             remaining = max(
                 0, 5 - sum(j["at"] > time.time() - 900 for j in st["jobs"].values())
             )
+            scan = video.Scan()
             for key in list(st["shows"]):
                 if not st["live"]:
                     break
@@ -422,7 +477,7 @@ class Engine:
                 ):
                     continue
                 try:
-                    remaining = self.scan(key, qb, remaining)
+                    remaining = self.scan(key, qb, remaining, scan)
                 except Exception as e:
                     with self.lock:
                         self.log(key, error(e), True)

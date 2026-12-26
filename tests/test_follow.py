@@ -1,8 +1,8 @@
 import subprocess
 import time
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from subscriptions import app, io
 from subscriptions.engine import Engine
@@ -152,15 +152,20 @@ def test_restart_upgrade_rollback(env):
     assert io.identity(dest) == old and env.state["shows"]["x"]["locked"] == [1]
 
 
-def test_api(env):
-    client = TestClient(app.app)
-    assert client.post("/api/state", json={}).status_code == 401
-    client.headers["Authorization"] = "Bearer 0123456789abcdef"
-    assert not client.post("/api/state", json={}).json()["live"]
-    assert (
-        client.post("/api/save", json={"show": show().model_dump()}).status_code == 400
-    )
-    assert client.post("/api/toggle", json={"keys": ["x"], "enabled": False}).is_success
+@pytest.mark.anyio
+async def test_api(env):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app.app), base_url="http://testserver"
+    ) as client:
+        assert (await client.post("/api/state", json={})).status_code == 401
+        client.headers["Authorization"] = "Bearer 0123456789abcdef"
+        assert not (await client.post("/api/state", json={})).json()["live"]
+        assert (
+            await client.post("/api/save", json={"show": show().model_dump()})
+        ).status_code == 400
+        assert (
+            await client.post("/api/toggle", json={"keys": ["x"], "enabled": False})
+        ).is_success
     assert not Engine(env.file).state["shows"]["x"]["enabled"]
 
 
@@ -190,7 +195,7 @@ def test_discovery_requires_an_explicit_supported_type(env):
     with pytest.raises(ValueError, match="请选择媒体类型"):
         app.command("discover", {"q": "作品"})
     with pytest.raises(ValueError, match="暂不支持"):
-        app.command("discover", {"kind": "movie", "q": "作品"})
+        app.command("discover", {"kind": "music", "q": "作品"})
 
 
 def test_one_tap(env):

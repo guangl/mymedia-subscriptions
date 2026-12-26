@@ -1,0 +1,11 @@
+# Configure separately. Only expose the dedicated private intake directory.
+services:
+  media-subscriptions:
+    environment:
+      AV_LIBRARY: /private/.private-video
+    volumes:
+      - type: bind
+        source: ${AV_LIBRARY:?}
+        target: /private/.private-video
+        bind:
+          create_host_path: false

@@ -9,6 +9,8 @@ from .calendar_feed import Calendar, china_now
 from .io import fetch
 from .localization import localize
 from .model import MediaKind
+from .video import service as video
+from .video.model import KINDS
 
 BGM = "https://api.bgm.tv/"
 
@@ -110,10 +112,12 @@ SEARCH = {MediaKind.ANIME: anime_search}
 
 
 def kinds():
-    return [k.value for k in SEARCH]
+    return [k.value for k in SEARCH] + video.kinds()
 
 
 def discover(kind, q, season=None):
+    if kind in KINDS:
+        return video.discover(kind, q, season)
     if kind not in SEARCH:
         raise ValueError("暂不支持该媒体类型")
     if season is not None and not q:

@@ -6,7 +6,7 @@
 
 打开 [片屿订阅](http://127.0.0.1:18879/subscriptions)。如已停止，双击本目录的「打开验收版.command」。验收使用独立片屿进程和本机订阅副本，不连接生产数据库。仅允许管理副本和读取资源，调度线程、下载器和整理入口均关闭。其他依赖生产媒体库的片屿页面没有数据。模拟检查会请求真实 RSS，搜索优先请求 AniBT 公开接口，服务异常时回退到 Bangumi。目录清单是导入时的快照。
 
-## 一键订阅
+## 番剧订阅
 
 在添加订阅中选择番剧，点新番日历或搜索结果中的海报、加号即可订阅。时间表按北京时间滚动展示七天，使用 AniBT 的放送时刻和集数，缺失时标为待公布。周历不可用时回退到 Bangumi。海报墙可查看上一季、当季、下一季的 TV 动画。切换季度时保留所选视图。上一季和下一季的时间表按星期展示，不显示本周日期和实时倒计时。点击海报或右上角加号订阅，已订阅时点击勾直接取消，保留已入库文件。优先显示简体中文，保留原名供检索。缺少中文名时可通过 MYMEDIA_TRANSLATION_URL 和 MYMEDIA_TRANSLATION_TOKEN 对接片屿翻译服务，翻译不可用时保留原名。少量作品使用本地暂译。
 
@@ -16,14 +16,50 @@
 
 视频和外挂字幕进入片屿监听的媒体目录后，由片屿执行扫描、自动整理和刮削。需启用该库的目录监听、自动入库和元数据来源。验收模式不执行这些写入。
 
+## 电影、电视剧和 AV 番号
+
+在「订阅 → 添加订阅」选择电影或电视剧，输入剧名，核对来源、年份和季号后订阅。每季独立，作品编号相同的不同类型也可以同时订阅。电影和电视剧默认可搜索。自动交付需另配对应媒体库。AV 番号需单独开启，关闭后相关订阅和任务从管理列表隐藏，原有状态保留。恢复配置后可以继续管理。
+
+| 类型 | 来源及配置 |
+| --- | --- |
+| 电影 | 默认查 [Wikidata](https://www.wikidata.org/wiki/Wikidata:Data_access) 的电影条目 |
+| 电视剧 | 默认用 [TVmaze](https://www.tvmaze.com/api) 查询剧名、季和常规分集。仅补确认已播的单集，未确认全季集数时继续跟踪 |
+| 可选片库 | 配置 `TMDB_API_KEY` 后，新片名检索使用 [TMDB](https://developer.themoviedb.org/docs/search-and-query-for-details)。支持 v3 密钥和读取令牌。已有订阅保留原始来源编号 |
+| 电影和电视剧资源 | 默认查 [Torrents.csv](https://torrents-csv.com/)。同时配置 `PROWLARR_URL`、`PROWLARR_API_KEY` 可以改接 [Prowlarr](https://wiki.servarr.com/en/prowlarr/search) 中已启用的公开种子索引。只收取能验证种子哈希的结果。配置不全或访问失败时提示异常 |
+| 私密视频 | 搜索时仅在本服务规范化完整番号。调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。不同类型不共用关键词或候选缓存 |
+
+只订阅有权获取的内容。片名检索结果无法保证存在可用资源或做种者。新类型排除样片、冲突编号和不明确的合集。交付时会再次检查实际视频的名称、匹配结果、视频轨和音频轨，保留已有文件。已交付的文件被片屿改名或移动后，服务保留收据，防止重复下载。所有类型共用每 15 分钟最多 5 项新提交的额度。
+
+私密订阅禁用外部封面和通知。管理权限由整个服务共享，管理列表和导出备份中仍含番号，下载器也能看到任务。只允许可信设备访问。请限制状态文件、备份、暂存目录和媒体目录的读取权限。
+
+### 可选目录
+
+基本配置继续使用 `compose.yaml`。电影、电视剧可在宿主机配置 `MOVIE_LIBRARY` 和 `SERIES_LIBRARY`，叠加 `compose.video.yaml` 后分别挂载到 `/movies` 和 `/series`。此文件同时需要两个目录。只需要一种时可在自己的 Compose 中添加对应的挂载和变量。私密库采用独立的 `AV_LIBRARY` 和 `compose.private.yaml`，容器内路径是 `/private/.private-video`。直接运行 Python 时，私密目录名也需为 `.private-video`。
+
+所有库和暂存目录均应使用不同的绝对路径，互不嵌套。先核实真实挂载，再在各自根目录创建普通文件 `.media-subscriptions-root`。请让片屿监听同一份媒体目录。以下命令只校验配置，未启用的叠加文件可省略。
+
+```sh
+docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml config --quiet
+```
+
+### 隔离验收
+
+`PREVIEW=1` 关闭调度和下载。若需在没有私密挂载的验收副本上显示番号入口，另设 `AV_PREVIEW=1`。常规验收的手动检查仍会请求外部站点。不要使用生产状态文件。无网络和下载器的测试请使用 `uv run python -m pytest`，或在片屿项目内用 `tests/subscriptions_stack.py` 调用本仓库的 `tests/gateway_fixture.py`，后者使用临时令牌和合成来源。
+
+片屿的 `tests/subscriptions_intake.py` 调用本仓库的 `tests/intake_fixture.py`，通过模拟下载器交付三类合成样片。片屿再通过真实目录监听检查入库、播放和字幕。
+
 ## 模块
 
 - subscriptions/model.py 定义通用订阅字段和番剧规则、ANI-RSS 导入、正则、偏移及版本排序。
-- subscriptions/summary.py 统一生成作品、媒体类型、进度、更新时间与状态。当前下载来源仅实现番剧。新增类型需注册自己的搜索、匹配与入库逻辑。
+- subscriptions/summary.py 统一生成作品、媒体类型、进度、更新时间与状态。历史任务按订阅编号一次分组。
+- subscriptions/management.py 负责新建、重复检查、备份恢复和模拟检查。
+- subscriptions/video/model.py 定义作品身份与文件名。catalogue/ 提供片名和分集信息，resources.py 管理普通影视索引，av/ 管理私密来源。
+- subscriptions/video/service.py 协调每轮核对，library.py 管理挂载和目录盘点，matching.py 同时校验候选和实际文件，state.py 管理客户端可见的任务字段和提示。
 - subscriptions/anibt.py 对接 [AniBT 公开接口](https://wiki.anibt.net/docs/open-api)，使用季度、标题、条目编号、字幕组和系列集数对照表，支持同站 RSS 地址变更、条件请求和限流退避。自动订阅在应用系列编号对照表后再核对多组发片时间。旧订阅保留原有集数偏移。
 - subscriptions/calendar_feed.py 从公开周历补充本周具体播出集数。
 - subscriptions/providers.py 管理 Bangumi 发现和 AniBT 来源。自定义来源支持 HTTPS RSS 2.0。
-- subscriptions/engine.py 负责检查、提交、恢复、补集、续订和消息。当前为单进程、单写入者。状态文件包含订阅地址，备份应按敏感数据保管。
+- subscriptions/engine.py 负责检查、提交、恢复、补集、续订和消息。当前为单进程、单调度器。状态文件包含订阅地址，备份应按敏感数据保管。
+- subscriptions/transfers.py 负责预留任务、更新进度和完成交付。提交下载和拷贝视频期间，客户端仍可读取状态。管理客户端向 `/api/state` 发送 `{"compact":true}` 省去候选判断和历史收据，备份仍保留完整订阅。
 - subscriptions/io.py 对接 qBittorrent，使用独立暂存路径。验证单视频后优先硬链接，跨文件系统复制。自动升级默认关闭，只有此服务管理且身份未变的原文件可以替换。字幕冲突或多视频任务转人工处理。回滚仅恢复上一版视频。
 - subscriptions/app.py 提供 JSON 接口。媒体文件进入目标目录后由片屿目录监听继续处理。入库成功不代表片屿已完成刮削或实际播放。
 
@@ -45,4 +81,4 @@ Python 3.12 以上，uv、ffprobe。运行测试用 uv run python -m pytest。Do
 
 从日历和搜索创建的自动订阅同时查询 AniBT 和[蜜柑计划](https://mikanani.me/)。subscriptions/mikan.py 按标题定位候选并核验 Bangumi ID，无法确认时跳过。旧订阅沿用原来源和集数偏移。subscriptions/torrents.py 按 AniBT 发布编号批量读取[做种统计](https://wiki.anibt.net/docs/tracker)，同分候选优先做种较多的版本。统计不可用时照常匹配。仅对 AniBT 官方种子检查和补充站点 Tracker。
 
-Web 的「更多操作 → 下载任务」可填写 AniBT 番剧或其他类的发布网址、rel_ 或 orel_ 编号、磁力链接，保存 .torrent 文件。磁力转换只提交 xt 标识。此入口不向下载器添加任务。自动调度只处理番剧，其他类资源不会作为番剧入库。
+Web 的「更多操作 → 下载任务」可填写 AniBT 番剧或其他类的发布网址、rel_ 或 orel_ 编号、磁力链接，保存 .torrent 文件。磁力转换只提交 xt 标识。此入口不向下载器添加任务。AniBT 的其他类资源不会作为番剧入库。影视自动订阅独立检索和匹配。

@@ -6,18 +6,21 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock, Thread
-from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import torrents
+from . import management, torrents
 from .engine import Engine, error
 from .io import QB, fetch, guard, identity
-from .model import Show, migrate, season_number
-from .providers import discover, feed, kinds
+from .model import Show, migrate
+from .providers import discover, kinds
 from .summary import summaries
+from .video import library
+from .video import service as video
+from .video.model import KINDS, video_input
+from .video.state import public_state
 
 engine = Engine(os.getenv("STATE", "data/state.json"))
 st = engine.state
@@ -122,35 +125,29 @@ def command(action, b):
     if action == "anibt":
         engine.personal.sync(link=b.get("link"), disconnect=b.get("disconnect") is True)
         return {"ok": True}
-    if action == "refresh" and engine.personal.status["connected"]:
+    if (
+        action == "refresh"
+        and engine.personal.status["connected"]
+        and (not key or st["shows"].get(key, {}).get("kind") == "anime")
+    ):
         engine.personal.sync()
     if PREVIEW and action == "refresh":
-        for uid, v in list(st["shows"].items()):
-            if not v["enabled"]:
-                continue
-            rows, picks, errors, have, _ = engine.evaluate(uid, Show(**v), True)
-            with engine.lock:
-                if st["shows"].get(uid) == v:
-                    st["status"][uid] = dict(
-                        at=time.time(),
-                        errors=errors,
-                        have=sorted(have),
-                        gaps=sorted(picks),
-                        decisions=[
-                            dict(
-                                title=r["title"], reason=r["reason"] or "选中", n=r["n"]
-                            )
-                            for r in rows
-                        ],
-                    )
-        with engine.lock:
-            engine.save()
-        return {"ok": True}
+        return management.refresh_preview(engine, key)
     if action == "discover":
         if not b.get("kind"):
             raise ValueError("请选择媒体类型")
         return discover(b["kind"], b.get("q", "").strip(), b.get("season"))
     if action == "preview":
+        if b["show"].get("kind") in KINDS:
+            show = video_input(b["show"])
+            result = engine.review_video(
+                key, show, video.Scan(), preview=PREVIEW, refresh=True
+            )
+            return dict(
+                rows=[{k: r[k] for k in ("title", "n", "reason")} for r in result.rows],
+                errors=result.errors,
+                have=sorted(result.have),
+            )
         rows, _, errors, have, _ = engine.evaluate(key, Show(**b["show"]), True)
         return dict(rows=rows, errors=errors, have=sorted(have))
     if action in ("preflight", "cutover"):
@@ -191,20 +188,27 @@ def command(action, b):
             raise ValueError("请先停用原调度器")
     if action == "state":
         downloader = downloader_status()
-    with engine.lock:
-        shows = st["shows"]
-        if action == "state":
+        with engine.lock:
+            compact = b.get("compact") is True
+            snapshot = public_state(st, compact=compact)
+            items = summaries(snapshot, preview=PREVIEW)
+            if compact:
+                del snapshot["status"]
             return JSONResponse(
                 {
-                    **st,
-                    "items": summaries(st),
+                    **snapshot,
+                    "items": items,
+                    "sources": video.sources(),
                     "anibt": engine.personal.status,
                     "downloader": downloader,
                     "kinds": kinds(),
                     "preview": PREVIEW,
-                    "inventory": {},
                 }
             )
+    if action in ("stop", "startTask", "deleteTask", "retry"):
+        return management.control_task(engine, action, b["tag"], QB)
+    with engine.operations, engine.lock:
+        shows = st["shows"]
         if action == "cutover":
             if st["live"] or shows or st["jobs"]:
                 raise ValueError("切换仅适用于空实例")
@@ -212,74 +216,15 @@ def command(action, b):
             shows.update(incoming)
             st["live"] = True
         elif action == "save":
-            if not key:
-                item = b["show"]
-                bgm = int(item.get("bgm", 0))
-                if item.get("kind") != "anime" or bgm <= 0:
-                    raise ValueError("请选择要订阅的作品")
-                if any(x.get("bgm") == bgm for x in shows.values()):
-                    raise ValueError("该作品已订阅")
-                title = item["title"].strip().replace("/", "／").replace(chr(92), "＼")
-                show = Show(
-                    season=season_number(title),
-                    title=title,
-                    bgm=bgm,
-                    image=item.get("image", ""),
-                    day=item.get("day", 0),
-                    total=item.get("total", 0),
-                    originalTitle=item.get("originalTitle", ""),
-                    automatic=True,
-                    feeds=[{"url": feed(bgm)}],
-                ).model_dump()
-            else:
-                show = Show(**b["show"]).model_dump()
-            if key and key not in shows:
-                raise ValueError("订阅不存在")
-            if any(
-                i != key
-                and (x["title"], x["season"]) == (show["title"], show["season"])
-                for i, x in shows.items()
-            ):
-                raise ValueError("订阅已存在")
-            if (
-                key
-                and any(shows[key][p] != show[p] for p in ("title", "season", "bgm"))
-                and (engine.busy(key) or st["history"].get(key))
-            ):
-                raise ValueError("已有任务，请新建订阅")
-            key = key or uuid4().hex
-            previous = shows.get(key, {})
-            shows[key] = show
-            if (previous.get("title"), previous.get("season")) == (
-                show["title"],
-                show["season"],
-            ):
-                info = st["status"].setdefault(key, {})
-                info.update(at=0, decisions=[], errors=[], finished=False)
-            else:
-                st["status"].pop(key, None)
-            st["seen"].pop(key, None)
+            key = management.save(engine, key, b["show"])
         elif action == "import":
             if st["live"]:
                 raise ValueError("先暂停调度")
-            imported = migrate(b["rows"])
-            for v in imported.values():
-                if any(
-                    (v["title"], v["season"]) == (x["title"], x["season"])
-                    for x in shows.values()
-                ):
-                    raise ValueError("存在重复订阅，未导入")
-            shows.update(imported)
+            shows.update(
+                management.restore(b["rows"], shows, library.private_enabled())
+            )
         elif action == "delete":
-            if engine.busy(key):
-                raise ValueError("仍有未结束的任务")
-            if engine.personal.status["connected"] and shows[key].get("bgm"):
-                ignored = st.setdefault("anibtIgnored", [])
-                if shows[key]["bgm"] not in ignored:
-                    ignored.append(shows[key]["bgm"])
-            del shows[key]
-            for k in ("status", "seen"):
-                st[k].pop(key, None)
+            management.delete(engine, key)
         elif action == "template":
             st["templates"][b["name"]] = {
                 k: v
@@ -299,17 +244,26 @@ def command(action, b):
             st["interval"] = max(1, min(1440, int(b["minutes"])))
         elif action == "refresh":
             for i in [key] if key else shows:
-                st["status"].setdefault(i, {})["at"] = 0
+                if i not in shows:
+                    raise ValueError("订阅不存在")
+                info = st["status"].setdefault(i, {})
+                info["at"] = 0
+                if shows[i]["kind"] == "series":
+                    info.pop("metadata", None)
             engine.cache.clear()
         elif action == "pause":
             st["live"] = False
         elif action == "start":
             st["live"] = True
         elif action == "toggle":
+            if not all(i in shows for i in b["keys"]):
+                raise ValueError("订阅不存在")
             for i in b["keys"]:
                 shows[i]["enabled"] = bool(b["enabled"])
                 st["status"].get(i, {}).pop("finished", None)
         elif action == "rollback":
+            if shows[key]["kind"] != "anime":
+                raise ValueError("影视订阅不覆盖旧文件")
             n = str(int(b["n"]))
             hist = st["history"][key]
             entry = hist[n]
@@ -325,31 +279,6 @@ def command(action, b):
             os.replace(backup, dest)
             hist[n] = entry["previous"]
             shows[key]["locked"].append(int(n))
-        elif action in ("stop", "startTask", "deleteTask", "retry"):
-            j = st["jobs"][b["tag"]]
-            if j["state"] in ("完成", "取消"):
-                raise ValueError("任务已结束")
-            qb = QB()
-            try:
-                task = next(
-                    (x for x in qb.tasks() if j["tag"] in x["tags"].split(", ")), None
-                )
-                if action == "retry":
-                    if task is None:
-                        raise ValueError("未找到任务，请核实下载器后取消并重新检查")
-                    j.update(state="等待下载器", error="")
-                elif task:
-                    qb.action(
-                        {"deleteTask": "delete", "stop": "stop", "startTask": "start"}[
-                            action
-                        ],
-                        task["hash"],
-                    )
-                if action == "deleteTask":
-                    j["state"] = "取消"
-                    shows[j["key"]]["skip"].append(j["n"])
-            finally:
-                qb.client.close()
         else:
             raise ValueError("未知操作")
         engine.log(

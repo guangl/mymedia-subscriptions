@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import math
 import os
 import shutil
 import socket
@@ -12,6 +13,8 @@ import httpx
 
 from . import torrents
 from .model import SUB, VIDEO, inventory
+from .video import library, matching
+from .video.model import Video
 
 ROOT = Path(os.getenv("LIBRARY", "library")).resolve()
 STAGE = Path(os.getenv("STAGE", "downloads")).resolve()
@@ -39,7 +42,9 @@ def fetch(url, **kw):
     return bytes(data)
 
 
-def guard():
+def guard(show=None):
+    if isinstance(show, Video):
+        library.guard(show, ROOT, STAGE)
     if ROOT in STAGE.parents or STAGE in ROOT.parents or STAGE == ROOT:
         raise ValueError("下载目录和媒体库必须相互独立")
     for path in [ROOT, STAGE]:
@@ -50,6 +55,8 @@ def guard():
 
 
 def directory(show):
+    if isinstance(show, Video):
+        return library.directory(show)
     folder = ROOT / show.title / f"Season {show.season}"
     if show.automatic:
         name = unicodedata.normalize("NFKC", show.title)
@@ -62,7 +69,7 @@ def directory(show):
     return folder
 
 
-def probe(path):
+def probe(path, *, require_audio=False):
     out = subprocess.run(
         [
             "ffprobe",
@@ -71,7 +78,7 @@ def probe(path):
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            "stream=codec_type,width,height:format=duration",
+            "stream=codec_type,codec_name,width,height:stream_disposition=attached_pic:format=duration",
             "-of",
             "json",
             path,
@@ -81,9 +88,23 @@ def probe(path):
         check=True,
     )
     info = json.loads(out.stdout)
-    videos = [x for x in info["streams"] if x["codec_type"] == "video"]
-    if not videos or float(info["format"].get("duration", 0)) <= 0:
+    streams = info["streams"]
+    videos = [
+        x
+        for x in streams
+        if x["codec_type"] == "video"
+        and not x.get("disposition", {}).get("attached_pic")
+    ]
+    duration = float(info["format"].get("duration", 0))
+    if not videos or not math.isfinite(duration) or duration <= 0:
         raise ValueError("视频检测失败")
+    # MyMedia rejects ordinary video containers without an audio track. Do not
+    # record a successful receipt for a file its scanner cannot play.
+    if require_audio and not any(
+        stream["codec_type"] == "audio" and stream.get("codec_name")
+        for stream in streams
+    ):
+        raise ValueError("缺少音频轨，已阻止入库")
     return videos[0]["height"]
 
 
@@ -98,7 +119,7 @@ def link(source, target):
 
 
 def install(s, j, previous):
-    guard()
+    guard(s)
     folder = directory(s)
     n = j["n"]
     stage = STAGE / j["tag"]
@@ -109,16 +130,22 @@ def install(s, j, previous):
     if len(videos) != 1:
         raise ValueError("需人工确认多文件或空任务")
     src = videos[0]
-    height = probe(src)
-    if s.automatic and height < 1080:
+    video = isinstance(s, Video)
+    if video and matching.match(s, src.stem) != n:
+        raise ValueError("视频文件与订阅不匹配，请人工确认")
+    height = probe(src, require_audio=video)
+    if not video and s.automatic and height < 1080:
         raise ValueError("实测视频分辨率不足，已阻止入库")
     folder.mkdir(parents=True, exist_ok=True)
     dest = folder / (s.target(n) + src.suffix.lower())
-    current = inventory(folder, s.season).get(n, [])
+    current = (library.inventory(s) if video else inventory(folder, s.season)).get(
+        n, []
+    )
     backup = None
     if current:
         if (
-            current != [dest]
+            video
+            or current != [dest]
             or not s.upgrade
             or n in s.locked
             or not previous
@@ -135,7 +162,7 @@ def install(s, j, previous):
         for sub in files:
             if sub.suffix.lower() not in SUB:
                 continue
-            subs = folder / "Subs"
+            subs = folder if s.kind == "av" else folder / "Subs"
             if subs.is_symlink():
                 raise ValueError("拒绝字幕目录链接")
             subs.mkdir(exist_ok=True)

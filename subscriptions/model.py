@@ -40,6 +40,7 @@ class MediaKind(StrEnum):
     ANIME = "anime"
     MOVIE = "movie"
     SERIES = "series"
+    AV = "av"
     NOVEL = "novel"
     COMIC = "comic"
     MUSIC = "music"
