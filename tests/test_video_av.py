@@ -147,6 +147,7 @@ def test_library_does_not_redownload_split_copy():
 
 @pytest.fixture
 def network(monkeypatch):
+    monkeypatch.delenv("AV_SOURCE", raising=False)
     calls, replies = [], {}
 
     def send(request):

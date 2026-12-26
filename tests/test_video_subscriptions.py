@@ -20,6 +20,7 @@ ANIME = {"kind": "anime", "title": "海上城", "bgm": 33}
 def isolated(monkeypatch, tmp_path):
     for name in (
         "QB_URL",
+        "AV_SOURCE",
         "PROWLARR_URL",
         "PROWLARR_API_KEY",
         "TMDB_API_KEY",

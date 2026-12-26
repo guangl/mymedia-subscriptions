@@ -177,6 +177,30 @@ def film(qid, title):
     )
 
 
+@pytest.mark.parametrize("film_class", ["Q17517379", "Q917641"])
+def test_wikidata_discovers_animated_shorts_and_open_films(api, film_class):
+    pending, sent = api
+    short = film("Q925587", "Sintel")
+    short["claims"].update(
+        P31=[claim({"id": film_class})],
+        P577=[claim({"time": "+2010-09-27", "precision": 11})],
+    )
+    unrelated = film("Q2", "Sintel")
+    unrelated["claims"]["P31"] = [
+        claim({"id": "Q5398426"}),
+        claim({"id": film_class}, "deprecated"),
+    ]
+    pending.extend(
+        [
+            {"query": {"search": [{"title": "Q925587"}, {"title": "Q2"}]}},
+            {"entities": {"Q925587": short, "Q2": unrelated}},
+        ]
+    )
+    (movie,) = search("movie", "Sintel")
+    assert movie["ref"] == "wikidata:Q925587" and movie["year"] == 2010
+    assert f"P31={film_class}" in sent[0].url.params["srsearch"]
+
+
 def test_wikidata_batch_lookup_keeps_search_order_and_original_title(api, monkeypatch):
     pending, sent = api
     monkeypatch.setattr(wikidata, "monotonic", lambda: 310)

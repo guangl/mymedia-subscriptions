@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -140,6 +141,100 @@ def test_conversion_and_other_download(monkeypatch):
     assert urls == ["https://anibt.net/api/other-torrent/orel_demo.torrent"]
     with pytest.raises(ValueError):
         app.command("torrent", {"source": "https://localhost/private"})
+
+
+@pytest.mark.parametrize(
+    "status,body,cookie,expected",
+    [
+        (200, b"Ok.\n", "SID=legacy", True),
+        (204, b"", "QBT_SID_8080=current", True),
+        (204, b"", "SID=current", True),
+        (200, b"Fails.", "", False),
+        (200, b"", "SID=unexpected", False),
+        (204, b"", "", False),
+        (204, b"", "visitor=unrelated", False),
+        (401, b"Unauthorized", "", False),
+    ],
+)
+def test_downloader_login(monkeypatch, status, body, cookie, expected):
+    def handle(request):
+        if request.url.path == "/api/v2/auth/login":
+            assert request.method == "POST"
+            headers = {"Set-Cookie": cookie + "; Path=/; HttpOnly"} if cookie else {}
+            return httpx.Response(status, content=body, headers=headers)
+        assert request.url.path == "/api/v2/torrents/info"
+        assert cookie in request.headers["Cookie"]
+        return httpx.Response(200, json=[])
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    monkeypatch.setenv("QB_URL", "http://localhost:8080")
+    monkeypatch.setenv("QB_USER", "test")
+    monkeypatch.setenv("QB_PASSWORD", "example")
+    if expected:
+        with client:
+            assert io.QB().tasks() == []
+    else:
+        with pytest.raises((ValueError, httpx.HTTPStatusError)):
+            io.QB()
+    assert client.is_closed
+
+
+@pytest.mark.parametrize("kind", ["movie", "series", "av", "anime", None])
+def test_public_trackers_are_opt_in_and_not_stored_with_jobs(monkeypatch, kind):
+    calls = []
+
+    def handle(request):
+        calls.append(parse_qs(request.content.decode())["urls"][0])
+        return httpx.Response(200, text="Ok.")
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    monkeypatch.setenv("QB_URL", "http://localhost:8080")
+    monkeypatch.delenv("QB_USER", raising=False)
+    monkeypatch.delenv("VIDEO_PUBLIC_TRACKERS", raising=False)
+    magnet = "magnet:?xt=urn:btih:" + "ab" * 20
+    job = dict(tag="test", url=magnet)
+    if kind:
+        job["kind"] = kind
+    trackers = ["udp://public.invalid:1337/announce", "https://peer.invalid/announce"]
+    with client:
+        qb = io.QB()
+        qb.add(job)
+        monkeypatch.setenv("VIDEO_PUBLIC_TRACKERS", " ".join([*trackers, trackers[0]]))
+        qb.add(job)
+    assert calls[0] == job["url"] == magnet
+    if kind in ("movie", "series"):
+        assert parse_qs(urlsplit(calls[1]).query) == {
+            "xt": ["urn:btih:" + "ab" * 20],
+            "tr": trackers,
+        }
+    else:
+        assert calls[1] == magnet
+
+
+@pytest.mark.parametrize(
+    "tracker",
+    [
+        "udp://peer.invalid/announce",
+        "udp://peer.invalid:65536/announce",
+        "https://user:secret@peer.invalid/announce",
+        "https://peer.invalid/announce?passkey=secret",
+        "https://peer.invalid/secret/announce",
+        "https://127.0.0.1/announce",
+        "https://device.local/announce",
+        "https://peer.invalid/announce#secret",
+        " ".join(f"udp://public.invalid:{i}/announce" for i in range(1, 10)),
+    ],
+)
+def test_bad_tracker_configuration_is_not_submitted_or_echoed(monkeypatch, tracker):
+    monkeypatch.setenv("QB_URL", "http://localhost:8080")
+    monkeypatch.delenv("QB_USER", raising=False)
+    monkeypatch.setenv("VIDEO_PUBLIC_TRACKERS", tracker)
+    qb = io.QB()
+    with qb.client, pytest.raises(ValueError, match="VIDEO_PUBLIC_TRACKERS") as err:
+        qb.add(dict(tag="test", kind="movie", url="magnet:?xt=urn:btih:" + "ab" * 20))
+    assert tracker not in str(err.value)
 
 
 def test_tracker_and_upload(monkeypatch):

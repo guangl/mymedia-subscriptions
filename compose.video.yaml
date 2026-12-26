@@ -7,6 +7,7 @@ services:
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       PROWLARR_URL: ${PROWLARR_URL:-}
       PROWLARR_API_KEY: ${PROWLARR_API_KEY:-}
+      VIDEO_PUBLIC_TRACKERS: ${VIDEO_PUBLIC_TRACKERS:-}
     volumes:
       - type: bind
         source: ${MOVIE_LIBRARY:?}

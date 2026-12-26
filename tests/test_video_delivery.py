@@ -16,7 +16,9 @@ import httpx
 import pytest
 
 from subscriptions import app, engine, io
+from subscriptions.model import Show
 from subscriptions.video import catalogue, library, resources
+from subscriptions.video.model import Video
 
 MOUNTS = {
     "LIBRARY": "anime",
@@ -254,6 +256,8 @@ def configure_sandbox(path, sample, monkeypatch, *, scratch):
     for name, value in {
         "MIN_GIB": "0",
         "PREVIEW": "0",
+        "AV_SOURCE": "javdb-javbus",
+        "VIDEO_PUBLIC_TRACKERS": "",
         "QB_URL": "https://queue.invalid",
         "QB_USER": "",
         "WEBHOOK": "https://webhook.invalid",
@@ -396,6 +400,120 @@ def test_downloaded_video_identity_rechecked_before_install(sandbox, kind, stem)
     assert src.exists() and not (sandbox.path / DESTINATIONS[kind]).exists()
     if kind == "av":
         private_checks(sandbox, tag)
+
+
+def test_pioneer_one_delivers_only_the_episode_and_its_captions(sandbox):
+    show = Video(kind="series", ref="tvmaze:4908", title="Pioneer One", year=2010)
+    job = dict(tag="pilot", n=1, score=1, url="https://index.invalid/pilot")
+    folder = io.STAGE / job["tag"] / "Pioneer.One.S01E01.720p.x264-VODO"
+    (folder / "Sample").mkdir(parents=True)
+    main = folder / "Pioneer.One.S01E01.720p.x264-VODO.mkv"
+    preview = folder / "Sample" / "Pioneer.One.S01E01.720p.x264.Sample-VODO.mkv"
+    shutil.copyfile(sandbox.sample, main)
+    # Use the actual release's proportions with a small, generated video.
+    size = main.stat().st_size * 32_134_815 // 1_172_308_607
+    preview.write_bytes(b"x" * size)
+    (folder / "vodo.nfo").write_text("metadata")
+    main.with_suffix(".en.srt").write_text(CAPTION)
+    (preview.parent / "English.srt").write_text("preview")
+    (folder / f"{preview.stem}.en.srt").write_text("preview")
+    receipt = io.install(show, job, None)
+    dest = io.directory(show) / "Pioneer One (2010) S01E01.mkv"
+    assert receipt["path"] == str(dest)
+    assert dest.read_bytes() == main.read_bytes() == sandbox.sample.read_bytes()
+    assert preview.stat().st_size == size > 0
+    [caption] = (dest.parent / "Subs").iterdir()
+    assert caption.name == dest.stem + ".en.srt"
+    assert caption.read_text() == CAPTION
+
+
+def test_movie_with_a_marked_sample_is_delivered_once(sandbox):
+    key = sandbox.subscribe("movie")
+    [tag] = sandbox.tasks
+    main = sandbox.stage(tag, STEMS["movie"])
+    preview = main.parent / "sample" / f"{main.stem}.sample.mkv"
+    preview.parent.mkdir()
+    preview.write_bytes(b"x" * (main.stat().st_size // 20))
+    app.engine.cycle()
+    assert app.st["jobs"][tag]["state"] == "完成"
+    assert app.st["status"][key]["have"] == [1]
+    assert (sandbox.path / DESTINATIONS["movie"]).read_bytes() == main.read_bytes()
+    assert preview.exists()
+
+
+@pytest.mark.parametrize(
+    ("folder", "name", "size"),
+    [
+        ("", "Demo.Orbit.S02E01.1080p.Sample.mkv", 1),
+        ("Extras", "Demo.Orbit.S02E01.1080p.Sample.mkv", 1),
+        ("Other/Sample", "Demo.Orbit.S02E01.1080p.Sample.mkv", 1),
+        ("Sample", "Demo.Orbit.S02E01.1080p.mkv", 1),
+        ("Sample", "Demo.Orbit.S02E02.1080p.Sample.mkv", 1),
+        ("Sample", "Demo.Orbit.S02E01.1080p.Sample.mp4", 1),
+        ("Sample", "Sample.mkv", 1),
+        ("Sample", "Demo.Orbit.S02E01.1080p.Sample.mkv", 0),
+        ("Sample", "Demo.Orbit.S02E01.1080p.Sample.mkv", "oversize"),
+    ],
+)
+def test_uncertain_secondary_videos_still_require_review(sandbox, folder, name, size):
+    key = sandbox.subscribe("series")
+    [tag] = sandbox.tasks
+    main = sandbox.stage(tag, STEMS["series"])
+    other = main.parent / folder / name
+    other.parent.mkdir(parents=True, exist_ok=True)
+    if size == "oversize":
+        size = main.stat().st_size // 20 + 1
+    other.write_bytes(b"x" * size)
+    app.engine.cycle()
+    assert app.st["jobs"][tag]["state"] == "异常"
+    assert not app.st["history"].get(key)
+    assert main.exists() and other.exists()
+    assert not (sandbox.path / DESTINATIONS["series"]).exists()
+
+
+@pytest.mark.parametrize(
+    "problem", ["empty", "only", "extra", "wrong", "link", "existing"]
+)
+def test_sample_does_not_bypass_main_file_guards(sandbox, problem):
+    key = sandbox.subscribe("series")
+    [tag] = sandbox.tasks
+    stem = "Demo.Orbit.S02E02" if problem == "wrong" else STEMS["series"]
+    main = sandbox.stage(tag, stem)
+    dest = sandbox.path / DESTINATIONS["series"]
+    if problem != "empty":
+        (main.parent / "Sample").mkdir()
+        (main.parent / "Sample" / f"{stem}.Sample.mkv").write_bytes(b"x")
+    if problem in ("empty", "only", "link"):
+        main.unlink()
+    if problem == "link":
+        main.symlink_to(sandbox.sample)
+    if problem == "extra":
+        shutil.copyfile(sandbox.sample, main.parent / "Demo.Orbit.S02E02.mkv")
+    if problem == "existing":
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"original")
+    app.engine.cycle()
+    assert app.st["jobs"][tag]["state"] == "异常"
+    assert not app.st["history"].get(key)
+    if problem == "existing":
+        assert dest.read_bytes() == b"original"
+    else:
+        assert not dest.exists()
+
+
+@pytest.mark.parametrize("kind", ["anime", "av"])
+def test_sample_exception_is_not_applied_to_anime_or_private_releases(sandbox, kind):
+    show = (
+        Show(title="Demo", feeds=[{"url": "https://index.invalid/feed"}])
+        if kind == "anime"
+        else Video(kind="av", title=NUMBER, ref="av:" + NUMBER)
+    )
+    folder = io.STAGE / "excluded"
+    (folder / "Sample").mkdir(parents=True)
+    shutil.copyfile(sandbox.sample, folder / f"{show.title}.mkv")
+    (folder / "Sample" / f"{show.title}.Sample.mkv").write_bytes(b"x")
+    with pytest.raises(ValueError, match="需人工确认多文件"):
+        io.install(show, {"tag": folder.name, "n": 1}, None)
 
 
 @pytest.mark.parametrize(

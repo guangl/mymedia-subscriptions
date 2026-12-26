@@ -13,7 +13,7 @@ import httpx
 
 from . import torrents
 from .model import SUB, VIDEO, inventory
-from .video import library, matching
+from .video import delivery, library, matching, trackers
 from .video.model import Video
 
 ROOT = Path(os.getenv("LIBRARY", "library")).resolve()
@@ -126,6 +126,8 @@ def install(s, j, previous):
     if stage.resolve() != stage or not stage.is_dir():
         raise ValueError("下载目录映射错误")
     files = [p for p in stage.rglob("*") if p.is_file() and p.resolve() == p]
+    if isinstance(s, Video) and s.kind in ("movie", "series"):
+        files = delivery.release_files(stage, files)
     videos = [p for p in files if p.suffix.lower() in VIDEO]
     if len(videos) != 1:
         raise ValueError("需人工确认多文件或空任务")
@@ -179,11 +181,13 @@ def install(s, j, previous):
             os.link(temp, dest)
     finally:
         temp.unlink(missing_ok=True)
+    delivered = dest.stat()
     return dict(
         score=j["score"],
         url=j["url"],
         path=str(dest),
-        identity=identity(dest),
+        identity=[delivered.st_ino, delivered.st_size, delivered.st_mtime_ns],
+        **({"device": delivered.st_dev} if video else {}),
         backup=str(backup) if backup else "",
         previous={
             k: v for k, v in (previous or {}).items() if k not in ("backup", "previous")
@@ -201,19 +205,34 @@ class QB:
         self.url = os.environ["QB_URL"].rstrip("/") + "/api/v2/"
         self.client = httpx.Client(timeout=timeout, trust_env=False)
         if os.getenv("QB_USER"):
-            if (
-                self.client.post(
+            try:
+                response = self.client.post(
                     self.url + "auth/login",
                     data={
                         "username": os.environ["QB_USER"],
                         "password": os.environ["QB_PASSWORD"],
                     },
-                )
-                .raise_for_status()
-                .text.strip()
-                != "Ok."
-            ):
-                raise ValueError("下载器登录失败")
+                ).raise_for_status()
+                # WebUI 5.3 can return an empty 204 with a session cookie.
+                # Do not treat arbitrary empty proxy responses as a login.
+                if response.status_code == 204:
+                    authenticated = any(
+                        cookie.value
+                        and (
+                            cookie.name in ("SID", "QBT_SID")
+                            or cookie.name.startswith("QBT_SID_")
+                        )
+                        for cookie in self.client.cookies.jar
+                    )
+                else:
+                    authenticated = (
+                        response.status_code == 200 and response.text.strip() == "Ok."
+                    )
+                if not authenticated:
+                    raise ValueError("下载器登录失败")
+            except Exception:
+                self.client.close()
+                raise
 
     def tasks(self):
         return self.client.get(self.url + "torrents/info").raise_for_status().json()
@@ -253,7 +272,7 @@ class QB:
                 except (httpx.HTTPError, ValueError, OSError):
                     pass
             if torrent is None:
-                data["urls"] = j["url"]
+                data["urls"] = trackers.submission_url(j)
         else:
             rid = torrents.release_id(j["url"])
             torrent = fetch(torrents.torrent_url(rid) if rid else j["url"])

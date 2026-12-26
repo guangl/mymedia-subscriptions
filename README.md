@@ -26,11 +26,18 @@
 | 电视剧 | 默认用 [TVmaze](https://www.tvmaze.com/api) 查询剧名、季和常规分集。仅补确认已播的单集，未确认全季集数时继续跟踪 |
 | 可选片库 | 配置 `TMDB_API_KEY` 后，新片名检索使用 [TMDB](https://developer.themoviedb.org/docs/search-and-query-for-details)。支持 v3 密钥和读取令牌。已有订阅保留原始来源编号 |
 | 电影和电视剧资源 | 默认查 [Torrents.csv](https://torrents-csv.com/)。同时配置 `PROWLARR_URL`、`PROWLARR_API_KEY` 可以改接 [Prowlarr](https://wiki.servarr.com/en/prowlarr/search) 中已启用的公开种子索引。只收取能验证种子哈希的结果。配置不全或访问失败时提示异常 |
-| 私密视频 | 搜索时仅在本服务规范化完整番号。调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。不同类型不共用关键词或候选缓存 |
+| 私密视频 | 搜索时仅在本服务规范化完整番号。默认 `AV_SOURCE=javdb-javbus`，调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。显式选择 `AV_SOURCE=torrents-csv` 才会向该公开索引发送规范化番号。这两种来源不自动互相回退。不同类型不共用关键词或候选缓存 |
 
 只订阅有权获取的内容。片名检索结果无法保证存在可用资源或做种者。新类型排除样片、冲突编号和不明确的合集。交付时会再次检查实际视频的名称、匹配结果、视频轨和音频轨，保留已有文件。已交付的文件被片屿改名或移动后，服务保留收据，防止重复下载。所有类型共用每 15 分钟最多 5 项新提交的额度。
 
 私密订阅禁用外部封面和通知。管理权限由整个服务共享，管理列表和导出备份中仍含番号，下载器也能看到任务。只允许可信设备访问。请限制状态文件、备份、暂存目录和媒体目录的读取权限。
+
+### 下载与播放验收
+
+- qBittorrent 登录兼容返回 `Ok.` 的旧版本和携带有效会话 Cookie 的 HTTP 204。普通电影、剧集可选 `VIDEO_PUBLIC_TRACKERS`，用空白分开最多 8 个公开的 UDP 或 HTTPS announce 地址。仅在提交公开裸磁链时附加，原链接不改，不发给番剧或私密任务。公开 tracker 可以看到网络地址和种子标识，请勿在共用 qB 实例设置全局追加。
+- 限于与正片同扩展名、同发行名且位于相邻 `Sample/` 的单个样片，体积最多为正片的 5% 且不超过 64 MiB，交付时才排除它和相关字幕。仍有多个正片时停止交付。视频轨、音轨、时长及文件身份检查都在写入收据前进行。
+- 订阅状态“完成”表示已交付。片屿处理后续整理、刮削、字幕、校对和播放判定。片屿网关调用 `/api/state` 时可附带 `_readiness: true`，由此取得仅供内部核对的 `_deliveries`。它只取同一任务与收据对应的设备号、inode、大小和修改时间，网关移除该字段后向客户端提供就绪进度。未配置网关、旧收据或无法核实文件时，不猜测播放状态。
+- 公共 tracker 策略见 [trackers.py](subscriptions/video/trackers.py)，交付过滤见 [delivery.py](subscriptions/video/delivery.py)，私密候选选择见 [candidates.py](subscriptions/video/av/candidates.py)，收据过滤见 [state.py](subscriptions/video/state.py)。相关测试包括[交付](tests/test_video_delivery.py)、[私密索引](tests/test_video_av_index.py)和[状态隔离](tests/test_video_readiness.py)。
 
 ### 可选目录
 

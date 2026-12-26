@@ -190,7 +190,9 @@ def command(action, b):
         downloader = downloader_status()
         with engine.lock:
             compact = b.get("compact") is True
-            snapshot = public_state(st, compact=compact)
+            snapshot = public_state(
+                st, compact=compact, readiness=b.get("_readiness") is True
+            )
             items = summaries(snapshot, preview=PREVIEW)
             if compact:
                 del snapshot["status"]

@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 
 from . import av, catalogue, library, resources
 from .matching import select
-from .model import KINDS, SOURCES, Video
+from .model import KINDS, Video
+from .state import MOUNT_ERROR
 
 
 def kinds():
@@ -17,9 +18,7 @@ def sources():
     result = {}
     for k in kinds():
         text = (
-            SOURCES["av"]
-            if k == "av"
-            else f"{catalogue.label(k)} · {resources.label()}"
+            av.label() if k == "av" else f"{catalogue.label(k)} · {resources.label()}"
         )
         if os.getenv("PREVIEW") != "1" and not library.configured(k):
             text += " · 未配置入库目录，仅可订阅"
@@ -34,7 +33,10 @@ def discover(kind, query, season=None):
         # A not-yet-released number is a valid subscription. Resolve its resources
         # only on explicit refresh or on a scheduled check, never on keystrokes.
         code = av.normalize(query)
-        return [Video(kind="av", title=code, ref="av:" + code).model_dump()]
+        # Keep stored identity stable across source changes. Only the view
+        # reflects the effective network source.
+        row = Video(kind="av", title=code, ref="av:" + code).model_dump()
+        return [dict(row, source=av.label())]
     return catalogue.search(kind, query, season if season is not None else 1)
 
 
@@ -65,7 +67,9 @@ class Review:
             available=1 in self.have,
             metadata=self.metadata,
             aired=self.aired,
-            decisions=[
+            decisions=[]
+            if show.kind == "av"
+            else [
                 dict(title=r["title"], reason=r["reason"] or "选中", n=r["n"])
                 for r in self.rows[:100]
             ],
@@ -101,6 +105,16 @@ def review(show, info, history, busy, scan, *, preview=False, refresh=False):
     elif 1 in known:
         return result
     if show.kind == "av":
+        # AV_PREVIEW alone may expose the input in a disposable environment.
+        # It never authorizes sending identifiers to the opt-in public index.
+        if preview and av.uses_index():
+            try:
+                library.root("av")
+            except (OSError, ValueError):
+                result.errors.append(
+                    MOUNT_ERROR if library.configured("av") else "未启用私密媒体库"
+                )
+                return result
         releases, errors = av.releases(show.title)
     else:
         releases, errors = resources.releases(show, scan.releases)

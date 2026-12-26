@@ -3,6 +3,8 @@ services:
   media-subscriptions:
     environment:
       AV_LIBRARY: /private/.private-video
+      # Set torrents-csv explicitly to send only exact codes to that public index.
+      AV_SOURCE: ${AV_SOURCE:-javdb-javbus}
     volumes:
       - type: bind
         source: ${AV_LIBRARY:?}

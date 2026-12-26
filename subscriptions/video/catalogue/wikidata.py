@@ -7,7 +7,17 @@ from time import monotonic
 from .request import get
 
 # Keep the film classes in sync with MyMedia's metadata collector.
-_FILMS = ("Q11424", "Q20650540", "Q202866", "Q93204", "Q506240", "Q24862", "Q24869")
+_FILMS = (
+    "Q11424",
+    "Q20650540",
+    "Q202866",
+    "Q93204",
+    "Q506240",
+    "Q24862",
+    "Q24869",
+    "Q17517379",  # Animated short film
+    "Q917641",  # Open-source film
+)
 _FILTER = "|".join(f"P31={value}" for value in _FILMS)
 _LANGUAGES = ("zh-cn", "zh-hans", "zh", "en", "ja")
 

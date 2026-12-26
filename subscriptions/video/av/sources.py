@@ -1,18 +1,24 @@
 """Read public result pages for one exact code, without credentials or redirects."""
 
-import base64
+import os
 import re
 from contextlib import closing
 from time import monotonic
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import urlencode
 
 import httpx
 
-from .identity import matches, normalize
+from . import candidates
+from .identity import normalize
 from .pages import Page
 
 _DB = "https://javdb.com"
 _BUS = "https://www.javbus.com"
+_CSV = "https://torrents-csv.com"
+_DEFAULT = "javdb-javbus"
+_LABELS = {_DEFAULT: "JavDB / JavBus", "torrents-csv": "Torrents.csv"}
+CONFIG_ERROR = "私密订阅来源配置无效，请检查 AV_SOURCE"
+INDEX_ERROR = "私密订阅的 Torrents.csv 暂不可用"
 _LIMIT = 2 * 1024 * 1024
 # Client logs URLs at INFO level. The transport pools connections but neither
 # logs request URLs nor follows redirects, carries cookies or reads proxies.
@@ -36,10 +42,29 @@ class Unavailable(Exception):
     pass
 
 
-def _read(origin, path, deadline, referer=None):
+def _source():
+    return os.getenv("AV_SOURCE", _DEFAULT)
+
+
+def label():
+    return _LABELS.get(_source(), CONFIG_ERROR)
+
+
+def uses_index():
+    return _source() == "torrents-csv"
+
+
+def _redact_trace(event, info):
+    # httpcore DEBUG traces can include a Location header echoing the query.
+    # Redact only this request's diagnostic payload, never live request kwargs.
+    if event.endswith((".complete", ".failed")):
+        info.clear()
+
+
+def _fetch(origin, path, deadline, referer=None):
     # Only locally constructed paths, including the opaque ID from _DB_DETAIL.
     if (
-        origin not in (_DB, _BUS)
+        origin not in (_DB, _BUS, _CSV)
         or not path.startswith("/")
         or path.startswith("//")
         or "\\" in path
@@ -50,23 +75,33 @@ def _read(origin, path, deadline, referer=None):
         raise Unavailable
     headers = {
         "User-Agent": "MediaSubscriptions/0.1",
-        "Accept": "text/html",
+        "Accept": "application/json" if origin == _CSV else "text/html",
         "Accept-Encoding": "identity",
     }
     if referer:
         headers["Referer"] = referer
     timeout = httpx.Timeout(min(8, deadline - now), connect=min(4, deadline - now))
     request = httpx.Request(
-        "GET", origin + path, headers=headers, extensions={"timeout": timeout.as_dict()}
+        "GET",
+        origin + path,
+        headers=headers,
+        extensions={"timeout": timeout.as_dict(), "trace": _redact_trace},
     )
     with closing(_transport.handle_request(request)) as response:
-        if response.status_code == 404:
+        if response.status_code == 404 and origin != _CSV:
             return None
         if response.status_code in (403, 429, 503):
             retry = response.headers.get("retry-after", "")
             delay = max(1, int(retry)) if re.fullmatch(r"[0-9]{1,6}", retry) else 60
             _retry_at[origin] = monotonic() + delay
         if response.status_code != 200:
+            raise Unavailable
+        if origin == _CSV and (
+            response.headers.get("content-type", "").split(";")[0].strip().lower()
+            != "application/json"
+            or response.headers.get("content-encoding", "identity").lower()
+            != "identity"
+        ):
             raise Unavailable
         length = response.headers.get("content-length", "")
         if length.isdecimal() and (len(length) > 12 or int(length) > _LIMIT):
@@ -76,7 +111,13 @@ def _read(origin, path, deadline, referer=None):
             if len(data) + len(chunk) > _LIMIT or monotonic() > deadline:
                 raise Unavailable
             data.extend(chunk)
-    html = data.decode("utf-8")
+    return data.decode("utf-8")
+
+
+def _read(origin, path, deadline, referer=None):
+    html = _fetch(origin, path, deadline, referer)
+    if html is None:
+        return None
     if _BLOCKED.search(html):
         _retry_at[origin] = monotonic() + 60
         raise Unavailable
@@ -93,46 +134,6 @@ def _same(value, code):
 def _verify(page, code):
     if not page.ids or not all(_same(identifier, code) for identifier in page.ids):
         raise Unavailable
-
-
-def _magnet(href):
-    # Never forward search/display text, tracker addresses or web seeds.
-    try:
-        fields = parse_qsl(href[8:], keep_blank_values=True, max_num_fields=64)
-    except ValueError:
-        return None
-    xt = [value.lower() for key, value in fields if key.lower() == "xt"]
-    if len(xt) != 1 or not xt[0].startswith("urn:btih:"):
-        return None
-    digest = xt[0][9:]
-    if re.fullmatch(r"[a-z2-7]{32}", digest):
-        digest = base64.b32decode(digest.upper()).hex()
-    if not re.fullmatch(r"[0-9a-f]{40}", digest) or digest == "0" * 40:
-        return None
-    names = " ".join(value for key, value in fields if key.lower() == "dn")
-    return "magnet:?xt=urn:btih:" + digest, names
-
-
-def _candidates(page, code):
-    winners = {}
-    for title, href in page.magnets:
-        magnet = _magnet(href)
-        if not magnet or not matches(title, code):
-            continue
-        url, name = magnet
-        if name and not matches(name, code):
-            continue
-        text = (title + " " + name).upper()
-        hd = re.search(r"(?<![A-Z0-9])(2160P|4K|1080P)(?![A-Z0-9])", text)
-        height = (1080 if hd[1].startswith("1080") else 2160) if hd else 0
-        subtitled = bool(re.search(r"中字|中文字幕|中文|[-_.]U?C(?![A-Z])", text))
-        label = (
-            code + (f" {height}p" if height else "") + (" 中字" if subtitled else "")
-        )
-        score = height * 100 + 10 * int(subtitled)
-        if url not in winners or score > winners[url]["score"]:
-            winners[url] = dict(title=label, url=url, n=1, score=score)
-    return sorted(winners.values(), key=lambda row: -row["score"])[:32]
 
 
 def _db_search(query, deadline):
@@ -161,7 +162,7 @@ def _javdb(code, deadline):
         detail = _read(_DB, path + "?locale=zh", deadline)
         if detail is not None:
             _verify(detail, code)
-            if rows := _candidates(detail, code):
+            if rows := candidates.from_page(detail, code):
                 return rows
     return []
 
@@ -184,7 +185,7 @@ def _javbus(code, deadline):
         if detail is None:
             return []
     _verify(detail, code)
-    if rows := _candidates(detail, code):
+    if rows := candidates.from_page(detail, code):
         return rows
     # Some pages load the magnet table as a separate same-origin HTML fragment.
     gid, uc = detail.params.get("gid", ""), detail.params.get("uc", "")
@@ -195,7 +196,7 @@ def _javbus(code, deadline):
     table = _read(_BUS, "/ajax/uncledatoolsbyajax.php?" + query, deadline, _BUS + path)
     if table is None:
         raise Unavailable
-    return _candidates(table, code)
+    return candidates.from_page(table, code)
 
 
 def releases(code: str) -> tuple[list[dict], list[str]]:
@@ -203,6 +204,20 @@ def releases(code: str) -> tuple[list[dict], list[str]]:
         code = normalize(code)
     except ValueError:
         return [], ["无效的订阅番号"]
+    # Private identifiers never use movie/series query generation, caches or
+    # Prowlarr. An explicit alternate source is exclusive even on failure.
+    source = _source()
+    if source == "torrents-csv":
+        if not os.getenv("AV_LIBRARY"):
+            return [], ["未启用私密媒体库"]
+        query = urlencode({"q": code, "size": 100})
+        try:
+            body = _fetch(_CSV, "/service/search?" + query, monotonic() + 10)
+            return candidates.from_index(body, code), []
+        except (Unavailable, httpx.HTTPError, OSError, ValueError, RecursionError):
+            return [], [INDEX_ERROR]
+    if source != _DEFAULT:
+        return [], [CONFIG_ERROR]
     errors = []
     for name, lookup in (("JavDB", _javdb), ("JavBus", _javbus)):
         try:

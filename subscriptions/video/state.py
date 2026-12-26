@@ -1,5 +1,7 @@
 """Keep private delivery data and internal indexer details off the wire."""
 
+from . import av
+from .av.sources import CONFIG_ERROR, INDEX_ERROR
 from .library import private_enabled
 
 MOUNT_ERROR = "私密媒体库不可用，请检查独立挂载、标记和剩余空间"
@@ -7,6 +9,8 @@ SUBMIT_ERROR = "私密任务提交失败，请检查下载器"
 DELIVERY_ERROR = "私密任务未能完成，请核对下载状态、文件名和目录"
 SOURCE_ERRORS = frozenset(
     (
+        CONFIG_ERROR,
+        INDEX_ERROR,
         "JavDB 暂不可用或需验证",
         "JavBus 暂不可用或需验证",
         MOUNT_ERROR,
@@ -18,13 +22,50 @@ SOURCE_ERRORS = frozenset(
 JOB_FIELDS = ("key", "tag", "at", "progress", "state", "error", "speed")
 
 
-def public_state(st, *, compact=False):
+def _deliveries(st, jobs):
+    """Internal gateway join keys only. Never stat mutable paths while serving state."""
+    result = {}
+    for tag in jobs:
+        job = st["jobs"][tag]
+        key = job.get("key")
+        if (
+            job.get("kind") not in ("movie", "series", "av")
+            or job.get("state") != "完成"
+            or job.get("tag") != tag
+            or st["shows"].get(key, {}).get("kind") != job["kind"]
+        ):
+            continue
+        receipt = st["history"].get(key, {}).get(str(job.get("n")), {})
+        parts = receipt.get("identity")
+        if (
+            not receipt.get("path")
+            or job.get("path") != receipt["path"]
+            or not receipt.get("url")
+            or job.get("url") != receipt["url"]
+            or type(receipt.get("device")) is not int
+            or not isinstance(parts, list)
+            or len(parts) != 3
+            or any(type(x) is not int or x <= 0 for x in parts)
+        ):
+            continue
+        result[tag] = [receipt["device"], *parts]
+    return result
+
+
+def public_state(st, *, compact=False, readiness=False):
     hidden = set()
     if not private_enabled():
         hidden = {key for key, sub in st["shows"].items() if sub["kind"] == "av"}
     result = dict(st, inventory={})
-    for name in ("shows", "status"):
-        result[name] = {k: v for k, v in st[name].items() if k not in hidden}
+    # This private projection must only come from current, visible receipts.
+    result.pop("_deliveries", None)
+    label = av.label()
+    result["shows"] = {
+        k: dict(sub, source=label) if sub["kind"] == "av" else sub
+        for k, sub in st["shows"].items()
+        if k not in hidden
+    }
+    result["status"] = {k: v for k, v in st["status"].items() if k not in hidden}
     for key, info in result["status"].items():
         if result["shows"].get(key, {}).get("kind") == "av":
             errors = [
@@ -55,11 +96,16 @@ def public_state(st, *, compact=False):
             if job.get("error") and job["error"] not in (SUBMIT_ERROR, DELIVERY_ERROR):
                 job["error"] = DELIVERY_ERROR
         elif compact:
-            job = {k: job[k] for k in (*JOB_FIELDS, "title", "path") if k in job}
+            keep = (*JOB_FIELDS, "title", "path")
+            if job.get("kind") == "series":
+                keep = (*keep, "n")
+            job = {k: job[k] for k in keep if k in job}
         elif job.get("kind") in ("series", "movie"):
             job = {k: v for k, v in job.items() if k not in ("url", "hash")}
         jobs[tag] = job
     result["jobs"] = jobs
+    if readiness:
+        result["_deliveries"] = _deliveries(st, jobs)
     return result
 
 
