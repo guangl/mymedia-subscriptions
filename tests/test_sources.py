@@ -1,0 +1,197 @@
+from contextlib import contextmanager
+
+import httpx
+import pytest
+
+from subscriptions import anibt, app, io, mikan, personal, torrents
+from subscriptions.engine import Engine
+from subscriptions.model import Show, parse, select
+from subscriptions.providers import feed
+
+XML = """<rss xmlns:a="https://anibt.net/xmlns/rss/1.0/"><channel><item>
+<title>Demo - 02 [1080P]</title><a:bgmId>1234</a:bgmId><a:animeTitle>測試番劇</a:animeTitle>
+<a:episode>2</a:episode><a:releaseId>rel_demo</a:releaseId></item></channel></rss>""".encode()
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch):
+    obj = Engine(tmp_path / "state.json")
+    monkeypatch.setattr(app, "engine", obj)
+    monkeypatch.setattr(app, "st", obj.state)
+    monkeypatch.setattr(app, "PREVIEW", True)
+    monkeypatch.setattr(anibt, "groups", lambda _: {"seriesNumberMap": []})
+    monkeypatch.setattr(torrents, "stats", lambda rows: None)
+    return obj
+
+
+def test_personal(engine, monkeypatch):
+    token = "example-private-token"
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        assert url == personal.ENDPOINT + "?key=" + token + "&limit=200"
+        assert not kwargs["follow_redirects"]
+        yield httpx.Response(200, content=XML)
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    app.command(
+        "anibt", {"link": personal.ENDPOINT + "?token=x&key=" + token + "&limit=200"}
+    )
+    app.command("anibt", {})
+    shows = engine.state["shows"]
+    assert len(shows) == 1 and engine.personal.path.stat().st_mode & 0o777 == 0o600
+    assert (
+        token not in engine.file.read_text()
+        and token.encode() not in app.command("state", {}).body
+    )
+    key = next(iter(shows))
+    show = Show(**shows[key])
+    assert show.title == "测试番剧"
+    _, picks, errors, _, _ = engine.evaluate(key, show)
+    assert not errors and list(picks) == [2]
+    app.command("delete", {"key": key})
+    app.command("anibt", {})
+    assert not shows
+    app.command("anibt", {"disconnect": True})
+    assert not engine.personal.path.exists()
+    assert not engine.state["jobs"]
+
+
+def test_invalid_personal_links():
+    for url in [
+        "http://anibt.net/rss/subscriptions.xml?key=x",
+        personal.ENDPOINT + "?key=x&limit=201",
+        personal.ENDPOINT + "?key=x&key=x",
+        "https://anibt.net@localhost/rss/subscriptions.xml?key=x",
+    ]:
+        with pytest.raises(ValueError):
+            personal.credentials(url)
+
+
+def test_personal_preserves_local(engine, monkeypatch):
+    app.command("save", {"show": {"kind": "anime", "bgm": 1234, "title": "原作"}})
+    monkeypatch.setattr(
+        personal, "read_feed", lambda _: list(parse(XML, personal=True))
+    )
+    engine.personal.sync(personal.ENDPOINT + "?key=test")
+    assert len(engine.state["shows"]) == 1
+    assert list(engine.state["shows"].values())[0]["feeds"][0]["url"] == feed(1234)
+    engine.personal.sync(disconnect=True)
+    assert next(iter(engine.state["shows"].values()))["enabled"]
+
+
+def test_merge_and_source_outage(engine, monkeypatch):
+    show = Show(bgm=1234, automatic=True, title="示例", feeds=[dict(url=feed(1234))])
+
+    def rss(*args, **kw):
+        return XML
+
+    monkeypatch.setattr(anibt.rss, "get", rss)
+    candidate = {
+        **next(parse(XML)),
+        "url": "https://mikanani.me/Download/123/example.torrent",
+    }
+    monkeypatch.setattr(mikan, "releases", lambda s: [candidate])
+    rows, picks, *_ = engine.evaluate("k", show, True)
+    assert len(rows) == 2 and list(picks) == [2]
+
+    def fail(*args, **kwargs):
+        raise OSError()
+
+    monkeypatch.setattr(anibt.rss, "get", fail)
+    assert engine.evaluate("k", show, True)[1][2]["url"] == candidate["url"]
+    monkeypatch.setattr(anibt.rss, "get", rss)
+    monkeypatch.setattr(mikan, "releases", fail)
+    assert engine.evaluate("k", show, True)[1][2]["url"].endswith("rel_demo.torrent")
+
+
+def test_mikan_identity(monkeypatch):
+    monkeypatch.setattr(mikan, "current", lambda _: [("10", "同名"), ("11", "同名")])
+    monkeypatch.setattr(mikan, "subject", lambda mid, _: int(mid) + 100)
+    assert mikan.lookup(111, "同名", 0) == "11"
+    assert mikan.lookup(115, "同名", 0) is None
+
+
+def test_conversion_and_other_download(monkeypatch):
+    statuses = [202, 200]
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        assert method == "POST" and url.endswith("/api/magnet-to-torrent")
+        assert "passkey" not in str(kwargs)
+        yield httpx.Response(
+            statuses.pop(0), headers={"Retry-After": "1"}, content=b"d4:infodee"
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    monkeypatch.setattr(torrents.time, "sleep", lambda n: None)
+    assert (
+        torrents.convert("magnet:?xt=urn:btih:" + "a" * 40 + "&tr=passkey")
+        == b"d4:infodee"
+    )
+    urls = []
+    monkeypatch.setattr(app, "fetch", lambda url: urls.append(url) or b"d4:infodee")
+    assert (
+        app.command("torrent", {"source": "https://anibt.net/other-release/orel_demo"})[
+            "name"
+        ]
+        == "orel_demo.torrent"
+    )
+    assert urls == ["https://anibt.net/api/other-torrent/orel_demo.torrent"]
+    with pytest.raises(ValueError):
+        app.command("torrent", {"source": "https://localhost/private"})
+
+
+def test_tracker_and_upload(monkeypatch):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json=[] if request.method == "GET" else {})
+
+    monkeypatch.setenv("QB_URL", "http://localhost")
+    monkeypatch.delenv("QB_USER", raising=False)
+    monkeypatch.setattr(io, "fetch", lambda url: b"d4:infodee")
+    qb = io.QB()
+    qb.client.close()
+    qb.client = httpx.Client(transport=httpx.MockTransport(handle))
+    qb.add(dict(url=torrents.torrent_url("rel_demo"), tag="test"))
+    qb.ensure_tracker("hash")
+    assert b"application/x-bittorrent" in calls[0].content
+    assert (
+        calls[2].url.path.endswith("addTrackers")
+        and b"tracker.anibt.net" in calls[2].content
+    )
+    qb.client.close()
+
+
+def test_tracker_seeder_tie_and_outage(monkeypatch):
+    from_rows = list(parse(XML))
+    rows = from_rows + [{**from_rows[0], "url": torrents.torrent_url("rel_second")}]
+
+    def stats(*args, **kwargs):
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", args[0]),
+            json={
+                "statsByRelease": {
+                    "release": {
+                        "rel_demo": {"state": "missing"},
+                        "rel_second": {"state": "fresh", "seeders": 8},
+                    }
+                }
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", stats)
+    torrents.stats(rows)
+    assert "seeders" not in rows[0]
+    show = Show(title="Demo", automatic=True, feeds=[dict(url=feed(1234))])
+    assert select(show, [rows], {}, set(), {}, {})[1][2]["url"] == rows[1]["url"]
+
+    def fail(*args, **kwargs):
+        raise httpx.ReadTimeout("test")
+
+    monkeypatch.setattr(httpx, "post", fail)
+    torrents.stats(from_rows)
+    assert "seeders" not in from_rows[0]

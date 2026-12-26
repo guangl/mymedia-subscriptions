@@ -1,0 +1,234 @@
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import torrents
+from .model import SUB, VIDEO, inventory
+
+ROOT = Path(os.getenv("LIBRARY", "library")).resolve()
+STAGE = Path(os.getenv("STAGE", "downloads")).resolve()
+REMOTE = os.getenv("QB_STAGE", "/downloads/media-subscriptions").rstrip("/")
+MARKER = ".media-subscriptions-root"
+UA = {"User-Agent": "MediaSubscriptions/0.1 (personal anime calendar)"}
+
+
+def fetch(url, **kw):
+    u = urlsplit(url)
+    if u.scheme != "https" or not u.hostname or u.username or u.port not in (None, 443):
+        raise ValueError("仅支持公网 HTTPS")
+    if any(
+        not ipaddress.ip_address(a[4][0]).is_global
+        for a in socket.getaddrinfo(u.hostname, 443)
+    ):
+        raise ValueError("拒绝非公网来源")
+    data = bytearray()
+    with httpx.stream("GET", url, headers=UA, timeout=12, **kw) as response:
+        response.raise_for_status()
+        for chunk in response.iter_bytes(65536):
+            data.extend(chunk)
+            if len(data) > 8388608:
+                raise ValueError("响应超限")
+    return bytes(data)
+
+
+def guard():
+    if ROOT in STAGE.parents or STAGE in ROOT.parents or STAGE == ROOT:
+        raise ValueError("下载目录和媒体库必须相互独立")
+    for path in [ROOT, STAGE]:
+        if not (path / MARKER).is_file():
+            raise ValueError(f"{path} 挂载标记缺失")
+        if shutil.disk_usage(path).free < int(os.getenv("MIN_GIB", "5")) * 2**30:
+            raise ValueError("磁盘空间不足")
+
+
+def directory(show):
+    folder = ROOT / show.title / f"Season {show.season}"
+    if folder.resolve() != folder:
+        raise ValueError("拒绝符号链接")
+    return folder
+
+
+def probe(path):
+    out = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-show_entries",
+            "stream=codec_type,width,height:format=duration",
+            "-of",
+            "json",
+            path,
+        ],
+        capture_output=True,
+        timeout=40,
+        check=True,
+    )
+    info = json.loads(out.stdout)
+    videos = [x for x in info["streams"] if x["codec_type"] == "video"]
+    if not videos or float(info["format"].get("duration", 0)) <= 0:
+        raise ValueError("视频检测失败")
+    return videos[0]["height"]
+
+
+def link(source, target):
+    try:
+        os.link(source, target)
+    except OSError as exc:
+        if exc.errno != 18:
+            raise
+        with target.open("xb") as f, source.open("rb") as src:
+            shutil.copyfileobj(src, f)
+
+
+def install(s, j, previous):
+    guard()
+    folder = directory(s)
+    n = j["n"]
+    stage = STAGE / j["tag"]
+    if stage.resolve() != stage or not stage.is_dir():
+        raise ValueError("下载目录映射错误")
+    files = [p for p in stage.rglob("*") if p.is_file() and p.resolve() == p]
+    videos = [p for p in files if p.suffix.lower() in VIDEO]
+    if len(videos) != 1:
+        raise ValueError("需人工确认多文件或空任务")
+    src = videos[0]
+    height = probe(src)
+    if s.automatic and height < 1080:
+        raise ValueError("实测视频分辨率不足，已阻止入库")
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / (s.target(n) + src.suffix.lower())
+    current = inventory(folder, s.season).get(n, [])
+    backup = None
+    if current:
+        if (
+            current != [dest]
+            or not s.upgrade
+            or n in s.locked
+            or not previous
+            or previous["score"] >= j["score"]
+            or previous.get("identity") != identity(dest)
+            or height < probe(dest)
+        ):
+            raise ValueError("保留已有文件，版本或质量冲突")
+        backup = folder / ("." + j["tag"] + ".bak")
+        os.link(dest, backup)
+    temp = folder / ("." + j["tag"] + ".part")
+    try:
+        link(src, temp)
+        for sub in files:
+            if sub.suffix.lower() not in SUB:
+                continue
+            subs = folder / "Subs"
+            if subs.is_symlink():
+                raise ValueError("拒绝字幕目录链接")
+            subs.mkdir(exist_ok=True)
+            tail = sub.name.removeprefix(src.stem)
+            target = subs / (dest.stem + (tail if tail.startswith(".") else "." + tail))
+            if target.exists():
+                if not target.samefile(sub):
+                    raise ValueError("字幕冲突")
+            else:
+                link(sub, target)
+        if backup:
+            os.replace(temp, dest)
+        else:
+            os.link(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
+    return dict(
+        score=j["score"],
+        url=j["url"],
+        path=str(dest),
+        identity=identity(dest),
+        backup=str(backup) if backup else "",
+        previous={
+            k: v for k, v in (previous or {}).items() if k not in ("backup", "previous")
+        },
+    )
+
+
+def identity(path):
+    stat = path.stat()
+    return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+class QB:
+    def __init__(self):
+        self.url = os.environ["QB_URL"].rstrip("/") + "/api/v2/"
+        self.client = httpx.Client(timeout=15)
+        if os.getenv("QB_USER"):
+            if (
+                self.client.post(
+                    self.url + "auth/login",
+                    data={
+                        "username": os.environ["QB_USER"],
+                        "password": os.environ["QB_PASSWORD"],
+                    },
+                )
+                .raise_for_status()
+                .text.strip()
+                != "Ok."
+            ):
+                raise ValueError("下载器登录失败")
+
+    def tasks(self):
+        return self.client.get(self.url + "torrents/info").raise_for_status().json()
+
+    def add(self, j):
+        data = {
+            "savepath": REMOTE + "/" + j["tag"],
+            "tags": j["tag"],
+            "autoTMM": "false",
+        }
+        files = None
+        torrent = None
+        if j["url"].startswith("magnet:"):
+            if j.get("aniBT"):
+                try:
+                    torrent = torrents.convert(j["url"])
+                except (httpx.HTTPError, ValueError, OSError):
+                    pass
+            if torrent is None:
+                data["urls"] = j["url"]
+        else:
+            rid = torrents.release_id(j["url"])
+            torrent = fetch(torrents.torrent_url(rid) if rid else j["url"])
+        if torrent is not None:
+            if not torrent.startswith(b"d"):
+                raise ValueError("无效种子")
+            files = {
+                "torrents": ("episode.torrent", torrent, "application/x-bittorrent")
+            }
+        response = self.client.post(
+            self.url + "torrents/add", data=data, files=files
+        ).raise_for_status()
+        if response.text.strip() == "Fails.":
+            raise ValueError("下载器拒绝任务")
+
+    def ensure_tracker(self, hash_id):
+        current = (
+            self.client.get(self.url + "torrents/trackers", params={"hash": hash_id})
+            .raise_for_status()
+            .json()
+        )
+        if not any(t.get("url") == torrents.TRACKER for t in current):
+            self.client.post(
+                self.url + "torrents/addTrackers",
+                data={"hash": hash_id, "urls": torrents.TRACKER},
+            ).raise_for_status()
+
+    def action(self, action, hash_id):
+        self.client.post(
+            self.url + "torrents/" + action,
+            data={"hashes": hash_id, "deleteFiles": "false"},
+        ).raise_for_status()

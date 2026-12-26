@@ -1,0 +1,290 @@
+import subprocess
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from subscriptions import app, io
+from subscriptions.engine import Engine
+from subscriptions.localization import localize
+from subscriptions.model import Show, inventory, migrate, parse, select
+
+URL = "https://example.org/feed"
+XML = b'<rss><channel><item><title>[Team] Test - 28v2 [1080P]</title><enclosure url="https://example.org/28.torrent" /></item></channel></rss>'
+
+
+def show(**kw):
+    return Show(
+        title="Test (2026) [tmdbid=4]",
+        season=2,
+        feeds=[dict(url=URL, offset=-27)],
+        **kw,
+    )
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    for name in ["ROOT", "STAGE"]:
+        p = tmp_path / name
+        p.mkdir()
+        (p / io.MARKER).touch()
+        monkeypatch.setattr(io, name, p)
+    monkeypatch.setenv("TOKEN", "0123456789abcdef")
+    engine = Engine(tmp_path / "state.json")
+    monkeypatch.setattr(app, "engine", engine)
+    monkeypatch.setattr(app, "st", engine.state)
+    engine.state["shows"]["x"] = show().model_dump()
+    return engine
+
+
+def test_migrate():
+    row = dict(
+        title="番剧",
+        season=1,
+        url=URL,
+        enable=True,
+        notDownload=[2.0],
+        weekLabel="星期一",
+        standbyRssList=[{"url": URL + "2", "offset": -27}],
+    )
+    s = next(iter(migrate([row]).values()))
+    assert s["day"] == 1 and s["skip"] == [2] and s["feeds"][1]["offset"] == -27
+    with pytest.raises(ValueError):
+        migrate([row, row])
+
+
+def test_filter():
+    rows = list(parse(XML))
+    for s, have, busy, yes in [
+        (show(), {}, set(), True),
+        (show(skip=[1]), {}, set(), False),
+        (show(), {1: []}, set(), False),
+        (show(), {}, {1}, False),
+        (show(include=["{{Team}}:CHS"]), {}, set(), True),
+        (show(include=["{{Team}}:CHS", "内封", "简|繁"]), {}, set(), True),
+        (show(include=["{{Team}}:CHS", "2160p"]), {}, set(), False),
+    ]:
+        _, p = select(s, [rows], have, busy, {}, {})
+        assert bool(p) == yes
+    assert rows[0]["ep"] == 28
+    alt = {**rows[0], "title": rows[0]["title"] + " CHT"}
+    _, picks = select(
+        show(include=["{{Team}}:CHT"]), [[rows[0], alt]], {}, set(), {}, {}
+    )
+    assert picks[1]["title"] == alt["title"]
+
+
+def test_backup_wait():
+    s = show(wait=1)
+    s.feeds.append(s.feeds[0])
+    seen = {}
+    for t, yes in [(1, False), (3602, True)]:
+        _, p = select(s, [[], list(parse(XML))], {}, set(), {}, seen, t)
+        assert bool(p) == yes
+
+
+def test_guard(env):
+    (io.ROOT / io.MARKER).unlink()
+    with pytest.raises(ValueError):
+        io.guard()
+    with pytest.raises(ValueError):
+        Show(title="../escape", feeds=[dict(url=URL)])
+
+
+def sample(path, color):
+    path.mkdir()
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color={color}:size=320x240:duration=1",
+            "-c:v",
+            "mpeg4",
+            str(path / "test.mkv"),
+        ],
+        check=True,
+    )
+
+
+def test_restart_upgrade_rollback(env):
+    class Fake:
+        def add(self, j):
+            self.j = j
+
+    qb = Fake()
+    env.state["live"] = True
+    env.cache[URL] = (time.time(), list(parse(XML)))
+    assert env.scan("x", qb, 5) == 4
+    assert env.scan("x", qb, 5) == 5
+    j = qb.j
+    stage = io.STAGE / j["tag"]
+    sample(stage, "blue")
+    (stage / "test.chs.ass").write_text("subtitle")
+    restored = Engine(env.file)
+    task = dict(
+        tags=j["tag"],
+        save_path=io.REMOTE + "/" + j["tag"],
+        state="stalledUP",
+        hash="hash",
+        progress=1,
+    )
+    restored.sync(qb, [task])
+    assert restored.state["jobs"][j["tag"]]["state"] == "完成"
+    folder = io.directory(show())
+    dest = inventory(folder, 2)[1][0]
+    assert dest.name == "Test S02E01.mkv"
+    assert (folder / "Subs/Test S02E01.chs.ass").read_text() == "subtitle"
+    old = io.identity(dest)
+    hist = restored.state["history"]["x"]
+    sample(io.STAGE / "revision", "red")
+    hist["1"] = io.install(
+        show(upgrade=True),
+        dict(tag="revision", n=1, score=j["score"] + 1, url="new"),
+        hist["1"],
+    )
+    assert io.identity(dest) != old
+    env.state.update(restored.state)
+    app.command("rollback", dict(key="x", n=1))
+    assert io.identity(dest) == old and env.state["shows"]["x"]["locked"] == [1]
+
+
+def test_api(env):
+    client = TestClient(app.app)
+    assert client.post("/api/state", json={}).status_code == 401
+    client.headers["Authorization"] = "Bearer 0123456789abcdef"
+    assert not client.post("/api/state", json={}).json()["live"]
+    assert (
+        client.post("/api/save", json={"show": show().model_dump()}).status_code == 400
+    )
+    assert client.post("/api/toggle", json={"keys": ["x"], "enabled": False}).is_success
+    assert not Engine(env.file).state["shows"]["x"]["enabled"]
+
+
+def test_preview_rejects_all_download_controls(env, monkeypatch):
+    monkeypatch.setattr(app, "PREVIEW", True)
+    for action in [
+        "start",
+        "cutover",
+        "stop",
+        "rollback",
+        "startTask",
+        "deleteTask",
+        "retry",
+    ]:
+        with pytest.raises(ValueError, match="验收副本"):
+            app.command(action, {})
+    assert not env.state["live"]
+
+
+def test_summary_keeps_library_identity(env):
+    data = app.command("state", {})
+    assert b'"title":"Test"' in data.body
+    assert env.state["shows"]["x"]["title"] == "Test (2026) [tmdbid=4]"
+
+
+def test_discovery_requires_an_explicit_supported_type(env):
+    with pytest.raises(ValueError, match="请选择媒体类型"):
+        app.command("discover", {"q": "作品"})
+    with pytest.raises(ValueError, match="暂不支持"):
+        app.command("discover", {"kind": "movie", "q": "作品"})
+
+
+def test_one_tap(env):
+    item = {
+        "kind": "anime",
+        "title": "测试 第二季",
+        "bgm": 123,
+        "include": ["ignore"],
+        "enabled": False,
+    }
+    app.command("save", {"show": item})
+    new = next(s for s in env.state["shows"].values() if s["bgm"] == 123)
+    assert new["automatic"] and new["enabled"] and not new["include"]
+    assert new["season"] == 2 and new["feeds"][0]["url"].endswith("bgmId=123")
+    with pytest.raises(ValueError, match="已订阅"):
+        app.command("save", {"show": item})
+
+
+def test_calendar_translation():
+    raw = "ニンジャラ / 泡泡糖忍戰"
+    row = localize([dict(title=raw, bgm=111)])[0]
+    assert row["title"] == "泡泡糖忍战" and row["originalTitle"] == raw
+
+
+def test_automatic_selection():
+    base = next(parse(XML))
+    rows = [
+        {**base, "title": "Season 2 - 28 " + name}
+        for name in [
+            "720p CHS",
+            "1080p RAW",
+            "1080p 合集 CHS",
+            "1080p EN",
+            "1080p CHS",
+            "2160p CHT",
+        ]
+    ]
+    results, picks = select(show(automatic=True), [rows], {}, set(), {}, {})
+    assert results[0]["reason"] and results[2]["reason"]
+    for row in [rows[1], rows[3], {**base, "title": "1080p 生肉", "subtitle": "NONE"}]:
+        assert (
+            select(show(automatic=True), [[row]], {}, set(), {}, {})[1][1]["title"]
+            == row["title"]
+        )
+    assert select(show(automatic=True), [[rows[1], rows[3]]], {}, set(), {}, {})[1][1][
+        "title"
+    ].endswith("EN")
+    assert picks[1]["title"].endswith("1080p CHS")
+
+
+def test_weekly_offsets():
+    s = Show(title="测试", feeds=[dict(url=URL)], automatic=True)
+    rows = [
+        {
+            **next(parse(XML)),
+            "title": f"Season 2 - {n + d} [1080p CHS]",
+            "ep": n + d,
+            "group": str(d),
+            "published": n * 604800 + d,
+        }
+        for n in range(13, 16)
+        for d in (0, 27)
+    ]
+    assert set(select(s, [rows], {}, set(), {}, {})[1]) == {13, 14, 15}
+    assert set(select(s, [rows[:4]], {}, set(), {}, {})[1]) == {13, 14, 40, 41}
+
+
+def test_auto_delivery(env):
+    s = show(automatic=True)
+    job = dict(tag="sample", n=1, score=100, url=URL, subtitle="INTERNAL")
+    stage = io.STAGE / job["tag"]
+    sample(stage, "black")
+    with pytest.raises(ValueError, match="分辨率"):
+        io.install(s, {**job, "subtitle": "EMBEDDED"}, None)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=1920x1080:duration=0.2",
+            "-c:v",
+            "mpeg4",
+            str(stage / "test.mkv"),
+        ],
+        check=True,
+    )
+    io.install(s, {**job, "subtitle": "NONE", "n": 2}, None)
+    assert (io.directory(s) / (s.target(2) + ".mkv")).is_file()
+    (stage / "test.chs.srt").write_text("1\n00:00:00,000 --> 00:00:00,100\n字幕\n")
+    io.install(s, job, None)
+    folder = io.directory(s)
+    assert (folder / (s.target(1) + ".mkv")).is_file()
+    assert "字幕" in (folder / "Subs" / (s.target(1) + ".chs.srt")).read_text()

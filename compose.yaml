@@ -1,0 +1,23 @@
+services:
+  media-subscriptions:
+    build: .
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    ports: ["127.0.0.1:8879:8879"]
+    environment:
+      TOKEN: ${TOKEN:?}
+      QB_URL: ${QB_URL:?}
+      QB_USER: ${QB_USER:-}
+      QB_PASSWORD: ${QB_PASSWORD:-}
+      QB_STAGE: ${QB_STAGE:-/downloads/media-subscriptions}
+      MYMEDIA_TRANSLATION_URL: ${MYMEDIA_TRANSLATION_URL:-}
+      MYMEDIA_TRANSLATION_TOKEN: ${MYMEDIA_TRANSLATION_TOKEN:-}
+      WEBHOOK: ${WEBHOOK:-}
+      LIBRARY: /library
+      STAGE: /stage
+      STATE: /data/state.json
+      TZ: Asia/Shanghai
+    volumes:
+      - ${LIBRARY:?}:/library
+      - ${STAGE:?}:/stage
+      - ./data:/data
