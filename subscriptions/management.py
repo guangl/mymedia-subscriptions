@@ -4,6 +4,7 @@ import time
 from uuid import uuid4
 
 from .model import Show, migrate, season_number
+from .people.rules import remember_removal
 from .providers import feed
 from .video import service as video
 from .video.model import KINDS, Video, filename, parse_show, video_input
@@ -88,6 +89,7 @@ def delete(engine, key):
     if shows[key]["kind"] == "av":
         st["history"].pop(key, None)
         st["jobs"] = {tag: j for tag, j in st["jobs"].items() if j["key"] != key}
+    remember_removal(st.get("people", {}), shows[key])
     del shows[key]
     for k in ("status", "seen"):
         st[k].pop(key, None)

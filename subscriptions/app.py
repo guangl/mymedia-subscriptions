@@ -102,12 +102,15 @@ def command(action, b):
         "preview",
         "template",
         "discover",
+        "people",
         "anibt",
         "torrent",
         "interval",
         "refresh",
     ):
         raise ValueError("验收副本禁止调度和下载")
+    if action == "people":
+        return engine.people.command(b)
     if action == "torrent":
         value = b.get("source", "").strip()
         if value.startswith("magnet:?"):
@@ -151,7 +154,7 @@ def command(action, b):
         rows, _, errors, have, _ = engine.evaluate(key, Show(**b["show"]), True)
         return dict(rows=rows, errors=errors, have=sorted(have))
     if action in ("preflight", "cutover"):
-        if st["live"] or st["shows"] or st["jobs"]:
+        if st["live"] or st["shows"] or st["jobs"] or st.get("people"):
             raise ValueError("切换仅适用于空实例")
         incoming = migrate(b["rows"], b.get("exclude"))
         if not incoming:
@@ -212,7 +215,7 @@ def command(action, b):
     with engine.operations, engine.lock:
         shows = st["shows"]
         if action == "cutover":
-            if st["live"] or shows or st["jobs"]:
+            if st["live"] or shows or st["jobs"] or st.get("people"):
                 raise ValueError("切换仅适用于空实例")
             st["interval"] = max(1, min(1440, int(b["interval"])))
             shows.update(incoming)
@@ -245,6 +248,8 @@ def command(action, b):
         elif action == "interval":
             st["interval"] = max(1, min(1440, int(b["minutes"])))
         elif action == "refresh":
+            if not key:
+                engine.people.request_check()
             for i in [key] if key else shows:
                 if i not in shows:
                     raise ValueError("订阅不存在")

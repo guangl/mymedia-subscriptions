@@ -2,6 +2,7 @@
 
 import pytest
 
+from subscriptions.people.rules import follow
 from subscriptions.video.state import public_state
 
 
@@ -76,3 +77,25 @@ def test_compact_episode_keeps_the_number_for_catalog_verification(state):
     state["shows"]["a"]["kind"] = "series"
     state["jobs"]["release"].update(kind="series", n=1)
     assert public_state(state, compact=True)["jobs"]["release"]["n"] == 1
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_person_rules_and_receipts_share_the_same_visibility(
+    state, monkeypatch, compact
+):
+    monkeypatch.setenv("AV_SOURCE", "torrents-csv")
+    rules = state["people"] = {}
+    follow(rules, ("movie", "actor", "wikidata:Q7"), "示例演员", set(), 1)
+    follow(rules, ("av", "actress", "javdb:demo"), "私密示例", {"hidden-marker"}, 1)
+    result = public_state(state, compact=compact, readiness=True)
+    assert [p["kind"] for p in result["people"]] == ["movie", "av"]
+    assert all("seen" not in p for p in result["people"])
+    assert result["shows"]["a"]["source"] == "Torrents.csv"
+    assert result["_deliveries"] == {"release": [3, 18, 300, 1710000000000000002]}
+
+    monkeypatch.delenv("AV_LIBRARY")
+    hidden = public_state(state, compact=compact, readiness=True)
+    assert [p["kind"] for p in hidden["people"]] == ["movie"]
+    assert not hidden["shows"] and not hidden["jobs"] and not hidden["_deliveries"]
+    assert "私密示例" not in str(hidden)
+    assert len(state["people"]) == 2

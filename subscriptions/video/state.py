@@ -1,5 +1,6 @@
 """Keep private delivery data and internal indexer details off the wire."""
 
+from ..people.rules import visible
 from . import av
 from .av.sources import CONFIG_ERROR, INDEX_ERROR
 from .library import private_enabled
@@ -53,10 +54,11 @@ def _deliveries(st, jobs):
 
 
 def public_state(st, *, compact=False, readiness=False):
+    private = private_enabled()
     hidden = set()
-    if not private_enabled():
+    if not private:
         hidden = {key for key, sub in st["shows"].items() if sub["kind"] == "av"}
-    result = dict(st, inventory={})
+    result = dict(st, inventory={}, people=visible(st.get("people", {}), private))
     # This private projection must only come from current, visible receipts.
     result.pop("_deliveries", None)
     label = av.label()
@@ -84,7 +86,8 @@ def public_state(st, *, compact=False, readiness=False):
         # Keep all show fields for Web backup. Only the in-process summary
         # needs status. Never serialize the per-release decisions in this view.
         result = {
-            k: result[k] for k in ("live", "interval", "events", "shows", "status")
+            k: result[k]
+            for k in ("live", "interval", "events", "shows", "status", "people")
         }
     jobs = {}
     for tag, job in st["jobs"].items():

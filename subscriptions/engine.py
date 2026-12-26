@@ -11,6 +11,7 @@ import httpx
 from . import anibt, mikan, personal, torrents, transfers
 from .io import QB, REMOTE, directory, fetch, guard, install
 from .model import Show, inventory, parse, select
+from .people.service import People
 from .providers import BGM, feed
 from .video import library
 from .video import service as video
@@ -50,6 +51,7 @@ class Engine:
             json.loads(self.file.read_text()) if self.file.exists() else initial()
         )
         self.personal = personal.Personal(self)
+        self.people = People(self)
         self.cache = {}
         self.wake = threading.Event()
 
@@ -463,6 +465,7 @@ class Engine:
         try:
             self.sync(qb, qb.tasks())
             self.personal.sync(automatic=True)
+            self.people.check_due()
             remaining = max(
                 0, 5 - sum(j["at"] > time.time() - 900 for j in st["jobs"].values())
             )
