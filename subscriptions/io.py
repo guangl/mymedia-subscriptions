@@ -192,9 +192,9 @@ def publish_selected(s, j, previous, stage, files, *, measured=None):
     folder = directory(s)
     n = j["n"]
     videos = [p for p in files if p.suffix.lower() in VIDEO]
-    extra = None
-    if s.kind == "av" and len(videos) == 2:
-        src, extra, files = delivery.private_pair(stage, s.title, videos, files)
+    extras = []
+    if s.kind == "av" and len(videos) > 1:
+        src, extras, files = delivery.private_bundle(stage, s.title, videos, files)
     elif len(videos) == 1:
         src = videos[0]
     else:
@@ -202,7 +202,7 @@ def publish_selected(s, j, previous, stage, files, *, measured=None):
     video = isinstance(s, Video)
     dest = folder / (s.target(n) + src.suffix.lower())
     delivered, backup = delivery.publish(
-        s, j, previous, src, files, dest, measured or probe, directory, extra=extra
+        s, j, previous, src, files, dest, measured or probe, directory, extras=extras
     )
     return dict(
         score=j["score"],

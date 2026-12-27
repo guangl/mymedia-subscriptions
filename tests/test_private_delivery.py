@@ -225,3 +225,29 @@ def assert_blocked(release):
     assert not box.control and len(box.adds) == 1
     assert not box.worker.state["events"] and not box.worker.state["outbox"]
     assert CODE not in job["error"] and NOTICE not in job["error"]
+
+
+@pytest.mark.parametrize("fault", ["", "long", "number", "part", "large"])
+def test_multiple_short_promos_never_replace_the_feature(release, fault):
+    other = release.folder / "社 區 最 新 情 報.mp4"
+    shutil.copyfile(release.clip, other)
+    pad(release.main, 7 * 1024 * MIB)
+    pad(release.clip, 14 * MIB)
+    pad(other, 15 * MIB)
+    if fault == "long":
+        other.unlink()
+        generate(other, 95)
+    elif fault == "number":
+        other.rename(other.with_name("直播 ZZZ-006.mp4"))
+    elif fault == "part":
+        other.rename(other.with_name("直播 CD2.mp4"))
+    elif fault == "large":
+        pad(other, 33 * MIB)
+    if fault:
+        assert_blocked(release)
+        return
+    release.box.sync()
+    dest = io.directory(release.box.show) / f"{CODE}.mp4"
+    assert dest.stat().st_size == release.main.stat().st_size
+    assert other.exists() and release.clip.exists()
+    assert [dest] == list(dest.parent.glob("*.mp4"))

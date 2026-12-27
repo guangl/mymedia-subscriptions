@@ -79,28 +79,31 @@ def release_files(stage, files):
     ]
 
 
-def private_pair(stage, code, videos, files):
-    """Allow one unnumbered clip only alongside an independently identified feature."""
-    main, extra = videos
-    if not av.matches(main.stem, code):
-        main, extra = extra, main
-    clip = normalize("NFKC", extra.stem)
+def private_bundle(stage, code, videos, files):
+    """Never select by size alone or discard a second plausible feature."""
+    candidates = [p for p in videos if av.matches(p.stem, code)]
+    if len(candidates) != 1 or not 2 <= len(videos) <= 5:
+        raise ValueError("需人工确认多文件或空任务")
+    main = candidates[0]
+    extras = [p for p in videos if p != main]
     if (
         main.parent.parent != stage
-        or main.parent != extra.parent
         or main.suffix.lower() != ".mp4"
-        or extra.suffix.lower() != ".mp4"
         or not av.matches(main.parent.name, code)
-        or not av.matches(main.stem, code)
         or av.extract(main.stem) != code
-        or av.extract(clip) is not None
-        # extract() also returns None for conflicting numbers. Applying the
-        # candidate rules to the combined names rejects those and split sets.
-        or not av.matches(f"{code} {clip}", code)
-        or _AMBIGUOUS_EXTRA.search(clip)
-        or matching.HEIGHT.search(clip)
     ):
         raise ValueError("需人工确认多文件或空任务")
+    for extra in extras:
+        clip = normalize("NFKC", extra.stem)
+        if (
+            main.parent != extra.parent
+            or extra.suffix.lower() != ".mp4"
+            or av.extract(clip) is not None
+            or not av.matches(f"{code} {clip}", code)
+            or _AMBIGUOUS_EXTRA.search(clip)
+            or matching.HEIGHT.search(clip)
+        ):
+            raise ValueError("需人工确认多文件或空任务")
     captions = [
         p
         for p in files
@@ -109,7 +112,7 @@ def private_pair(stage, code, videos, files):
         and (p.stem == main.stem or p.stem.startswith(main.stem + "."))
         and av.matches(p.stem, code)
     ]
-    return main, extra, captions
+    return main, extras, captions
 
 
 def inspect_media(source, probe, *, require_audio):
@@ -143,23 +146,37 @@ def inspect_media(source, probe, *, require_audio):
     return publication.verify(source, original), result
 
 
-def _inspect_pair(main, extra, probe):
+def _inspect_bundle(main, extras, probe):
     original = publication.regular(main)
-    clip = publication.regular(extra)
+    clips = [(path, publication.regular(path)) for path in extras]
+    # Keep the previous single-clip limits. Several bundled advertisements
+    # have a separate aggregate budget and must identify themselves as such.
+    multiple = len(clips) > 1
     if (
-        not 0 < clip.st_size <= 4 * 1024**2
-        or original.st_size < 512 * 1024**2
-        or clip.st_size * 1000 > original.st_size
+        original.st_size < 512 * 1024**2
+        or sum(c.st_size for _, c in clips) * (100 if multiple else 1000)
+        > original.st_size
     ):
         raise ValueError("需人工确认多文件或空任务")
+    for path, clip in clips:
+        if not 0 < clip.st_size <= (32 if multiple else 4) * 1024**2:
+            raise ValueError("需人工确认多文件或空任务")
+        if multiple and not re.search(
+            r"直播|社[区區]|[广廣]告|入口|[导導]航|宣[传傳]|公告|地址|[网網]址|promo|trailer",
+            re.sub(r"\s+", "", path.stem),
+            re.I,
+        ):
+            raise ValueError("需人工确认多文件或空任务")
     detailed = partial(probe, with_duration=True)
-    _, (_, seconds) = inspect_media(extra, detailed, require_audio=False)
-    if not 0 < seconds <= 30:
-        raise ValueError("需人工确认多文件或空任务")
+    for path, _ in clips:
+        _, (_, seconds) = inspect_media(path, detailed, require_audio=False)
+        if not 0 < seconds <= (90 if multiple else 30):
+            raise ValueError("需人工确认多文件或空任务")
     _, (height, duration) = inspect_media(main, detailed, require_audio=True)
     if duration < 40 * 60:
         raise ValueError("需人工确认多文件或空任务")
-    publication.verify(extra, clip)
+    for path, clip in clips:
+        publication.verify(path, clip)
     return publication.verify(main, original), height
 
 
@@ -204,14 +221,14 @@ def _revision(show, job, previous, current, dest, height, probe):
     return publication.Revision(dest, prior, dest.with_name("." + job["tag"] + ".bak"))
 
 
-def publish(show, job, previous, src, files, dest, probe, directory, *, extra=None):
+def publish(show, job, previous, src, files, dest, probe, directory, *, extras=()):
     n = job["n"]
     anime = show.kind == "anime"
     if not anime and matching.match(show, src.stem) != n:
         raise ValueError("视频文件与订阅不匹配，请人工确认")
     try:
-        if extra is not None:
-            original, height = _inspect_pair(src, extra, probe)
+        if extras:
+            original, height = _inspect_bundle(src, extras, probe)
         else:
             original, height = inspect_media(src, probe, require_audio=not anime)
         if anime and show.automatic and height < 1080:
