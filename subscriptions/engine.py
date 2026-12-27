@@ -604,6 +604,50 @@ class Engine:
             transfers.complete(self, show, job, receipt)
             self.save()
 
+    def check_paused(self, key):
+        """Reconcile disabled anime from disk only, including imported subscriptions."""
+        st = self.state
+        with self.lock:
+            entry = st["shows"].get(key)
+            info = st["status"].get(key, {})
+            if (
+                not entry
+                or entry["enabled"]
+                or entry["kind"] != "anime"
+                or info.get("finished")
+                or self.busy(key)
+                or time.time() - info.get("localCheck", 0) < st["interval"] * 60
+            ):
+                return
+            show = Show(**entry)
+        have = anime_library.inventory(directory(show), show)
+        end = show.end or show.total
+        missing = [
+            n
+            for n in range(show.start, end + 1)
+            if n not in have and n not in show.skip
+        ]
+        with self.lock:
+            if (
+                not st["live"]
+                or st["shows"].get(key) != show.model_dump()
+                or self.busy(key)
+            ):
+                return
+            info = st["status"].setdefault(key, {})
+            info.update(
+                localCheck=time.time(),
+                have=sorted(n for n in have if not show.total or n <= show.total),
+                gaps=missing,
+                finished=(
+                    end >= show.start
+                    and end in have
+                    and not missing
+                    and not show.upgrade
+                    and not show.renew
+                ),
+            )
+
     def cycle(self):
         st = self.state
         with self.operations:
@@ -634,13 +678,15 @@ class Engine:
             for key in list(st["shows"]):
                 if not st["live"]:
                     break
-                if (
-                    not st["shows"].get(key, {}).get("enabled")
-                    or time.time() - st["status"].get(key, {}).get("at", 0)
-                    < st["interval"] * 60
-                ):
-                    continue
                 try:
+                    if not st["shows"].get(key, {}).get("enabled"):
+                        self.check_paused(key)
+                        continue
+                    if (
+                        time.time() - st["status"].get(key, {}).get("at", 0)
+                        < st["interval"] * 60
+                    ):
+                        continue
                     remaining = self.scan(key, qb, remaining, scan)
                 except Exception as e:
                     with self.lock:

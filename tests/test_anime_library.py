@@ -248,3 +248,49 @@ def test_nonautomatic_write_path_does_not_follow_organized_episodes(box):
     receipt = io.install(s, dict(tag="one", n=13, score=99, url="new"), None)
     assert Path(receipt["path"]) == io.ROOT / TITLE / "Season 1" / "片名 S01E13.mkv"
     assert set(local(s)) == {12, 13}
+
+
+def test_disabled_import_tracks_local_files_without_fetching_or_resuming(box):
+    show(box, enabled=False, total=2)
+    folder = organized().parent
+    video(folder / "片名 S01E01.mp4")
+    video(folder / "片名 S01E03.mp4")
+    box.worker.cycle()
+    st = box.worker.state
+    info = st["status"]["k"]
+    assert info["have"] == [1] and info["gaps"] == [2] and not info["finished"]
+    video(folder / "片名 S01E02.mp4")
+    box.worker.cycle()
+    assert not info["finished"]
+    box.now += 60 * st["interval"]
+    box.worker.cycle()
+    assert info["finished"] and info["have"] == [1, 2] and info["gaps"] == []
+    assert not st["shows"]["k"]["enabled"] and not box.adds and not st["outbox"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(total=0),
+        dict(total=1, renew=True),
+        dict(total=1, upgrade=True),
+        dict(total=2, skip=[2]),
+    ],
+)
+def test_paused_does_not_assume_completion(box, options):
+    show(box, enabled=False, **options)
+    video(organized().parent / "片名 S01E01.mp4")
+    box.worker.cycle()
+    assert not box.worker.state["status"]["k"]["finished"]
+
+
+def test_resumed_during_inventory_is_not_overwritten(box, monkeypatch):
+    show(box, enabled=False, total=1)
+
+    def resume(*args):
+        box.worker.state["shows"]["k"]["enabled"] = True
+        return {1: []}
+
+    monkeypatch.setattr(anime_library, "inventory", resume)
+    box.worker.check_paused("k")
+    assert "k" not in box.worker.state["status"]

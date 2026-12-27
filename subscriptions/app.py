@@ -252,6 +252,7 @@ def command(action, b):
                     raise ValueError("订阅不存在")
                 info = st["status"].setdefault(i, {})
                 info["at"] = 0
+                info.pop("localCheck", None)
                 if shows[i]["kind"] == "series":
                     info.pop("metadata", None)
             engine.cache.clear()
@@ -266,7 +267,9 @@ def command(action, b):
             for i in b["keys"]:
                 shows[i]["enabled"] = bool(b["enabled"])
                 recovery.reset(engine, i)
-                st["status"].get(i, {}).pop("finished", None)
+                info = st["status"].get(i, {})
+                info.pop("finished", None)
+                info.pop("localCheck", None)
         elif action == "rollback":
             if shows[key]["kind"] != "anime":
                 raise ValueError("影视订阅不覆盖旧文件")
