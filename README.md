@@ -26,7 +26,7 @@
 | 电视剧 | 默认用 [TVmaze](https://www.tvmaze.com/api) 查询剧名、季和常规分集。仅补确认已播的单集，未确认全季集数时继续跟踪 |
 | 可选片库 | 配置 `TMDB_API_KEY` 后，新片名检索使用 [TMDB](https://developer.themoviedb.org/docs/search-and-query-for-details)。支持 v3 密钥和读取令牌。已有订阅保留原始来源编号 |
 | 电影和电视剧资源 | 默认查 [Torrents.csv](https://torrents-csv.com/)。同时配置 `PROWLARR_URL`、`PROWLARR_API_KEY` 可以改接 [Prowlarr](https://wiki.servarr.com/en/prowlarr/search) 中已启用的公开种子索引。只收取能验证种子哈希的结果。配置不全或访问失败时提示异常 |
-| 私密视频 | 搜索时仅在本服务规范化完整番号。默认 `AV_SOURCE=javdb-javbus`，调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。显式选择 `AV_SOURCE=torrents-csv` 才会向该公开索引发送规范化番号。这两种来源不自动互相回退。不同类型不共用关键词或候选缓存 |
+| 私密视频 | 搜索时仅在本服务规范化完整番号。默认 `AV_SOURCE=javdb-javbus`，调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。设置 `AV_SOURCE=torrents-csv` 仅使用该公开索引。设置 `AV_SOURCE=multi` 允许在片屿配置中切换来源，默认在两个站点无结果时按顺序向 Torrents.csv 和 APIBay 发送完整番号。已读取的 JavDB 人物片单可在进程内复用作品编号，下载前重新核对详情页。不同类型不共用关键词或候选缓存 |
 
 只订阅有权获取的内容。片名检索结果无法保证存在可用资源或做种者。新类型排除样片、冲突编号和不明确的合集。交付时会再次检查实际视频的名称、匹配结果、视频轨和音频轨，保留已有文件。已交付的文件被片屿改名或移动后，服务保留收据，防止重复下载。所有类型共用每 15 分钟最多 5 项新提交的额度。
 

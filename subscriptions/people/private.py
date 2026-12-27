@@ -280,6 +280,8 @@ def _codes(html, site, cards):
             continue
         if entries.setdefault(match[1], code) != code:
             entries[match[1]] = ""
+    if not bus:
+        sources.remember_details({code: key for key, code in entries.items() if code})
     return [code for code in entries.values() if code]
 
 

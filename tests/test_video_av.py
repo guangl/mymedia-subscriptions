@@ -616,3 +616,51 @@ def test_conflicting_visible_and_clipboard_detail_numbers_are_rejected(network):
     )
     assert not av.releases(CODE)[0]
     assert network.calls == [SEARCH, DETAIL, BUS_DETAIL]
+
+
+def test_profile_link_shortcut_revalidates_number(network, monkeypatch):
+    monkeypatch.setattr(sources, "_links", {})
+    sources.remember_details({CODE: "Demo"})
+    network({DETAIL: db_detail(link())})
+    assert av.releases(CODE)[0][0]["url"] == MAGNET
+    assert network.calls == [DETAIL]
+    network({DETAIL: db_detail(link(), identifier="AAA-234"), BUS_DETAIL: bus_detail()})
+    assert not av.releases(CODE)[0]
+
+
+def test_multi_uses_only_exact_public_index_candidates_after_access_denied(
+    network, monkeypatch
+):
+    monkeypatch.setenv("AV_SOURCE", "multi")
+    monkeypatch.setenv("AV_LIBRARY", "/private")
+    csv = "https://torrents-csv.com/service/search?q=ZZZ-005&size=100"
+    bay = "https://apibay.org/q.php?q=ZZZ-005"
+    item = dict(name=CODE, category="505", seeders="17", info_hash=HASH)
+    network(
+        {
+            SEARCH: httpx.Response(401),
+            BUS_DETAIL: httpx.Response(
+                302, headers={"location": BUS + "/doc/driver-verify?referer=secret"}
+            ),
+            csv: httpx.Response(200, json={"torrents": []}),
+            bay: httpx.Response(
+                200,
+                json=[
+                    dict(item, name="ZZZ-0051"),
+                    dict(item, category="301"),
+                    dict(item, seeders="0"),
+                    item,
+                ],
+            ),
+        }
+    )
+    rows, errors = av.releases(CODE)
+    assert (
+        not errors
+        and len(rows) == 1
+        and rows[0]["seeders"] == 17
+        and rows[0]["url"] == MAGNET
+    )
+    assert network.calls == [SEARCH, BUS_DETAIL, csv, bay]
+    network({bay: httpx.Response(200, json=[])})
+    assert av.releases(CODE) == ([], ["JavDB 要求登录或验证", "JavBus 要求登录或验证"])

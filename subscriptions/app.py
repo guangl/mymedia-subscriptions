@@ -19,11 +19,14 @@ from .providers import discover, kinds
 from .summary import summaries
 from .video import library
 from .video import service as video
+from .video.av import sources as private_sources
 from .video.model import KINDS, video_input
 from .video.state import public_state
 
 engine = Engine(os.getenv("STATE", "data/state.json"))
 st = engine.state
+if private_sources.configurable():
+    private_sources.configure(st.get("avSource", "multi"))
 PREVIEW = os.getenv("PREVIEW") == "1"
 if PREVIEW and st["live"]:
     raise RuntimeError("不可使用生产状态作为验收副本")
@@ -201,6 +204,11 @@ def command(action, b):
                     **snapshot,
                     "items": items,
                     "sources": video.sources(),
+                    **(
+                        {"avSource": private_sources.mode()}
+                        if private_sources.configurable()
+                        else {}
+                    ),
                     "anibt": engine.personal.status,
                     "downloader": downloader,
                     "kinds": kinds(),
@@ -243,7 +251,11 @@ def command(action, b):
                 )
             }
         elif action == "interval":
-            st["interval"] = max(1, min(1440, int(b["minutes"])))
+            if "avSource" in b:
+                private_sources.configure(b["avSource"])
+                st["avSource"] = private_sources.mode()
+            else:
+                st["interval"] = max(1, min(1440, int(b["minutes"])))
         elif action == "refresh":
             if not key:
                 engine.people.request_check()

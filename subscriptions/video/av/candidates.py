@@ -60,8 +60,33 @@ def from_index(body, code):
     data = json.loads(body)
     if not isinstance(data, dict) or not isinstance(data.get("torrents"), list):
         raise ValueError("无效的索引响应")
+    return _rank(data["torrents"][:100], code)
+
+
+def from_bay(body, code):
+    data = json.loads(body)
+    if not isinstance(data, list):
+        raise ValueError("无效的索引响应")
+    entries = []
+    for item in data[:100]:
+        if (
+            not isinstance(item, dict)
+            or item.get("private")
+            or item.get("status") in ("banned", "deleted")
+        ):
+            continue
+        seeds = item.get("seeders")
+        if not isinstance(seeds, str) or not re.fullmatch("[0-9]{1,10}", seeds):
+            continue
+        if not re.fullmatch("5[0-9]{2}", str(item.get("category"))):
+            continue
+        entries.append(dict(item, infohash=item.get("info_hash"), seeders=int(seeds)))
+    return _rank(entries, code)
+
+
+def _rank(items, code):
     winners = {}
-    for item in data["torrents"][:100]:
+    for item in items:
         if (
             not isinstance(item, dict)
             or item.get("private")

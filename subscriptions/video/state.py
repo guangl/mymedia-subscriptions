@@ -2,7 +2,7 @@
 
 from ..people.rules import visible
 from . import av
-from .av.sources import CONFIG_ERROR, INDEX_ERROR
+from .av.sources import ACCESS_ERRORS, BAY_ERROR, CONFIG_ERROR, INDEX_ERROR
 from .library import private_enabled
 
 MOUNT_ERROR = "私密媒体库不可用，请检查独立挂载、标记和剩余空间"
@@ -12,6 +12,8 @@ SOURCE_ERRORS = frozenset(
     (
         CONFIG_ERROR,
         INDEX_ERROR,
+        BAY_ERROR,
+        *ACCESS_ERRORS.values(),
         "JavDB 暂不可用或需验证",
         "JavBus 暂不可用或需验证",
         MOUNT_ERROR,

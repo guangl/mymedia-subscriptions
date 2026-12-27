@@ -27,6 +27,7 @@ HIDDEN_AUTH = (
 @pytest.fixture
 def network(monkeypatch):
     calls, responses = [], {}
+    monkeypatch.setattr(sources, "_links", {})
     monkeypatch.setenv("AV_LIBRARY", "/test/.private-video")
 
     def send(request):
@@ -429,3 +430,43 @@ def test_private_name_lookup_cannot_use_the_optional_number_index(network, monke
     with pytest.raises(sources.Unavailable):
         sources.read_html("https://torrents-csv.com", "/search?q=demo", float("inf"))
     assert not calls
+
+
+CATALOGUE_UI = (
+    '<a class="navbar-item" data-auth-open="signin" data-auth-notice="請先登入後查看榜單" href="/rankings/crack_requests">榜單</a>'
+    '<div class="modal auth-modal" id="auth-modal">'
+    '<div class="auth-panel" data-auth-captcha-url-value="/rucaptcha/" data-auth-send-label-value="發送驗證碼">'
+    '<div class="auth-captcha"><input type="password"></div></div></div>'
+    "<script>var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=0123456789abcdef'</script>"
+)
+
+
+def test_directory_and_profile_with_dormant_catalogue_controls(network):
+    calls, responses = network
+    link = f'<a href="/actors/demo"><strong>{NAME}</strong></a>'
+    responses[DB_SEARCH] = (
+        CATALOGUE_UI + '<div class="actors">' + actor_box(link) + "</div>"
+    )
+    responses[DB_PROFILE] = profile(card()) + CATALOGUE_UI
+    [person] = private.search("av", "actress", NAME)
+    assert person["ref"] == "javdb:demo"
+    assert private.credits("av", "actress", person["ref"])[0]["title"] == "ZZZ-005"
+    assert calls == [DB_SEARCH, DB_PROFILE]
+
+
+@pytest.mark.parametrize(
+    "wall",
+    [
+        CATALOGUE_UI.replace("modal auth-modal", "modal is-active auth-modal"),
+        CATALOGUE_UI.replace("auth-panel", "h-captcha"),
+        CATALOGUE_UI.replace("</div></div></div>", "</div></div>"),
+        CATALOGUE_UI + "<p>請先登入</p>",
+        CATALOGUE_UI + '<script src="/cdn-cgi/challenge-platform/example.js"></script>',
+    ],
+)
+def test_catalogue_controls_never_mask_active_challenges(network, wall):
+    calls, responses = network
+    responses[DB_PROFILE] = profile(card()) + wall
+    with pytest.raises(ValueError, match="暂不可用"):
+        private.credits("av", "actress", "javdb:demo")
+    assert calls == [DB_PROFILE]

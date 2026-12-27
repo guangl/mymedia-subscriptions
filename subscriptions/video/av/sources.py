@@ -5,6 +5,7 @@ import re
 from array import array
 from contextlib import closing
 from html.parser import HTMLParser
+from threading import Lock
 from time import monotonic
 from urllib.parse import urlencode
 
@@ -18,8 +19,18 @@ _DB = "https://javdb.com"
 _BUS = "https://www.javbus.com"
 _JAVDATABASE = "https://www.javdatabase.com"
 _CSV = "https://torrents-csv.com"
+_BAY = "https://apibay.org"
+_INDEXES = (_CSV, _BAY)
+_links = {}
+_links_lock = Lock()
 _DEFAULT = "javdb-javbus"
-_LABELS = {_DEFAULT: "JavDB / JavBus", "torrents-csv": "Torrents.csv"}
+_LABELS = {
+    _DEFAULT: "JavDB / JavBus",
+    "torrents-csv": "Torrents.csv",
+    "multi": "JavDB / JavBus / Torrents.csv / APIBay",
+}
+BAY_ERROR = "APIBay 暂不可用"
+_preference = "multi"
 CONFIG_ERROR = "私密订阅来源配置无效，请检查 AV_SOURCE"
 INDEX_ERROR = "私密订阅的 Torrents.csv 暂不可用"
 _LIMIT = 2 * 1024 * 1024
@@ -52,10 +63,18 @@ class Unavailable(Exception):
     pass
 
 
+class AccessRequired(Unavailable):
+    pass
+
+
+ACCESS_ERRORS = {"JavDB": "JavDB 要求登录或验证", "JavBus": "JavBus 要求登录或验证"}
+
+
 class _InactiveAuth(HTMLParser):
     """Drop only complete, dormant login controls from public actor pages."""
 
-    def __init__(self, html):
+    def __init__(self, html, actors):
+        self.actors = actors
         super().__init__()
         self.html = html
         self.lines = array("I", [0])
@@ -88,7 +107,18 @@ class _InactiveAuth(HTMLParser):
         if "modal" in classes:
             modal = not visible
         start = None
-        if classes & {"auth-body", "auth-view"} and modal is not False and not visible:
+        if (
+            {"modal", "auth-modal"} <= classes
+            and attrs.get("id") == "auth-modal"
+            and modal
+        ):
+            start = self._offset()
+        elif (
+            self.actors
+            and classes & {"auth-body", "auth-view"}
+            and modal is not False
+            and not visible
+        ):
             if modal or "is-hidden" in classes:
                 start = self._offset()
         self.stack.append((tag, modal, start))
@@ -102,16 +132,37 @@ class _InactiveAuth(HTMLParser):
             self.last = self.html.index(">", self._offset()) + 1
 
 
-def _source():
-    return os.getenv("AV_SOURCE", _DEFAULT)
+def configurable():
+    return os.getenv("AV_SOURCE") == "multi" and bool(os.getenv("AV_LIBRARY"))
+
+
+def configure(value):
+    global _preference
+    if not configurable() or not isinstance(value, str) or value not in _LABELS:
+        raise ValueError(CONFIG_ERROR)
+    _preference = value
+
+
+def mode():
+    return _preference if configurable() else os.getenv("AV_SOURCE", _DEFAULT)
+
+
+def remember_details(links):
+    # Only retain validated opaque catalogue IDs, never release URLs or names.
+    with _links_lock:
+        for code, key in links.items():
+            if code and re.fullmatch("[a-zA-Z0-9_-]{1,64}", key):
+                _links[code] = key
+        while len(_links) > 1024:
+            _links.pop(next(iter(_links)))
 
 
 def label():
-    return _LABELS.get(_source(), CONFIG_ERROR)
+    return _LABELS.get(mode(), CONFIG_ERROR)
 
 
 def uses_index():
-    return _source() == "torrents-csv"
+    return mode() in ("torrents-csv", "multi")
 
 
 def _redact_trace(event, info):
@@ -124,7 +175,7 @@ def _redact_trace(event, info):
 def _fetch(origin, path, deadline, referer=None):
     # Only locally constructed paths, including the opaque ID from _DB_DETAIL.
     if (
-        origin not in (_DB, _BUS, _JAVDATABASE, _CSV)
+        origin not in (_DB, _BUS, _JAVDATABASE, *_INDEXES)
         or not path.startswith("/")
         or path.startswith("//")
         or "\\" in path
@@ -135,7 +186,7 @@ def _fetch(origin, path, deadline, referer=None):
         raise Unavailable
     headers = {
         "User-Agent": "MediaSubscriptions/0.1",
-        "Accept": "application/json" if origin == _CSV else "text/html",
+        "Accept": "application/json" if origin in _INDEXES else "text/html",
         "Accept-Encoding": "identity",
     }
     if referer:
@@ -148,15 +199,26 @@ def _fetch(origin, path, deadline, referer=None):
         extensions={"timeout": timeout.as_dict(), "trace": _redact_trace},
     )
     with closing(_transport.handle_request(request)) as response:
-        if response.status_code == 404 and origin != _CSV:
+        if response.status_code == 404 and origin not in _INDEXES:
             return None
         if response.status_code in (403, 429, 503):
             retry = response.headers.get("retry-after", "")
             delay = max(1, int(retry)) if re.fullmatch(r"[0-9]{1,6}", retry) else 60
             _retry_at[origin] = monotonic() + delay
+        if response.status_code in (401, 403) or (
+            response.is_redirect
+            and response.headers.get("location", "").split("?")[0]
+            in (
+                "/login",
+                _DB + "/login",
+                "/doc/driver-verify",
+                _BUS + "/doc/driver-verify",
+            )
+        ):
+            raise AccessRequired
         if response.status_code != 200:
             raise Unavailable
-        if origin == _CSV and (
+        if origin in _INDEXES and (
             response.headers.get("content-type", "").split(";")[0].strip().lower()
             != "application/json"
             or response.headers.get("content-encoding", "identity").lower()
@@ -174,17 +236,39 @@ def _fetch(origin, path, deadline, referer=None):
     return data.decode("utf-8")
 
 
+def _catalogue_html(html, actors):
+    # The ranking menu advertises a separate sign-in-only feature. The
+    # background JSD asset is also present on normal, fully rendered pages.
+    check = re.sub(
+        r'<a class="navbar-item" data-auth-open="signin" data-auth-notice="(?:請先登入|请先登录)[^"<>]{0,64}" href="/rankings/crack_requests">',
+        "<a>",
+        html,
+    )
+    check = re.sub(
+        r"""/cdn-cgi/challenge-platform/scripts/jsd/main\.js\?ray=[a-f0-9]{16}(['"])""",
+        r"\1",
+        check,
+    )
+    # "auth-captcha" contains "h-captcha" but is a local CSS class.
+    if _GATE.search(check.replace("auth-captcha", "auth_captcha")):
+        raise AccessRequired
+    return "".join(_InactiveAuth(check, actors).parts)
+
+
 def read_html(origin, path, deadline, referer=None):
     if origin not in (_DB, _BUS, _JAVDATABASE):
         raise Unavailable
     html = _fetch(origin, path, deadline, referer)
     if html is None:
         return None
-    if origin == _DB and _DB_ACTORS.fullmatch(path) and not _GATE.search(html):
-        html = "".join(_InactiveAuth(html).parts)
-    if _BLOCKED.search(html):
+    try:
+        if origin == _DB:
+            html = _catalogue_html(html, bool(_DB_ACTORS.fullmatch(path)))
+        if _BLOCKED.search(html):
+            raise AccessRequired
+    except Unavailable:
         _retry_at[origin] = monotonic() + 60
-        raise Unavailable
+        raise
     return html
 
 
@@ -214,6 +298,14 @@ def _db_search(query, deadline):
 
 
 def _javdb(code, deadline):
+    with _links_lock:
+        key = _links.get(code)
+    if key:
+        detail = _read(_DB, "/v/" + key + "?locale=zh", deadline)
+        if detail:
+            _verify(detail, code)
+            if rows := candidates.from_page(detail, code):
+                return rows
     search = _db_search(code, deadline)
     # Only a positive "no entries" response justifies one shorter query on
     # the same site. The cards, detail and release still need the full FC2 ID.
@@ -273,25 +365,40 @@ def releases(code: str) -> tuple[list[dict], list[str]]:
         code = normalize(code)
     except ValueError:
         return [], ["无效的订阅番号"]
-    # Private identifiers never use movie/series query generation, caches or
-    # Prowlarr. An explicit alternate source is exclusive even on failure.
-    source = _source()
-    if source == "torrents-csv":
-        if not os.getenv("AV_LIBRARY"):
-            return [], ["未启用私密媒体库"]
-        query = urlencode({"q": code, "size": 100})
-        try:
-            body = _fetch(_CSV, "/service/search?" + query, monotonic() + 10)
-            return candidates.from_index(body, code), []
-        except (Unavailable, httpx.HTTPError, OSError, ValueError, RecursionError):
-            return [], [INDEX_ERROR]
-    if source != _DEFAULT:
+    source = mode()
+    if source not in _LABELS:
         return [], [CONFIG_ERROR]
+    if source != _DEFAULT and not os.getenv("AV_LIBRARY"):
+        return [], ["未启用私密媒体库"]
     errors = []
-    for name, lookup in (("JavDB", _javdb), ("JavBus", _javbus)):
+    if source != "torrents-csv":
+        for name, lookup in (("JavDB", _javdb), ("JavBus", _javbus)):
+            try:
+                if rows := lookup(code, monotonic() + 18):
+                    return rows, []
+            except AccessRequired:
+                errors.append(ACCESS_ERRORS[name])
+            except (Unavailable, httpx.HTTPError, OSError, ValueError):
+                errors.append(name + " 暂不可用或需验证")
+    if source == _DEFAULT:
+        return [], errors
+    cold = []
+    for origin, path, parse, error in (
+        (
+            _CSV,
+            "/service/search?" + urlencode(dict(q=code, size=100)),
+            candidates.from_index,
+            INDEX_ERROR,
+        ),
+        (_BAY, "/q.php?" + urlencode(dict(q=code)), candidates.from_bay, BAY_ERROR),
+    ):
+        if origin == _BAY and source != "multi":
+            break
         try:
-            if rows := lookup(code, monotonic() + 18):
+            rows = parse(_fetch(origin, path, monotonic() + 10), code)
+            if any(r.get("seeders") != 0 for r in rows):
                 return rows, []
-        except (Unavailable, httpx.HTTPError, OSError, ValueError):
-            errors.append(name + " 暂不可用或需验证")
-    return [], errors
+            cold.extend(rows)
+        except (Unavailable, httpx.HTTPError, OSError, ValueError, RecursionError):
+            errors.append(error)
+    return cold, errors
