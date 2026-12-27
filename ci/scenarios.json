@@ -342,6 +342,7 @@
   "tests.test_subscription_runtime.test_connection_fallbacks_and_credentials",
   "tests.test_subscription_runtime.test_cutover_rechecks_state_and_does_not_skip_errors",
   "tests.test_subscription_runtime.test_cycle_continues_on_individual_errors_and_preserves_webhook",
+  "tests.test_subscription_runtime.test_cycle_stops_when_paused_between_shows",
   "tests.test_subscription_runtime.test_downloader_reservation_limits_and_tracker_verification",
   "tests.test_subscription_runtime.test_downloader_status_and_torrent_validation",
   "tests.test_subscription_runtime.test_evaluation_caches_and_handles_mapping_failures",

@@ -493,6 +493,29 @@ def test_cycle_continues_on_individual_errors_and_preserves_webhook(
     assert instance.file.exists()
 
 
+def test_cycle_stops_when_paused_between_shows(instance, monkeypatch):
+    monkeypatch.delenv("PREVIEW", raising=False)
+    qb = Mock()
+    monkeypatch.setattr(engine, "guard", Mock())
+    monkeypatch.setattr(engine, "QB", lambda: qb)
+    monkeypatch.setattr(instance, "sync", Mock())
+    instance.state["live"] = True
+    instance.state["shows"] = {
+        key: Show(**SHOW).model_dump() for key in ("first", "second")
+    }
+    checked = []
+
+    def pause(key, client, remaining, scan):
+        checked.append(key)
+        instance.state["live"] = False
+        return remaining
+
+    monkeypatch.setattr(instance, "check_due", pause)
+    instance.cycle()
+    assert checked == ["first"]
+    qb.client.close.assert_called_once_with()
+
+
 def test_management_rejects_stale_edits_and_busy_deletion(instance, monkeypatch):
     state = instance.state
     for func, args in [
