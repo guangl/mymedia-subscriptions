@@ -155,6 +155,8 @@
   "tests.test_metadata.test_live_bangumi_scheduling_and_renewal",
   "tests.test_metadata.test_live_central_tmdb_and_authorization",
   "tests.test_metadata.test_live_public_catalogues_and_chinese_aliases",
+  "tests.test_metadata.test_rust_service_with_metadata",
+  "tests.test_metadata.test_reference_season_contract_with_partial_and_mixed_results",
   "tests.test_metadata.test_lookup_rejects_invalid_ids_and_caps_alias_fanout",
   "tests.test_metadata.test_never_passes_external_key_or_follows_redirect",
   "tests.test_metadata.test_people_skip_bad_rows_and_keep_identity",

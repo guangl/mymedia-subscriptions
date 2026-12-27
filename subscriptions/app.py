@@ -20,6 +20,7 @@ from .summary import summaries
 from .video import library
 from .video import service as video
 from .video.av import sources as private_sources
+from .video.catalogue.seasons import season_numbers
 from .video.model import KINDS, video_input
 from .video.state import public_state
 
@@ -100,6 +101,8 @@ def command(action, b):
     if PREVIEW and action not in (
         "state",
         "save",
+        "seasons",
+        "saveSeasons",
         "import",
         "delete",
         "toggle",
@@ -143,6 +146,26 @@ def command(action, b):
         engine.personal.sync()
     if PREVIEW and action == "refresh":
         return management.refresh_preview(engine, key)
+    if action == "seasons":
+        return {"seasons": season_numbers(b.get("ref"))}
+    if action == "saveSeasons":
+        show = b.get("show")
+        if not isinstance(show, dict) or show.get("kind") != "series":
+            raise ValueError("请选择电视剧")
+        numbers = season_numbers(show.get("ref"))
+        if (
+            not numbers
+            or b.get("seasons") != numbers
+            or any(type(n) is not int for n in b["seasons"])
+        ):
+            raise ValueError("季数已变化，请重新打开作品资料")
+        with engine.operations, engine.lock:
+            count = management.save_seasons(engine, show, numbers)
+            if count:
+                engine.log("", f"新增 {count} 季订阅")
+                engine.save()
+                engine.wake.set()
+            return {"ok": True, "added": count}
     if action == "discover":
         if not b.get("kind"):
             raise ValueError("请选择媒体类型")

@@ -387,3 +387,23 @@ def test_future_work_survives_restart_without_index_requests(isolated, monkeypat
     assert calls == [PRIVATE["title"]]
     assert snapshot()["items"][0]["status"] == "订阅中"
     assert not Video(**PRIVATE, releaseDate="2027-02-30").releaseDate
+
+
+def test_save_seasons_preserves_paused_and_rejects_stale_or_conflicting_sets(
+    isolated, monkeypatch
+):
+    monkeypatch.setattr(app, "season_numbers", lambda ref: [1, 2, 4])
+    paused = save(SERIES)
+    app.st["shows"][paused]["enabled"] = False
+    payload = dict(show=SERIES, seasons=[1, 2, 4])
+    with pytest.raises(ValueError, match="季数"):
+        app.command("saveSeasons", dict(payload, seasons=[1, 2]))
+    conflict = save(dict(SERIES, season=4, ref="tmdb:44"))
+    with pytest.raises(ValueError, match="冲突"):
+        app.command("saveSeasons", payload)
+    assert len(app.st["shows"]) == 2
+    app.command("delete", {"key": conflict})
+    assert app.command("saveSeasons", payload)["added"] == 2
+    assert app.command("saveSeasons", payload)["added"] == 0
+    assert sorted(s["season"] for s in app.st["shows"].values()) == [1, 2, 4]
+    assert app.st["shows"][paused]["enabled"] is False

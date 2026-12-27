@@ -1,0 +1,199 @@
+//! Private bridge to the NAS service. Only a public info hash leaves this process.
+use crate::{
+    Result, delivery,
+    downloads::{digest, magnet},
+    id,
+    model::matches,
+    network, num, s, var,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::{io::Read, time::Duration};
+
+#[cfg(test)]
+mod tests;
+
+const ERROR: &str = "迅雷任务未确认，请核对下载器";
+const FAILED: &str = "迅雷拒绝任务";
+
+fn public_hash(job: &Value) -> Option<String> {
+    if !matches!(s(&job["kind"]), "movie" | "series")
+        || !matches(r"^af-[a-f0-9]{32}$", s(&job["tag"]))
+        || ["_file", "_swap", "movieId"]
+            .iter()
+            .any(|k| !job[*k].is_null())
+        || job["_disc"] == true
+        || job["private"] == true
+        || !matches!(s(&job["privacy"]), "" | "public")
+    {
+        return None;
+    }
+    let url = s(&job["url"]);
+    let hash = digest(s(&job["_expected"])).or_else(|| magnet(url))?;
+    if job["_pack"].is_object() {
+        // The season manifest has already rejected private torrents.
+        if job["_pack"]["digest"] != hash
+            || !matches(
+                r"(?i)^https://(share\.xfsub\.org/torrent/\d{4}/\d{2}/\d{2}|itorrents\.net/torrent)/[a-f0-9]{40}\.torrent$",
+                url,
+            )
+            || !url
+                .to_ascii_lowercase()
+                .ends_with(&format!("/{hash}.torrent"))
+        {
+            return None;
+        }
+    } else if url != format!("magnet:?xt=urn:btih:{hash}") {
+        return None;
+    }
+    Some(hash)
+}
+
+fn request(method: Method, path: &str, key: &str, body: Value) -> Result<Value> {
+    let token = var("XUNLEI_API_KEY");
+    if token.is_empty() {
+        return Err(ERROR);
+    }
+    let mut req = network::client()
+        .request(method, format!("http://xunlei-api:8080/v1/{path}"))
+        .bearer_auth(token);
+    if key.is_empty() {
+        req = req.timeout(Duration::from_secs(6));
+    } else {
+        req = req
+            .header("Idempotency-Key", key)
+            .timeout(Duration::from_secs(35));
+    }
+    if !body.is_null() {
+        req = req.json(&body);
+    }
+    let response = network::send(req).map_err(|_| ERROR)?;
+    let ok = response.status().is_success();
+    let data: Value = serde_json::from_reader(response.take(1 << 20)).map_err(|_| ERROR)?;
+    if key.is_empty() {
+        return ok.then_some(data).ok_or(ERROR);
+    }
+    match s(&data["operation"]["status"]) {
+        "failed" => Err(FAILED),
+        "accepted" | "confirmed" if ok => Ok(data["operation"]["result"].clone()),
+        _ => Err(ERROR),
+    }
+}
+
+pub(crate) fn prepare(job: &Value) -> Option<Value> {
+    if var("XUNLEI_PRIMARY") != "1" {
+        return None;
+    }
+    let hash = public_hash(job)?;
+    let tag = s(&job["tag"]);
+    let stage = delivery::root("xunlei").ok()?;
+    let device = request(Method::GET, "device", "", Value::Null).ok()?;
+    if device["logged_in"] != true || device["online"] != true {
+        return None;
+    }
+    let roots = request(Method::GET, "directories", "", Value::Null).ok()?;
+    let [root] = roots["directories"].as_array()?.as_slice() else {
+        return None;
+    };
+    if root["writable"] != true || s(&root["id"]).is_empty() {
+        return None;
+    }
+    let dir = request(
+        Method::POST,
+        "directories",
+        &format!("{tag}-dir"),
+        json!({"parent_id":root["id"],"name":tag}),
+    )
+    .ok()?;
+    let target = stage.join(tag);
+    if dir["name"] != tag
+        || s(&dir["id"]).is_empty()
+        || !target.is_dir()
+        || target.canonicalize().ok()? != target
+    {
+        return None;
+    }
+    Some(json!({"digest":hash,"dest":dir["id"]}))
+}
+
+// False means the server explicitly refused this operation. Timeouts never fall back.
+pub(crate) fn create(job: &mut Value) -> Result<bool> {
+    let hash = public_hash(job).ok_or(ERROR)?;
+    if job["_xl"]["digest"] != hash || s(&job["_xl"]["dest"]).is_empty() {
+        return Err(ERROR);
+    }
+    let result = request(
+        Method::POST,
+        "tasks",
+        &format!("{}-add", s(&job["tag"])),
+        json!({"url":format!("magnet:?xt=urn:btih:{hash}"),"destination_id":job["_xl"]["dest"]}),
+    );
+    if result == Err(FAILED) {
+        return Ok(false);
+    }
+    let row = result?;
+    if s(&row["id"]).is_empty() {
+        return Err(ERROR);
+    }
+    job["_xl"]["id"] = row["id"].clone();
+    Ok(true)
+}
+
+pub(crate) fn receipt(job: &mut Value) -> Result<Value> {
+    if job["_xl"]["id"].is_null() && !create(job)? {
+        return Err(FAILED);
+    }
+    let xl = &job["_xl"];
+    let task_id = s(&xl["id"]);
+    if !matches("^[a-zA-Z0-9_-]+$", task_id) {
+        return Err(ERROR);
+    }
+    let task = request(Method::GET, &format!("tasks/{task_id}"), "", Value::Null)?;
+    let hash = public_hash(job).ok_or(ERROR)?;
+    if task["id"] != task_id
+        || task["destination_id"] != xl["dest"]
+        || s(&xl["dest"]).is_empty()
+        || xl["digest"] != hash
+        || magnet(s(&task["url"])).as_ref() != Some(&hash)
+        || !job["hash"].is_null() && job["hash"] != hash
+    {
+        return Err(ERROR);
+    }
+    let state = match s(&task["status"]) {
+        "running" => "downloading",
+        "paused" => "pausedDL",
+        "pending" => "queuedDL",
+        "complete" => "stoppedUP",
+        "error" => "error",
+        _ => return Err(ERROR),
+    };
+    let progress = if task["status"] == "complete" {
+        1.0
+    } else {
+        (task["progress"].as_f64().unwrap_or_default() / 100.).clamp(0., 0.9999)
+    };
+    Ok(
+        json!({"state":state,"progress":progress,"hash":hash,"dlspeed":num(&task["speed_bytes_per_second"])}),
+    )
+}
+
+pub(crate) fn control(job: &mut Value, action: &str) -> Result<()> {
+    if job["_xl"]["id"].is_null() {
+        return Err(ERROR);
+    }
+    receipt(job)?;
+    let (method, suffix) = match action {
+        "retry" => return Ok(()),
+        "stop" => (Method::POST, "/pause"),
+        "startTask" => (Method::POST, "/resume"),
+        "deleteTask" => (Method::DELETE, ""),
+        _ => return Err(ERROR),
+    };
+    request(
+        method,
+        &format!("tasks/{}{suffix}", s(&job["_xl"]["id"])),
+        &id(),
+        Value::Null,
+    )?;
+    Ok(())
+}

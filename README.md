@@ -1,6 +1,6 @@
 # 媒体订阅服务
 
-独立 Python 服务，通过片屿现有 Web、Mac 和 iPhone 管理。客户端只连接片屿。片屿通过固定的服务地址和令牌转发操作，不持有下载器密码。此服务不提供单独的客户端。
+独立 Rust 服务，通过片屿现有 Web、Mac 和 iPhone 管理。客户端只连接片屿。片屿通过固定的服务地址和令牌转发操作，不持有下载器密码。此服务不提供单独的客户端。
 
 ## 共用元数据服务
 
@@ -10,19 +10,52 @@
 
 电影和电视剧检索共用 `/v1/search`，返回原名、编号、年份和海报。公开人物、作品关系、季集、中文别名核对、Bangumi 检索与周历走 `/v1/subscriptions`。订阅规则、分季判断、私有来源、资源检索与交付留在订阅进程。配置了服务地址而请求失败时，不会绕过服务直连该公开来源。清空地址并重启可恢复独立直连模式。
 
+## 运行
+
+使用稳定版 Rust 和 FFmpeg。以下命令在本机回环地址启动验收副本。请使用新的状态目录，令牌至少 16 个字符。生产环境沿用原来的 Compose、环境变量和数据卷，切换前先暂停旧调度器并备份完整数据目录。两个进程不能共用同一份状态文件。
+
+```sh
+cargo build --locked --release
+export TOKEN="$(openssl rand -hex 24)"
+PREVIEW=1 STATE=data/preview.json \
+  MYMEDIA_BIND=127.0.0.1:8879 target/release/mymedia-subscriptions
+```
+
+[服务入口](src/main.rs)提供 `POST /api/{action}`，使用 Bearer 令牌和 JSON。[命令处理](src/commands.rs)与[状态投影](src/snapshot.rs)保留片屿网关的调用方式。正式服务默认读取 `data/state.json`，容器读取 `/data/state.json`。写入时先同步临时文件再原子替换。容器和本机服务都不启动 Python。镜像使用 [subscriptions-healthcheck](healthcheck.sh) 在容器内带令牌调用精简状态接口。原有 Compose 若覆盖了健康检查，请将命令改为 `["CMD", "subscriptions-healthcheck"]`。
+
+## 迅雷 NAS
+
+默认使用 qB。设置 `XUNLEI_PRIMARY=1`、`XUNLEI_API_KEY`，接入内部网络上的 `http://xunlei-api:8080`，并将带有根标记的迅雷下载目录只读挂载到 `/xl-stage`（Rust 可用 `XUNLEI_STAGE` 修改）。迅雷需已登录、在线，且只有一个可写下载根目录。qB 仍负责原任务、去重检查和其他来源。
+
+公开电影、电视剧和通过检查的整季包只发送 BTIH 磁链。迅雷不可用或明确拒绝时交给 qB。收到不确定响应时使用原操作键在迅雷核对，避免重复派单。已接收的任务保留在原下载器。核对任务 ID、目录、磁链和完成状态后沿用现有入库流程。取消只删除任务记录。关闭优先开关时保留接口和挂载，直至存量任务结束。
+
 ## 回归与覆盖率
 
-运行 `uv run --frozen python -m pytest -q`。设置 `MYMEDIA_TEST_METADATA_BIN` 为独立元数据服务调试版的绝对路径，联测会启动本地进程和模拟来源。未设置时普通回归跳过跨进程用例，严格验收会失败。
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+python3 tests/runtime.py target/debug/mymedia-subscriptions
+```
 
-`bash ci/coverage.sh` 统计 `subscriptions/` 下所有 Python 模块。语句、分支、登记场景与全部收集用例分别核对原始计数，不能有遗漏或跳过。场景清单见 [ci/scenarios.json](ci/scenarios.json)。报告写入 `coverage/`。
+[黑盒测试](tests/runtime.py)只用 Python 标准库和 FFmpeg。它启动真实二进制与本机模拟来源，覆盖鉴权、下载、换源、重启、字幕与交付。`bash ci/rust.sh` 还使用 nightly-2026-12-20、llvm-tools-preview 和 cargo-llvm-cov 0.8.7 生成 `coverage/subscriptions.lcov` 和 JSON 报告。脚本依赖 uv 和 jq。覆盖率测试在同一个带插桩的 Rust 测试程序中运行单元测试和回环 HTTP 验收，另以普通二进制复验接口。
 
-## 本地验收
+[覆盖率检查](ci/check_rust.py)逐一核对 `src/` 下所有生产 Rust 文件和两份报告，要求行、函数、分支结果和 [Rust 测试场景](ci/rust_scenarios.json) 各为 100%。只排除独立的 `tests.rs` 测试文件。增加或更名测试时同步更新场景清单。
 
-打开 [片屿订阅](http://127.0.0.1:18879/subscriptions)。如已停止，双击本目录的「打开验收版.command」。验收使用独立片屿进程和本机订阅副本，不连接生产数据库。仅允许管理副本和读取资源，调度线程、下载器和整理入口均关闭。其他依赖生产媒体库的片屿页面没有数据。模拟检查会请求真实 RSS，搜索优先请求 AniBT 公开接口，服务异常时回退到 Bangumi。目录清单是导入时的快照。
+安装 Docker 后可运行 `bash ci/image.sh`，检查镜像入口、媒体工具和验收模式下的 HTTP 响应。
+
+迁移期间 `subscriptions/` 保留旧实现供[兼容性测试](tests/compatibility.py)生成基准状态。完整的 `bash ci/coverage.sh` 另需 uv 和指向元数据调试程序的 `MYMEDIA_TEST_METADATA_BIN`。它独立核对旧实现的语句、分支与[场景](ci/scenarios.json)，这部分计数不计入 Rust 覆盖率。
 
 ## 缺集补齐
 
 启用调度后，番剧和电视剧的待补齐项每 15 分钟复查，常规检查同时到期时合并执行。通过片屿向 `POST /api/subscriptions/backfill` 提交 `{"key":"订阅编号"}` 或 `{"all":true}`，返回排队的作品数 `count`。手动请求持久化并优先处理，下载额度耗尽时等待下一轮。暂停、模拟、已完成、异常和已有进行中任务的作品不接受手动补齐。
+
+## 日剧整季包
+
+独立直连 TVmaze 的订阅服务可设置 `VIDEO_SEASON_PACKS=1`。默认关闭。订阅全部季时，服务以来源编号核对当前季列表，按季保存，跳过特别季和已有记录。每一季都独立检查下载条件。
+
+当该季 2 至 100 集已全部播出、没有库存、跳过集、已有任务或可用单集时，[整季检索](src/season_packs/mod.rs)核对 TVmaze 编号、首播年份和剧名，向旋风动漫和 Anime Garden 查询日文别名。两站 BTIH 一致后，[文件清单核验](src/season_packs/manifest.rs)逐一核对原名或别名、季号、集号和同名字幕，只接受单层目录中不重不漏的正片。每季只占一个下载名额，下载完成后逐集校验音视频、交付对应字幕并保存回执。缺少部分集数时仍用单集补齐。整季下载持续停滞后，[备用索引](src/season_packs/backup.rs)按英文别名查询 Knaben，再从 iTorrents 读取种子并复核全部文件。没有同季、相同集数的有效候选时保留原任务。备用版的字幕语言可能不同。详见[测试](src/season_packs/tests.rs)和[重启交付验收](tests/runtime.py)。
 
 ## 番剧订阅
 
@@ -41,7 +74,7 @@
 | 类型 | 来源及配置 |
 | --- | --- |
 | 电影 | 默认查 [Wikidata](https://www.wikidata.org/wiki/Wikidata:Data_access) 的电影条目 |
-| 电视剧 | 默认用 [TVmaze](https://www.tvmaze.com/api) 查询剧名、季和常规分集。仅补确认已播的单集，未确认全季集数时继续跟踪 |
+| 电视剧 | 默认用 [TVmaze](https://www.tvmaze.com/api) 查询剧名、季和常规分集。只补确认已播的集数，可选日剧整季包，未确认全季集数时继续跟踪 |
 | 可选片库 | 配置 `TMDB_API_KEY` 后，新片名检索使用 [TMDB](https://developer.themoviedb.org/docs/search-and-query-for-details)。支持 v3 密钥和读取令牌。已有订阅保留原始来源编号 |
 | 电影和电视剧资源 | 默认查 [Torrents.csv](https://torrents-csv.com/)。同时配置 `PROWLARR_URL`、`PROWLARR_API_KEY` 可以改接 [Prowlarr](https://wiki.servarr.com/en/prowlarr/search) 中已启用的公开种子索引。只收取能验证种子哈希的结果。配置不全或访问失败时提示异常 |
 | 私密视频 | 搜索时仅在本服务规范化完整番号。默认 `AV_SOURCE=javdb-javbus`，调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。设置 `AV_SOURCE=torrents-csv` 仅使用该公开索引。设置 `AV_SOURCE=multi` 允许在片屿配置中切换来源，未匹配时依次向 Torrents.csv、APIBay、Knaben 和 Tokyo Toshokan 发送完整番号，不发送姓名。换源时跳过已尝试和下载器中已有的种子，当前来源没有其他匹配时继续尝试下一站。正式服务将已核对的 JavDB 人物片单详情编号写入状态文件旁的 `state.details.json`，重启后复用，下载前重新核对番号。缓存最多 1024 项，仅含番号摘要和详情编号，文件权限为 0600。不同类型不共用关键词或候选缓存 |
@@ -54,14 +87,15 @@
 
 无 TMDB 密钥时，中文剧名先查 TVmaze。没有直接结果时才向 Wikidata 查询中文别名、外部编号及首播年份，再核对 TVmaze 详情。选择后仍按原剧和季号获取已播集数。电影同时保留可用的原名或英文别名，发行年份冲突时拒绝匹配。
 
-影视 Compose 默认开启 `VIDEO_INTERNET_ARCHIVE=1`，可全局设为 `0` 关闭。直接运行 Python 时需要显式开启。服务会把普通影视的片名和年份提交到 [Internet Archive 检索](https://archive.org/advancedsearch.php)，私密视频不走此通道。电影在主索引无可用候选或换源时补查，剧集可按缺集补充。只接受可公开访问、片名、年份及文件身份均能核实的条目。请仅订阅自己有权获取的作品。
+影视 Compose 默认开启 `VIDEO_INTERNET_ARCHIVE=1`，可全局设为 `0` 关闭。直接运行二进制时需要显式开启。服务会把普通影视的片名和年份提交到 [Internet Archive 检索](https://archive.org/advancedsearch.php)，私密视频不走此通道。电影在主索引无可用候选或换源时补查，剧集可按缺集补充。只接受可公开访问、片名、年份及文件身份均能核实的条目。请仅订阅自己有权获取的作品。
 
 - 由[公开目录](https://archive.org/developers/metadata-schema/index.html)核对官方种子和文件。保留原始 info 字节和 BTIH，使用目录内的 HTTPS 文件节点。qB 先以停止状态接收，按它返回的文件编号，只启用与目录路径、大小完全相符的一项。确认优先级后再启动，交付前复核文件摘要。
-- 旧 AVI 的 AC-3 音轨可能在正片结束后多出一个残包。[尾包检查](subscriptions/video/archive/avi.py)只在单视频、单音轨的 48 kHz 固定码率文件中，核对文件头、末尾包长和时间戳一致后，才会将全部画面和完整音频帧无重编码封装成 MKV。再次核验包数，下载原件保持不变。
-- 下载已有进度且任务满两分钟，若当前速度低于 512 KiB/s、预估仍需十分钟以上，会核对同一文件的另一条官方 HTTPS 下载路径。qB 支持时追加该节点，原下载继续。零速走下文的停滞换源流程。
-- 影视 Compose 默认同时开启 `VIDEO_DVD_EPISODES=1`。没有可用的普通分集来源时，服务可以识别第一季的未加密 DVD。设为 `0` 关闭光盘处理，直接运行 Python 时需显式开启。仅处理 ISO9660、单标题、单角度的标准节目盘。每章最多读取前 160 MiB，按导航单元截取前缀，检查前五分钟内的片头。优先识别居中的集名，失败时改查全画面，每种布局最多识别 90 帧。集号和集名须相符，只有集名时至少要在相隔两秒的两帧中独立命中同一条分集记录。确认身份后完整核验章内数据包和音视频，将画面和第一条音轨无重编码封装到 MKV。章节序号不能代替集号。不会挂载光盘或执行菜单。找不到可靠片头、不同章节片头冲突、缺少音轨或时长不一致时不会入库。
-- 仅接受不超过 9 GiB 的节目盘。首次下载和换源前，在 `MIN_GIB` 保留量之外检查暂存目录能否再容纳三倍盘片大小、剧集库能否再容纳一倍。空间不足时跳过该项并检查其他候选，下次轮询复查。该检查只针对服务看得见的挂载，不预留磁盘配额。如果 qB 使用另一块磁盘，还需保证下载盘的空间。
-- 大文件摘要、片头识别和音视频探测由单个后台线程执行，调度器继续核对其他 qB 任务。交付前重新检查最新回执、订阅开关、跳过集数和文件版本。每个已播缺集单独入库，独立记录就绪状态。已消费的原盘按同一订阅下的文件大小和摘要去重。额外集的临时读写失败可单独重试一次，仍未通过时保留缺集，不撤销已核实的主集。
+- Rust 版目前只从档案中选择能按片名、年份、文件路径、字节数和 SHA-1 核实的视频。[媒体核验](src/playback/mod.rs)在后台运行。AVI 只在音视频时长、包长及时间戳一致时去除末尾残包，无重编码封装成 MKV，保留下载原件。
+- 设置 `VIDEO_DVD_EPISODES=1` 可从第一季的单标题未加密 DVD 识别目标集。需要 FFmpeg、Tesseract 与 chi_sim 模型，容器已包含。仅处理可核验的 ISO9660 光盘，按片头文字与已播分集名称核对，不以章节顺序推断集号。当前按任务交付一集，无法核实的章节保留原件。
+
+### 画质升级
+
+[升级任务](src/quality.rs)使用片屿网关核验的媒体条目、相对路径和文件指纹。每月队列及单独请求由片屿发起，订阅服务保存进度，调度暂停时不提交。普通电影和剧集使用已配置的索引，动画电影和番剧可查询蜜柑和 AniBT，私密影片沿用番号来源。新版在独立下载目录核验，原路径保留，旧文件以隐藏硬链接备份。升级前确认媒体卷支持硬链接且有足够空间。查看 [单元及文件交付测试](tests/test_quality.py) 和 [片名检索规则](src/catalog.rs)。
 
 ### 下载与播放验收
 
@@ -80,7 +114,7 @@
 
 - 同目录有 2 至 4 个附片时，必须逐个匹配广告、直播、宣传等标记，排除其他番号、分段、合集和画质版本。每个附片必须可探测且时长小于 91 秒、体积不超过 32 MiB，合计不超过正片大小的 1%。仍要求唯一匹配的 MP4 正片满足上述时长、大小和音轨条件，保留下载原件。
 - 订阅状态“完成”表示已交付。片屿处理后续整理、刮削、字幕、校对和播放判定。片屿网关调用 `/api/state` 时可附带 `_readiness: true`，由此取得仅供内部核对的 `_deliveries`。它只取同一任务与收据对应的设备号、inode、大小和修改时间，网关移除该字段后向客户端提供就绪进度。未配置网关、旧收据或无法核实文件时，不猜测播放状态。
-- 公共 tracker 策略见 [trackers.py](subscriptions/video/trackers.py)，交付过滤见 [delivery.py](subscriptions/video/delivery.py)，私密候选选择见 [candidates.py](subscriptions/video/av/candidates.py)，收据过滤见 [state.py](subscriptions/video/state.py)。相关测试包括[交付](tests/test_video_delivery.py)、[私密索引](tests/test_video_av_index.py)和[状态隔离](tests/test_video_readiness.py)。
+- 公共 tracker 策略见 [下载器](src/downloads.rs)，交付过滤见 [交付规则](src/delivery.rs)，私密候选选择见 [候选筛选](src/releases.rs)，收据过滤见 [state.py](subscriptions/video/state.py)。相关测试包括[交付](tests/test_video_delivery.py)、[私密索引](tests/test_video_av_index.py)和[状态隔离](tests/test_video_readiness.py)。
 
 ### qBittorrent 跨设备交付
 
@@ -103,7 +137,7 @@
 
 备选必须能核实 BTIH，支持十六进制、Base32 磁链、番剧种子文件及经核实的档案种子。先将新标签、预期哈希和目录写盘，以停止状态提交新任务。确认 qB 回执后暂停旧下载并启动新任务，再次核对状态。启动失败时尝试恢复旧下载，不删除旧任务或原文件。服务重启后先核对任务，避免重复提交。每条任务链最多两次替换，和普通提交共用每 15 分钟 5 次的限额。找不到合适资源时保留原下载。
 
-交付优先使用硬链接，跨卷或不支持硬链接时先完整复制到临时文件再发布。目标已存在时只接纳能核实为相同内容的文件，不覆盖冲突。短时探测或读写失败可在本地重试两次。番剧升级必须能保留原视频的硬链接备份。片屿继续按媒体库语言验证字幕、资料和播放状态。
+交付前先在目标卷完整写入临时文件，复核文件身份和库存后再发布，遇到同名冲突时保留原件。番剧升级必须能保留原视频的硬链接备份。片屿继续按媒体库语言验证字幕、资料和播放状态。
 
 ### 人物订阅
 
@@ -135,7 +169,7 @@
 
 ### 可选目录
 
-基本配置继续使用 `compose.yaml`。电影、电视剧可在宿主机配置 `MOVIE_LIBRARY` 和 `SERIES_LIBRARY`，叠加 `compose.video.yaml` 后分别挂载到 `/movies` 和 `/series`。此文件同时需要两个目录。只需要一种时可在自己的 Compose 中添加对应的挂载和变量。私密库采用独立的 `AV_LIBRARY` 和 `compose.private.yaml`，容器内路径是 `/private/.private-video`。直接运行 Python 时，私密目录名也需为 `.private-video`。
+基本配置继续使用 `compose.yaml`。电影、电视剧可在宿主机配置 `MOVIE_LIBRARY` 和 `SERIES_LIBRARY`，叠加 `compose.video.yaml` 后分别挂载到 `/movies` 和 `/series`。此文件同时需要两个目录。只需要一种时可在自己的 Compose 中添加对应的挂载和变量。私密库采用独立的 `AV_LIBRARY` 和 `compose.private.yaml`，容器内路径是 `/private/.private-video`。直接运行二进制时，私密目录名也需为 `.private-video`。
 
 所有库和暂存目录均应使用不同的绝对路径，互不嵌套。先核实真实挂载，在各自根目录设置扩展属性 `user.media-subscriptions-root` 为字符串 `1`，也兼容普通文件 `.media-subscriptions-root`。番剧交付目录只用片名，原订阅的年份和 TMDB 编号仍用于识别。请让片屿监听同一份媒体目录。以下命令只校验配置，未启用的叠加文件可省略。
 
@@ -145,31 +179,16 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 ### 隔离验收
 
-`PREVIEW=1` 关闭调度和下载。若需在没有私密挂载的验收副本上显示番号入口，另设 `AV_PREVIEW=1`。常规验收的手动检查仍会请求外部站点。不要使用生产状态文件。无网络和下载器的测试请使用 `uv run python -m pytest`，或在片屿项目内用 `tests/subscriptions_stack.py` 调用本仓库的 `tests/gateway_fixture.py`，后者使用临时令牌和合成来源。
+`PREVIEW=1` 关闭调度和下载。若需在没有私密挂载的验收副本上显示番号入口，另设 `AV_PREVIEW=1`。常规验收的手动检查仍会请求外部站点。不要使用生产状态文件。无网络和下载器的测试请使用 `cargo test --locked`，或在片屿项目内用 `tests/subscriptions_stack.py` 调用本仓库的 [Rust 网关测试进程](src/tests.rs)，后者使用临时令牌和合成来源。
 
-片屿的 `tests/subscriptions_intake.py` 调用本仓库的 `tests/intake_fixture.py`，通过模拟下载器交付三类合成样片。片屿再通过真实目录监听检查入库、播放和字幕。
+片屿的 `tests/subscriptions_intake.py` 调用本仓库的 [二进制验收脚本](tests/runtime.py)，通过模拟下载器交付三类合成样片。片屿再通过真实目录监听检查入库、播放和字幕。
 
 ## 模块
 
-- [中英文片名](subscriptions/video/catalogue/)核实来源、年份及[分集](subscriptions/video/catalogue/seasons.py)，[身份测试](tests/test_localized_series.py)覆盖中文别名和错误的剧集编号。
-- [公开档案](subscriptions/video/archive/)负责条目和种子校验、同文件节点及可信交付。[选片](subscriptions/video/selection.py)核对 qB 文件表。[后台处理](subscriptions/video/archive/preparation.py)与[交付](subscriptions/video/archive/handoff.py)分开，[DVD](subscriptions/video/dvd/)只读解析和提取独立章节。见[条目身份](tests/test_archive_identity.py)、[选片](tests/test_selection.py)、[换源与交付](tests/test_archive_flow.py)、[片头核验](tests/test_archive_episode.py)、[后台处理](tests/test_archive_worker.py)、[去重](tests/test_disc_reuse.py)和[光盘边界](tests/test_video_dvd.py)测试。
-
-- subscriptions/model.py 定义通用订阅字段和番剧规则、ANI-RSS 导入、正则、偏移及版本排序。
-- subscriptions/summary.py 统一生成作品、媒体类型、进度、更新时间与状态。历史任务按订阅编号一次分组。
-- [人物订阅](subscriptions/people/)的 service.py 管理检查和新增作品，rules.py 负责身份与去重，public.py 接入普通影视来源，private.py 处理 JavDB 和 JavBus，[_javdatabase.py](subscriptions/people/_javdatabase.py) 核对指定的演员主页。测试见 [调度与并发](tests/test_people_service.py)、[身份与状态](tests/test_people_rules.py)、[公开来源](tests/test_people_public.py)、[私密姓名检索](tests/test_people_private.py)和[演员主页](tests/test_people_javdatabase.py)。
-- subscriptions/management.py 负责新建、重复检查、备份恢复和模拟检查。
-- subscriptions/video/model.py 定义作品身份与文件名。catalogue/ 提供片名和分集信息，resources.py 管理普通影视索引，av/ 管理私密来源。
-- subscriptions/video/service.py 协调每轮核对，library.py 管理挂载和目录盘点，matching.py 同时校验候选和实际文件，state.py 管理客户端可见的任务字段和提示。
-- subscriptions/anibt.py 对接 [AniBT 公开接口](https://wiki.anibt.net/docs/open-api)，使用季度、标题、条目编号、字幕组和系列集数对照表，支持同站 RSS 地址变更、条件请求和限流退避。自动订阅在应用系列编号对照表后再核对多组发片时间。旧订阅保留原有集数偏移。
-- subscriptions/calendar_feed.py 从公开周历补充本周具体播出集数。
-- subscriptions/providers.py 管理 Bangumi 发现和 AniBT 来源。自定义来源支持 HTTPS RSS 2.0。
-- subscriptions/engine.py 负责检查、提交、恢复、补集、续订和消息。当前为单进程、单调度器。状态文件包含订阅地址，备份应按敏感数据保管。
-- [monitor.py](subscriptions/monitor.py) 同步 qB 快照，[recovery.py](subscriptions/recovery.py) 判定停滞并查找同集候选，[switching.py](subscriptions/switching.py) 保存切换进度和恢复原任务，[torrent_identity.py](subscriptions/torrent_identity.py) 核对磁链、种子和下载器身份。见[换源与重启测试](tests/test_recovery.py)。
-- [resources.py](subscriptions/video/resources.py) 处理影视索引故障，[publication.py](subscriptions/video/publication.py) 安全发布视频及字幕。见[索引故障测试](tests/test_video_resource_recovery.py)和[跨卷交付测试](tests/test_video_publication.py)。
-- subscriptions/transfers.py 负责预留任务、更新进度和完成交付。提交下载和拷贝视频期间，客户端仍可读取状态。管理客户端向 `/api/state` 发送 `{"compact":true}` 省去候选判断和历史收据，备份仍保留完整订阅。
-- [番剧库存](subscriptions/anime_library.py)在同一季中合并原订阅目录和整理后同名目录的集号，识别 `Season 1` 和 `Season 01`。跨目录匹配核对片名、显式年份和来源编号。只在原写入目录内升级，提交、换源和交付前复核库存，避免重复下载。见[跨目录回归](tests/test_anime_library.py)。
-- subscriptions/io.py 对接 qBittorrent，使用独立暂存目录。核实唯一主片后优先硬链接，跨文件系统复制。自动升级默认关闭，只有此服务管理且身份未变的原文件可以替换。字幕冲突或无法确认唯一主片时转人工处理。回滚仅恢复上一版视频。见[跨设备等待测试](tests/test_stage_wait.py)和[私密主片交付测试](tests/test_private_delivery.py)。
-- subscriptions/app.py 提供 JSON 接口。媒体文件进入目标目录后由片屿目录监听继续处理。入库成功不代表片屿已完成刮削或实际播放。
+- [订阅模型与导入](src/model.rs)、[状态与客户端字段](src/snapshot.rs)和[操作入口](src/commands.rs)负责兼容已有订阅、备份及客户端。
+- [作品与季集](src/catalog.rs)、[番剧日历与续订](src/anime.rs)、[人物](src/people.rs)、[订阅源](src/feeds.rs)和[HTTP 访问](src/network.rs)负责资料获取。
+- [调度与补集](src/scheduler.rs)、[候选匹配](src/releases.rs)、[整季包](src/season_packs/mod.rs)、[公开档案](src/archive.rs)、[qB](src/downloads.rs)、[迅雷](src/xunlei/mod.rs)和[换源](src/recovery.rs)处理下载任务。
+- [交付](src/delivery.rs)复核挂载、媒体与字幕，[画质升级](src/quality.rs)保留可恢复的备份。片屿继续负责扫描、刮削及播放。
 
 ## 上线前字幕验收
 
@@ -179,7 +198,7 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 ## 部署条件
 
-Python 3.12 以上，uv、ffprobe。AVI 尾包修复需要 ffmpeg，可选 DVD 识别还需要 ffmpeg、Tesseract 和 chi_sim 简体中文模型，容器镜像已包含。运行测试用 uv run python -m pytest。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查挂载标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，默认按 JSON POST 发送 title、text、body。[通知模块](subscriptions/notifications.py)支持通过 WEBHOOK_AUTHORIZATION 传递完整的 Authorization 请求头。接入 Apprise 时设置 WEBHOOK_TAG 指定收件分组，此时发送 title、body、tag 和 type=info。鉴权字段只放在服务端的私密环境配置中。拒绝重定向，投递失败时保留队首重试。不要把该服务或未认证的片屿端口公开到公网。
+本机运行需要 Rust 编译出的可执行文件和 ffprobe。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查挂载标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，默认按 JSON POST 发送 title、text、body。[通知模块](src/network.rs)支持通过 WEBHOOK_AUTHORIZATION 传递完整的 Authorization 请求头。接入 Apprise 时设置 WEBHOOK_TAG 指定收件分组，此时发送 title、body、tag 和 type=info。鉴权字段只放在服务端的私密环境配置中。拒绝重定向，投递失败时保留队首重试。不要把该服务或未认证的片屿端口公开到公网。
 
 片屿端设置 MYMEDIA_SUBSCRIPTIONS_URL 和 MYMEDIA_SUBSCRIPTIONS_TOKEN。未配置时订阅页显示连接提示。切换工具 cutover.py 只在 Docker 宿主使用，默认仅预检。切换前须先实测 qBittorrent 路径、通知和回滚，停用旧 Compose 自动启动项，避免两个调度器同时写入。验收副本不能直接用于生产。
 
@@ -189,9 +208,9 @@ Python 3.12 以上，uv、ffprobe。AVI 尾包修复需要 ffmpeg，可选 DVD �
 
 片屿 Web 打开「设置 → 订阅」，在「AniBT 个人订阅」粘贴[个人 RSS 完整链接](https://wiki.anibt.net/docs/open-api/rss-subscriptions)。Apple 客户端入口为「设置 → 订阅 → AniBT 个人订阅」。只在本机或受信任的 HTTPS 连接中使用。私人凭证单独保存在状态文件同目录的同名 .anibt 文件，权限为 0600，导出订阅不含凭证。断开会删除凭证并暂停由个人 RSS 导入的作品，保留已入库文件。此连接为整台订阅服务器共享。
 
-个人 RSS 仅返回最近匹配的发布，默认 50 条，可使用链接的 limit 参数指定 1 到 200 条。连接时读取一次，开启调度后按检查间隔同步。验收版可手动同步，不启动下载。subscriptions/personal.py 按 Bangumi ID 导入带作品编号和标题的番剧，已订阅的作品保留原来源，片屿取消的作品不会被后续同步重新添加。个人订阅仅使用匹配的发布，不回写 AniBT 账号。需要改为公开源时，可在片屿取消后从日历重新订阅。
+个人 RSS 仅返回最近匹配的发布，默认 50 条，可使用链接的 limit 参数指定 1 到 200 条。连接时读取一次，开启调度后按检查间隔同步。验收版可手动同步，不启动下载。[个人订阅](src/feeds.rs) 按 Bangumi ID 导入带作品编号和标题的番剧，已订阅的作品保留原来源，片屿取消的作品不会被后续同步重新添加。个人订阅仅使用匹配的发布，不回写 AniBT 账号。需要改为公开源时，可在片屿取消后从日历重新订阅。
 
-从日历和搜索创建的自动订阅同时查询 AniBT 和[蜜柑计划](https://mikanani.me/)。subscriptions/mikan.py 按标题定位候选并核验 Bangumi ID，无法确认时跳过。旧订阅沿用原来源和集数偏移。subscriptions/torrents.py 按 AniBT 发布编号批量读取[做种统计](https://wiki.anibt.net/docs/tracker)，同分候选优先做种较多的版本。统计不可用时照常匹配。仅对 AniBT 官方种子检查和补充站点 Tracker。
+从日历和搜索创建的自动订阅同时查询 AniBT 和[蜜柑计划](https://mikanani.me/)。[蜜柑来源](src/feeds.rs) 按标题定位候选并核验 Bangumi ID，无法确认时跳过。旧订阅沿用原来源和集数偏移。subscriptions/torrents.py 按 AniBT 发布编号批量读取[做种统计](https://wiki.anibt.net/docs/tracker)，同分候选优先做种较多的版本。统计不可用时照常匹配。仅对 AniBT 官方种子检查和补充站点 Tracker。
 
 Web 在「任务 → 运行记录」中展示订阅事件。订阅服务仍通过 qBittorrent 自动下载，独立的种子文件接口不再提供 Web 入口。
 

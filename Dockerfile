@@ -1,9 +1,17 @@
-FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-chi-sim && rm -rf /var/lib/apt/lists/*
-WORKDIR /opt/media-subscriptions
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev
-COPY subscriptions ./subscriptions
-RUN chmod -R a+rX ./subscriptions
+FROM rust:slim-bookworm AS build
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+COPY src/ src/
+RUN cargo build --locked --release --bin mymedia-subscriptions
 
-ENTRYPOINT [".venv/bin/uvicorn","subscriptions.app:app","--host","0.0.0.0","--port","8879"]
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg tesseract-ocr tesseract-ocr-chi-sim && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/mymedia-subscriptions /usr/local/bin/
+ENV MYMEDIA_BIND=0.0.0.0:8879 STATE=/data/state.json
+RUN install -d -o 1000 -g 1000 -m 0700 /data
+COPY --chmod=755 healthcheck.sh /usr/local/bin/subscriptions-healthcheck
+HEALTHCHECK --interval=45s --timeout=10s --start-period=20s CMD ["subscriptions-healthcheck"]
+EXPOSE 8879
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/mymedia-subscriptions"]

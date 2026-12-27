@@ -141,7 +141,7 @@ def _episodes(rows, season, closed, expected, now, series_id, *, tmdb=False):
     return (last if complete else 0, sorted(aired), names)
 
 
-def _tmdb(series_id, season, now):
+def _tmdb_series(series_id, season):
     path = f"season/{season}"
     show = get(
         "tmdb",
@@ -152,6 +152,12 @@ def _tmdb(series_id, season, now):
     if type(show["id"]) is not int or show["id"] != series_id:
         raise ValueError("TMDB 剧集编号不匹配")
     seasons = _seasons(show["seasons"], "season_number")
+    return show, seasons
+
+
+def _tmdb(series_id, season, now):
+    show, seasons = _tmdb_series(series_id, season)
+    path = f"season/{season}"
     if season not in seasons:
         return 0, [], {}
     # Some responses omit the appended object, request just that season then.
@@ -180,7 +186,7 @@ def _tmdb(series_id, season, now):
     )
 
 
-def _tvmaze(series_id, season, now):
+def _maze_series(series_id):
     show = get(
         "tvmaze",
         f"/shows/{series_id}",
@@ -189,7 +195,28 @@ def _tvmaze(series_id, season, now):
     )
     if type(show["id"]) is not int or show["id"] != series_id:
         raise ValueError("TVmaze 剧集编号不匹配")
-    seasons = _seasons(show["_embedded"]["seasons"], "number")
+    return show, _seasons(show["_embedded"]["seasons"], "number")
+
+
+def season_numbers(ref):
+    match = isinstance(ref, str) and re.fullmatch(
+        "(tmdb|tvmaze):([1-9][0-9]{0,11})", ref
+    )
+    if not match:
+        raise ValueError("无效的剧集编号")
+    uid = int(match[2])
+    try:
+        _, seasons = _tmdb_series(uid, 1) if match[1] == "tmdb" else _maze_series(uid)
+    except (AttributeError, KeyError, IndexError, TypeError):
+        raise ValueError("剧集资料格式无效，请稍后重试") from None
+    numbers = sorted(n for n in seasons if n != 0)
+    for number in numbers:
+        check_season(number)
+    return numbers
+
+
+def _tvmaze(series_id, season, now):
+    show, seasons = _maze_series(series_id)
     if season not in seasons:
         return 0, [], {}
     item = seasons[season]

@@ -1,18 +1,17 @@
 [project]
-name = "media-subscriptions"
+name = "subscriptions-reference-tests"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = [
+dependencies = []
+
+# The retired implementation is exercised only by migration tests.
+[dependency-groups]
+dev = [
     "defusedxml>=0.7.1",
     "fastapi>=0.168.5",
     "httpx>=0.29.0",
     "opencc-python-reimplemented>=0.1.7",
     "regex>=2026.12.25",
-    "uvicorn>=0.58.0",
-]
-
-[dependency-groups]
-dev = [
     "coverage>=7.18.1",
     "playwright>=1.66.1",
     "pytest>=9.2.0",

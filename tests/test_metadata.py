@@ -9,8 +9,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from runtime import running
 
-from subscriptions import providers
+from subscriptions import app, management, providers
 from subscriptions.engine import Engine
 from subscriptions.model import Show
 from subscriptions.people import _wikidata, public
@@ -148,7 +149,7 @@ def fixtures(path, params):
         _embedded={"seasons": [dict(id=2, number=1)]},
     )
     anime = dict(type=2, id=37, name="Orbit", name_cn="星", eps_count=12)
-    if path == "/TVmaze/search/shows":
+    if path in ("/TVmaze/search/shows", "/tvmaze/search/shows"):
         return [] if params["q"] == ["星"] else [dict(show=show)]
     if path == "/wikidata/w/api.php":
         if params["action"] == ["query"]:
@@ -260,6 +261,60 @@ def test_live_public_catalogues_and_chinese_aliases(rust):
     assert providers.bangumi("Orbit")[0]["bgm"] == 37
     assert providers.bangumi("")[0]["total"] == 12
     assert "/tvmaze/lookup/shows" in dict(rust)
+
+
+def test_reference_season_contract_with_partial_and_mixed_results(
+    monkeypatch, tmp_path
+):
+    with pytest.raises(ValueError, match="剧集编号"):
+        app.command("seasons", {"ref": "tvmaze:0"})
+    with pytest.raises(ValueError, match="请选择电视剧"):
+        app.command("saveSeasons", {"show": {"kind": "movie"}})
+    monkeypatch.setattr(seasons, "get", lambda *a, **kw: {"id": 12})
+    with pytest.raises(ValueError, match="格式无效"):
+        app.command("seasons", {"ref": "tvmaze:12"})
+    engine = Engine(str(tmp_path / "state.json"))
+    management.save(engine, "", dict(kind="movie", ref="tmdb:12", title="海岸"))
+    show = dict(kind="series", ref="tvmaze:12", title="海岸")
+    assert management.save_seasons(engine, show, [1]) == 1
+    assert len(engine.state["shows"]) == 2
+
+
+def test_rust_service_with_metadata(rust, tmp_path):
+    binary = os.getenv("MYMEDIA_TEST_SUBSCRIPTIONS_BIN")
+    if not binary:
+        pytest.skip("Rust service integration requires MYMEDIA_TEST_SUBSCRIPTIONS_BIN")
+    env = dict(
+        PATH=os.environ["PATH"],
+        STATE=str(tmp_path / "state.json"),
+        TOKEN="test-subscriptions-only",
+        PREVIEW="1",
+        MYMEDIA_BIND="127.0.0.1:0",
+        MYMEDIA_METADATA_URL=os.environ["MYMEDIA_METADATA_URL"],
+        MYMEDIA_METADATA_TOKEN=os.environ["MYMEDIA_METADATA_TOKEN"],
+    )
+    with running(binary, env) as post:
+        [show] = post("discover", dict(kind="series", q="Orbit", season=2))
+        assert show["ref"] == "tvmaze:21" and show["season"] == 2
+        [alias] = post("discover", dict(kind="series", q="星"))
+        assert alias["ref"] == show["ref"] and alias["title"] == "星"
+        assert (
+            post("seasons", {"ref": show["ref"]})
+            == app.command("seasons", {"ref": show["ref"]})
+            == {"seasons": [1]}
+        )
+        post("seasons", {"ref": "tvmaze:0"}, 400)
+        post("saveSeasons", {"show": {"kind": "movie"}}, 400)
+        assert post("saveSeasons", {"show": show, "seasons": [1]}) == {
+            "ok": True,
+            "added": 1,
+        }
+        assert post("saveSeasons", {"show": show, "seasons": [1]}) == {
+            "ok": True,
+            "added": 0,
+        }
+        [film] = post("discover", dict(kind="movie", q="星"))
+        assert film["ref"] == "wikidata:Q9" and film["originalTitle"] == "Orbit"
 
 
 def test_live_central_tmdb_and_authorization(rust, monkeypatch):

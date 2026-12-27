@@ -78,6 +78,25 @@ def save(engine, key, item):
     return key
 
 
+def save_seasons(engine, item, numbers):
+    """Validate the complete set before adding any season. Keep paused rows intact."""
+    shows = engine.state["shows"]
+    existing = set()
+    for row in shows.values():
+        if row.get("kind") == "series":
+            existing.update(identities(row))
+    additions = {}
+    for season in numbers:
+        show = build(dict(item, season=season), shows, "")
+        if ("series", "ref", show["ref"], season) in existing:
+            continue
+        if identities(show) & existing:
+            raise ValueError(f"第 {season} 季与已有订阅的文件名冲突")
+        additions[uuid4().hex] = show
+    shows.update(additions)
+    return len(additions)
+
+
 def delete(engine, key):
     st = engine.state
     shows = st["shows"]

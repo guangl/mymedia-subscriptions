@@ -11,3 +11,4 @@ demo/
 
 /coverage/
 /.coverage*
+/target/

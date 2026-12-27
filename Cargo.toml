@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "mymedia-subscriptions"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.22"
+chrono = "0.4"
+ferrous-opencc = { version = "0.4", default-features = false, features = ["t2s-conversion"] }
+regex = "1"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "json", "form", "multipart", "query"] }
+roxmltree = "0.21"
+rustix = { version = "1", features = ["fs"] }
+scraper = "0.29"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha1 = "0.11"
+sha2 = "0.11"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+unicode-normalization = "0.1"
+uuid = {version = "1", features = ["v4"]}

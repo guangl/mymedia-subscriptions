@@ -1,0 +1,1008 @@
+use super::{advance, decide, finish, preview, review};
+use crate::{
+    Service,
+    archive::tests as archive,
+    downloads::{
+        Qb,
+        tests::{HASH, SECOND, local_task, mounted, raw},
+        torrent_hash,
+    },
+    merge, now, num,
+    playback::tests::tool,
+    s,
+    season_packs::tests as packs,
+    support::{reply, with_env, with_http},
+    tests::service,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    path::Path,
+    sync::atomic::Ordering,
+};
+
+fn anime() -> Value {
+    json!({"kind":"anime","title":"Show","season":1,"start":1,"enabled":true,"skip":[],"exclude":[],"include":[],"prefer":[],"feeds":[{"url":"https://feed.invalid/feed"}]})
+}
+fn rss(rows: &[(i64, &str, &str)]) -> String {
+    let items=rows.iter().map(|(n,title,hash)|format!("<item><title>{title}</title><episode>{n}</episode><link>magnet:?xt=urn:btih:{hash}</link></item>")).collect::<String>();
+    format!("<rss><channel>{items}</channel></rss>")
+}
+fn movie() -> Value {
+    json!({"kind":"movie","title":"Test","year":2025,"enabled":true,"season":1,"total":1,"ref":"tmdb:1"})
+}
+
+#[test]
+fn applies_episode_range_locks_quality_ceiling_and_source_wait() {
+    let mut v = anime();
+    let url = format!("magnet:?xt=urn:btih:{HASH}");
+    let row = json!({"n":2,"title":"Show 1080p","url":url});
+    let mut seen = json!({});
+    let mut check = |v: &Value, n, local, busy, mut r: Value, old: Value| {
+        decide(v, &mut r, n, local, busy, &old, &mut seen)
+    };
+    for n in [0, 5001] {
+        assert_eq!(
+            check(&v, n, false, false, row.clone(), Value::Null),
+            Err("待确认集数或特别篇")
+        );
+    }
+    v["skip"] = json!([1]);
+    assert_eq!(
+        check(&v, 1, false, false, row.clone(), Value::Null),
+        Err("已忽略")
+    );
+    assert_eq!(
+        check(&v, 2, false, true, row.clone(), Value::Null),
+        Err("已有下载任务")
+    );
+    assert_eq!(
+        check(&v, 2, false, false, json!({"seeders":0}), Value::Null),
+        Err("暂无做种")
+    );
+    for show in [&movie(), &v] {
+        assert_eq!(
+            check(show, 2, true, false, row.clone(), Value::Null),
+            Err("已入库")
+        );
+    }
+    merge(&mut v, json!({"upgrade":true,"locked":[2]}));
+    assert_eq!(
+        check(&v, 2, true, false, row.clone(), Value::Null),
+        Err("已入库")
+    );
+    v["locked"] = json!([]);
+    assert_eq!(
+        check(&v, 2, true, false, row.clone(), Value::Null),
+        Err("旧版本质量未知，保留")
+    );
+    v["ceiling"] = json!(720);
+    assert_eq!(
+        check(&v, 2, true, false, row.clone(), json!({"score":720000000})),
+        Err("已达目标质量")
+    );
+    assert_eq!(
+        check(
+            &v,
+            2,
+            true,
+            false,
+            row.clone(),
+            json!({"score":10,"url":url})
+        ),
+        Err("未达到升级条件")
+    );
+    v["ceiling"] = json!(0);
+    assert_eq!(
+        check(&v, 2, true, false, row.clone(), json!({"score":2000000000})),
+        Err("未达到升级条件")
+    );
+    check(&v, 2, true, false, row.clone(), json!({"score":1})).unwrap();
+    let mut secondary = row;
+    secondary["index"] = json!(1);
+    v["wait"] = json!(2);
+    assert_eq!(
+        check(&v, 2, false, false, secondary.clone(), Value::Null),
+        Err("等待首选来源")
+    );
+    v["wait"] = json!(0);
+    check(&v, 2, false, false, secondary, Value::Null).unwrap();
+    assert!(num(&seen["2"]) > 0);
+}
+
+#[test]
+fn ranks_only_eligible_candidates_and_updates_preview_from_inventory() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = service(&temp, true, false);
+    app.cycle().unwrap();
+    let mut st = app.read();
+    let mut show = anime();
+    show["_exclude"] = json!([SECOND]);
+    st["inventory"]["Show/1"] = json!(["other", "Show S02E02.mp4", "Show S01E02.mkv"]);
+    st["seen"]["s"] = json!({});
+    st["status"]["s"] = json!({"aired":[0,1,2,5002],"gaps":[3]});
+    let feed = rss(&[
+        (0, "Unknown", HASH),
+        (1, "Show 720p", HASH),
+        (1, "Show 1080p", HASH),
+        (1, "Show 480p", HASH),
+        (2, "Show 2", HASH),
+        (3, "Show 3", SECOND),
+        (5001, "Overflow", HASH),
+        (3, "OVA", HASH),
+    ]);
+    with_http(
+        move |_| raw(feed.clone()),
+        || {
+            let r = review(&app, &st, "s", &show).unwrap();
+            assert_eq!(r.picks[&1]["title"], "Show 1080p");
+            assert_eq!(r.info["have"], json!([2]));
+            assert_eq!(r.info["gaps"], json!([1]));
+            assert_eq!(r.public[1]["reason"], "有更优版本");
+            assert_eq!(r.public[3]["reason"], "有更优版本");
+            assert_eq!(r.info["decisions"][2]["reason"], "选中");
+            show["end"] = json!(3);
+            st["shows"]["s"] = show.clone();
+            st["shows"]["other"] = json!({"enabled":false});
+            app.commit(&st).unwrap();
+            preview(&app, "s").unwrap();
+            assert_eq!(app.read()["status"]["s"]["have"], json!([2]));
+            preview(&app, "").unwrap();
+        },
+    );
+    let copy = app.clone();
+    with_http(
+        move |_| {
+            let mut st = copy.read();
+            st["shows"]["s"]["title"] = json!("Changed");
+            copy.commit(&st)?;
+            raw("<rss><channel/></rss>")
+        },
+        || preview(&app, "s").unwrap(),
+    );
+    assert_eq!(app.read()["status"]["s"]["gaps"], json!([1]));
+}
+
+#[test]
+fn preview_excludes_wrong_year_future_releases_and_unaired_episodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = service(&temp, true, false);
+    let mut st = app.read();
+    with_env(
+        &[("MYMEDIA_TEST_GATEWAY", "1"), ("VIDEO_SEASON_PACKS", "1")],
+        || {
+            let mut show = movie();
+            show["_english"] = json!("Test");
+            let r = review(&app, &st, "s", &show).unwrap();
+            assert_eq!(r.info["matches"], json!([1]));
+            assert_eq!(r.picks[&1]["_movieLabel"], json!(["tmdb:1", 2025, "Test"]));
+            assert_eq!(r.public.len(), 1);
+            show["releaseDate"] = json!("2099-01-01");
+            assert!(review(&app, &st, "s", &show).unwrap().public.is_empty());
+            let mut series = json!({"kind":"series","title":"Test","season":2,"year":2025});
+            let r = review(&app, &st, "s", &series).unwrap();
+            assert_eq!(r.info["aired"], json!([1, 2]));
+            assert_eq!(r.public[2]["reason"], "未确认播出");
+            series["skip"] = json!([1]);
+            st["jobs"]["j"] = json!({"key":"s","n":2});
+            assert!(review(&app, &st, "s", &series).unwrap().public.is_empty());
+        },
+    );
+    st["history"]["s"] = json!({"1":{}});
+    let r = review(&app, &st, "s", &movie()).unwrap();
+    assert_eq!(r.info["available"], true);
+    assert!(r.picks.is_empty());
+}
+
+#[test]
+fn finishes_only_complete_subscriptions_not_pending_errors_or_upgrades() {
+    let base = json!({"events":[],"shows":{"s":{"start":1,"end":3,"enabled":true,"skip":[1]}},"status":{"s":{"have":[2,3]}}});
+    for (path, value) in [
+        ("/shows/s/end", json!(0)),
+        ("/shows/s/skip", json!([])),
+        ("/shows/s/upgrade", json!(true)),
+        ("/shows/s/renew", json!(true)),
+        ("/jobs/j", json!({"key":"s","n":2})),
+        ("/status/s/have", json!([1, 2])),
+        ("/status/s/errors", json!(["error"])),
+    ] {
+        let mut st = base.clone();
+        let mut node = &mut st;
+        for k in path[1..].split('/') {
+            node = &mut node[k];
+        }
+        *node = value;
+        finish(&mut st, "s");
+        assert_eq!(st["shows"]["s"]["enabled"], true, "{path}");
+    }
+    let mut st = base;
+    finish(&mut st, "s");
+    assert_eq!(st["shows"]["s"]["enabled"], false);
+    assert_eq!(st["status"]["s"]["finished"], true);
+}
+
+fn initial(app: &Service) -> Value {
+    let mut st = app.read();
+    st["live"] = json!(true);
+    st["shows"] = json!({"s":anime()});
+    st["jobs"] =
+        json!({"j":{"key":"s","tag":"j","state":"等待下载器","n":1,"hash":HASH,"at":now()}});
+    st
+}
+fn completed() -> Value {
+    let mut t = local_task("j", HASH, "pausedUP");
+    t["progress"] = json!(1);
+    t
+}
+
+#[test]
+fn advance_rejects_inconsistent_jobs_and_gives_stage_sync_a_grace_period() {
+    mounted(|app, _| {
+        let qb = Qb::connect(1).unwrap();
+        let base = initial(&app);
+        let run = |st: &mut Value, tasks: &[Value]| advance(&app, &qb, st, "j", tasks);
+        for patch in [
+            json!({"key":"missing"}),
+            json!({"tag":"other"}),
+            json!({"_swap":{}}),
+            json!({"_disc":true}),
+        ] {
+            let mut st = base.clone();
+            merge(&mut st["jobs"]["j"], patch);
+            assert_eq!(run(&mut st, &[]), Err("请先重新核对下载文件"));
+        }
+        let mut st = base.clone();
+        run(&mut st, &[]).unwrap();
+        st["jobs"]["j"]["at"] = json!(0);
+        assert!(run(&mut st, &[]).is_err());
+        assert_eq!(
+            run(&mut st, &[local_task("j", HASH, "error")]),
+            Err("下载器报告任务异常")
+        );
+        st["jobs"]["j"]["_manual"] = json!(true);
+        run(&mut st, &[completed()]).unwrap();
+        assert_eq!(st["jobs"]["j"]["state"], "pausedUP");
+        let mut st = base.clone();
+        st["shows"]["s"]["ref"] = json!("tmdb:42");
+        run(&mut st, &[completed()]).unwrap();
+        assert_eq!(st["jobs"]["j"]["state"], "等待入库");
+        st["jobs"]["j"]["_movieLabel"] = json!(["tmdb:42", 100, "Alias"]);
+        st["jobs"]["j"]["_stageWaitSince"] = json!(now() - 1801);
+        assert_eq!(run(&mut st, &[completed()]), Err("下载目录尚未同步"));
+        for change in [json!({"enabled":false}), json!({"skip":[1]}), json!({})] {
+            let mut st = base.clone();
+            merge(&mut st["shows"]["s"], change);
+            merge(&mut st["jobs"]["j"], json!({"_pack":{},"_episodes":[1,2]}));
+            assert_eq!(
+                run(&mut st, &[completed()]),
+                Err("整季交付条件已变化，请核对订阅")
+            );
+        }
+    })
+}
+
+#[test]
+fn advance_selects_a_single_archive_file_before_starting_or_verifying() {
+    mounted(|app, _| {
+        let qb = Qb::connect(1).unwrap();
+        let mut st = initial(&app);
+        let mut row = json!({"key":"s","tag":"j","n":1,"_expected":HASH,"url":"https://archive.org/download/abc/abc_archive.torrent","_file":{"path":"abc/Ocean.mp4","size":2,"sha1":HASH},"_selecting":true,"_disc":true});
+        st["jobs"]["j"] = row.clone();
+        let stopped = local_task("j", HASH, "stoppedDL");
+        for ready in [false, true] {
+            with_http(
+                move |req| match req.url().path() {
+                    "/api/v2/torrents/info" => reply(json!([local_task("j", HASH, "stoppedDL")])),
+                    "/api/v2/torrents/files" if ready => reply(
+                        json!([{"name":"abc/Ocean.mp4","progress":0,"size":2,"index":0,"priority":1}]),
+                    ),
+                    "/api/v2/torrents/files" => reply(json!([])),
+                    "/api/v2/torrents/start" => raw(""),
+                    path => panic!("{path}"),
+                },
+                || advance(&app, &qb, &mut st, "j", std::slice::from_ref(&stopped)).unwrap(),
+            );
+            assert_eq!(st["jobs"]["j"]["_selecting"].is_null(), ready);
+        }
+        assert_eq!(app.read()["jobs"]["j"]["state"], "等待下载器");
+        row["_selecting"] = json!(false);
+        st["jobs"]["j"] = row;
+        for blocked in [json!({"enabled":false}), json!({"enabled":true,"skip":[1]})] {
+            merge(&mut st["shows"]["s"], blocked);
+            assert_eq!(
+                advance(&app, &qb, &mut st, "j", &[completed()]),
+                Err("请先核对订阅状态")
+            );
+        }
+        st["shows"]["s"] = anime();
+        advance(&app, &qb, &mut st, "j", &[completed()]).unwrap();
+        assert_eq!(st["jobs"]["j"]["state"], "核验文件");
+    })
+}
+
+#[test]
+fn tries_public_archive_only_when_seeded_primary_results_are_unavailable() {
+    mounted(|app, _| {
+        let mut st = app.read();
+        let mut show = archive::show();
+        with_env(&[("VIDEO_INTERNET_ARCHIVE", "1")], || {
+            with_http(
+                |req| match req.url().path() {
+                    "/advancedsearch.php" => reply(json!({"response":{"docs":[archive::doc()]}})),
+                    "/metadata/abc" => reply(archive::record()),
+                    _ => Err("index unavailable"),
+                },
+                || {
+                    let r = review(&app, &st, "s", &show).unwrap();
+                    assert_eq!(r.picks[&1]["_file"]["path"], "abc/Ocean.mp4");
+                    assert_eq!(r.info["errors"], json!([]));
+                },
+            );
+            with_http(
+                |req| {
+                    if req.url().path() == "/advancedsearch.php" {
+                        Err("archive unavailable")
+                    } else {
+                        reply(json!({"torrents":[]}))
+                    }
+                },
+                || {
+                    let r = review(&app, &st, "s", &show).unwrap();
+                    assert_eq!(r.info["errors"], json!(["archive unavailable"]));
+                },
+            );
+            with_http(
+                |req| {
+                    if req.url().path() == "/feed" {
+                        return raw("<rss><channel/></rss>");
+                    }
+                    assert_eq!(req.url().path(), "/service/search");
+                    reply(
+                        json!({"torrents":[{"name":"Ocean (1930) 1080p","infohash":HASH,"seeders":1}]}),
+                    )
+                },
+                || {
+                    assert!(
+                        review(&app, &st, "s", &show)
+                            .unwrap()
+                            .picks
+                            .contains_key(&1)
+                    );
+                    show["_exclude"] = json!([HASH]);
+                    assert!(review(&app, &st, "s", &show).unwrap().picks.is_empty());
+                    show["_exclude"] = Value::Null;
+                    st["history"]["s"]["1"] = json!({});
+                    assert!(review(&app, &st, "s", &show).unwrap().picks.is_empty());
+                    assert!(review(&app, &st, "a", &anime()).unwrap().picks.is_empty());
+                },
+            )
+        })
+    })
+}
+
+fn season_results<T>(mode: &'static str, f: impl FnOnce() -> T) -> T {
+    let torrent = packs::sample();
+    let hash = torrent_hash(&torrent).unwrap();
+    with_env(
+        &[("VIDEO_INTERNET_ARCHIVE", "1"), ("VIDEO_SEASON_PACKS", "1")],
+        || {
+            with_http(
+                move |req| match req.url().path() {
+                    "/api/v2/torrents/info" => reply(json!([])),
+                    "/shows/42" if req.url().query() == Some("embed=akas") => match mode {
+                        "failed" => Err("season unavailable"),
+                        "none" => reply(json!({})),
+                        _ => reply(packs::doc()),
+                    },
+                    "/shows/42" if mode == "metadata" => Err("bad metadata"),
+                    "/shows/42" => reply(
+                        json!({"id":42,"status":"Ended","_embedded":{"seasons":[{"number":2,"id":55}]}}),
+                    ),
+                    "/seasons/55/episodes" => reply(json!([
+                        {"season":2,"number":1,"type":"regular","airdate":"2018-01-01"},
+                        {"season":2,"number":2,"type":"regular","airdate":if mode=="partial"{"2099-01-01"}else{"2018-01-02"}}
+                    ])),
+                    "/service/search" => reply(json!({"torrents":[]})),
+                    "/advancedsearch.php" => reply(json!({"response":{"docs":[]}})),
+                    "/resources" => reply(
+                        json!({"resources":[{"type":"日剧","title":"合集","magnet":format!("magnet:?xt=urn:btih:{hash}")}]}),
+                    ),
+                    "/search.php" => raw(format!(r#"href="/torrent/2020/02/02/{hash}.torrent""#)),
+                    path if path.ends_with(".torrent") => raw(torrent.clone()),
+                    _ => Err("no further matches"),
+                },
+                f,
+            )
+        },
+    )
+}
+
+#[test]
+fn considers_season_packs_only_for_verified_whole_unoccupied_seasons() {
+    mounted(|app, _| {
+        for mode in [
+            "metadata", "failed", "none", "partial", "have", "busy", "skip", "excluded", "all",
+        ] {
+            let mut st = app.read();
+            let mut show = packs::show();
+            match mode {
+                "metadata" => show["total"] = json!(0),
+                "have" => st["history"]["s"]["1"] = json!({}),
+                "busy" => st["jobs"]["j"] = json!({"key":"s","n":2}),
+                "skip" => show["skip"] = json!([1]),
+                "excluded" => show["_exclude"] = json!([HASH]),
+                _ => {}
+            }
+            let r = season_results(mode, || review(&app, &st, "s", &show).unwrap());
+            assert_eq!(!r.picks.is_empty(), mode == "all", "{mode} {:?}", r.info);
+            if mode == "failed" {
+                assert!(
+                    r.info["errors"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("season unavailable"))
+                );
+            }
+        }
+    })
+}
+
+fn probe_stub(base: &Path) {
+    let data = json!({"format":{"duration":"600"},"streams":[{"codec_type":"video","height":1080,"width":1920,"codec_name":"h264"},{"codec_type":"audio","codec_name":"aac"}]});
+    tool(base, "ffprobe", &format!("echo '{data}'"));
+}
+#[test]
+fn writes_each_sibling_receipt_before_the_season_parent_and_resumes_after_a_restart() {
+    mounted(|app, base| {
+        let qb = Qb::connect(1).unwrap();
+        let mut show = packs::show();
+        show["enabled"] = json!(true);
+        let r = season_results("all", || review(&app, &app.read(), "s", &show).unwrap());
+        let mut job = r.picks[&1].clone();
+        let hash = job["_pack"]["digest"].clone();
+        merge(&mut job, json!({"tag":"j","key":"s","hash":hash}));
+        let mut st = app.read();
+        st["shows"]["s"] = show;
+        st["status"]["s"] = r.info;
+        st["jobs"]["j"] = job.clone();
+        let dir = base.join("STAGE/j").join(s(&job["_pack"]["root"]));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, size) in job["_pack"]["sizes"].as_object().unwrap() {
+            File::create(dir.join(name))
+                .unwrap()
+                .set_len(size.as_u64().unwrap())
+                .unwrap();
+        }
+        probe_stub(base);
+        let mut task = completed();
+        task["hash"] = hash;
+        with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
+            advance(&app, &qb, &mut st, "j", std::slice::from_ref(&task)).unwrap();
+            assert!(st["history"]["s"]["1"]["path"].is_string());
+            let mut interrupted = app.read();
+            assert!(interrupted["history"]["s"]["1"].is_null());
+            assert_eq!(interrupted["history"]["s"]["2"], st["history"]["s"]["2"]);
+            assert_eq!(interrupted["jobs"].as_object().unwrap().len(), 2);
+            // Recreate a restart before installation of the parent file.
+            fs::remove_file(s(&st["history"]["s"]["1"]["path"])).unwrap();
+            advance(&app, &qb, &mut interrupted, "j", &[task]).unwrap();
+            assert_eq!(interrupted["jobs"].as_object().unwrap().len(), 2);
+            assert_eq!(interrupted["jobs"]["j"]["state"], "完成");
+            assert_eq!(interrupted["status"]["s"]["finished"], true);
+        })
+    })
+}
+
+#[test]
+fn webhook_pops_only_an_acknowledged_unchanged_outbox_head() {
+    mounted(|app, _| {
+        let mut st = app.read();
+        st["outbox"] = json!(["first", "second"]);
+        app.commit(&st).unwrap();
+        app.cycle().unwrap();
+        with_env(&[("WEBHOOK", "https://notify.invalid/hook")], || {
+            with_http(|_| Err("offline"), || app.cycle().unwrap());
+            assert_eq!(app.read()["outbox"], st["outbox"]);
+            with_http(|_| raw(""), || app.cycle().unwrap());
+            assert_eq!(app.read()["outbox"], json!(["second"]));
+            let copy = app.clone();
+            with_http(
+                move |_| {
+                    let mut st = copy.read();
+                    st["outbox"] = json!(["replacement"]);
+                    copy.commit(&st)?;
+                    raw("")
+                },
+                || app.cycle().unwrap(),
+            );
+            assert_eq!(app.read()["outbox"], json!(["replacement"]));
+        })
+    })
+}
+
+#[test]
+fn cycle_persists_completion_and_failure_and_leaves_manual_changes_untouched() {
+    mounted(|app, base| {
+        let mut st = initial(&app);
+        st["jobs"]["gone"] = json!({"key":"s","tag":"gone","n":2,"at":0});
+        st["jobs"]["swap"] = json!({"key":"s","tag":"swap","n":3,"_swap":{"phase":"offer","at":now(),"next":{"tag":"n"}}});
+        st["jobs"]["changed"] = json!({"key":"s","tag":"changed","n":4});
+        st["_upgrades"]["u"] = json!({"tag":"u"});
+        st["status"]["s"]["at"] = json!(now());
+        app.commit(&st).unwrap();
+        fs::create_dir_all(base.join("STAGE/j")).unwrap();
+        fs::write(base.join("STAGE/j/Show S01E01.mkv"), b"video").unwrap();
+        probe_stub(base);
+        let copy = app.clone();
+        let mut first = true;
+        with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
+            with_http(
+                move |_| {
+                    if first {
+                        first = false;
+                        let mut st = copy.read();
+                        st["jobs"]["changed"]["state"] = json!("取消");
+                        copy.commit(&st)?;
+                    }
+                    reply(json!([completed()]))
+                },
+                || app.cycle().unwrap(),
+            )
+        });
+        let saved = app.read();
+        assert_eq!(saved["jobs"]["j"]["state"], "完成");
+        assert_eq!(saved["jobs"]["gone"]["state"], "异常");
+        assert_eq!(saved["jobs"]["changed"]["state"], "取消");
+        assert_eq!(saved["jobs"]["swap"]["_swap"]["phase"], "offer");
+        let copy = app.clone();
+        with_http(
+            move |_| {
+                let mut st = copy.read();
+                st["live"] = json!(false);
+                copy.commit(&st)?;
+                reply(json!([]))
+            },
+            || app.cycle().unwrap(),
+        );
+        assert_eq!(app.read()["live"], false);
+    })
+}
+
+fn local_episode(base: &Path, n: i64) {
+    let folder = base.join("LIBRARY/Show/Season 1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(format!("Show S01E{n:02}.mkv")), b"video").unwrap();
+}
+
+#[test]
+fn local_recheck_never_overwrites_a_concurrent_edit() {
+    mounted(|app, base| {
+        local_episode(base, 2);
+        let mut v = anime();
+        merge(&mut v, json!({"enabled":false,"end":2,"skip":[1]}));
+        let mut initial = app.read();
+        initial["live"] = json!(true);
+        initial["shows"]["s"] = v.clone();
+        for reason in ["paused", "changed", "status", "busy"] {
+            let mut st = initial.clone();
+            match reason {
+                "paused" => st["live"] = json!(false),
+                "changed" => st["shows"]["s"]["enabled"] = json!(true),
+                "status" => st["status"]["s"] = json!({"errors":["conflict"]}),
+                _ => st["jobs"]["j"] = json!({"key":"s","n":1}),
+            }
+            app.commit(&st).unwrap();
+            app.refresh_local("s", &v, &Value::Null).unwrap();
+            assert_eq!(app.read(), st, "{reason}");
+        }
+        app.commit(&initial).unwrap();
+        app.refresh_local("s", &v, &Value::Null).unwrap();
+        assert_eq!(app.read()["status"]["s"]["finished"], true);
+    })
+}
+
+#[test]
+fn cycle_rechecks_paused_series_only_when_due_and_keeps_open_subscriptions() {
+    mounted(|app, base| {
+        local_episode(base, 2);
+        local_episode(base, 3);
+        let mut st = app.read();
+        st["live"] = json!(true);
+        let mut paused = anime();
+        merge(&mut paused, json!({"enabled":false,"total":2,"skip":[1]}));
+        for (key, patch) in [
+            ("done", json!({})),
+            ("upgrade", json!({"upgrade":true})),
+            ("renew", json!({"renew":true})),
+            ("gap", json!({"skip":[]})),
+            ("unknown", json!({"total":0,"end":2})),
+            ("open", json!({"total":0})),
+            ("bad", json!({"title":"."})),
+            ("finished", json!({})),
+            ("busy", json!({})),
+            ("recent", json!({})),
+            ("movie", json!({"kind":"movie"})),
+            ("future", json!({"enabled":true,"releaseDate":"2099-01-01"})),
+            ("hidden", json!({"enabled":true,"kind":"av"})),
+            ("error", json!({"enabled":true,"kind":"unknown"})),
+        ] {
+            let mut show = paused.clone();
+            merge(&mut show, patch);
+            st["shows"][key] = show;
+        }
+        st["jobs"]["busy"] = json!({"key":"busy","n":2,"tag":"busy","at":now()});
+        st["status"]["recent"]["localCheck"] = json!(now());
+        st["status"]["finished"]["finished"] = json!(true);
+        app.commit(&st).unwrap();
+        with_http(|_| reply(json!([])), || app.cycle().unwrap());
+        let info = &app.read()["status"];
+        assert_eq!(info["done"]["finished"], true);
+        assert_eq!(info["done"]["have"], json!([2]));
+        assert_eq!(info["unknown"]["have"], json!([2, 3]));
+        assert_eq!(info["open"]["finished"], false);
+        assert_eq!(info["gap"]["gaps"], json!([1]));
+        assert_eq!(info["upgrade"]["finished"], false);
+        assert_eq!(info["renew"]["finished"], false);
+        assert!(info["error"]["errors"][0].is_string());
+        for key in [
+            "bad", "finished", "busy", "recent", "movie", "future", "hidden",
+        ] {
+            assert_eq!(info[key], st["status"][key], "{key}");
+        }
+    })
+}
+
+#[test]
+fn cycle_syncs_due_personal_feeds_and_skips_disabled_or_private_people() {
+    mounted(|app, _| {
+        let mut st = app.read();
+        st["live"] = json!(true);
+        st["people"] = json!({
+            "disabled":{"enabled":false},
+            "private":{"enabled":true,"kind":"av","role":"actress"},
+            "fresh":{"enabled":true,"kind":"movie","at":now()},
+            "early":{"enabled":true,"kind":"movie","role":"actor","at":1},
+            "late":{"enabled":true,"kind":"movie","role":"actor","at":2}
+        });
+        app.commit(&st).unwrap();
+        *app.personal.lock().unwrap() = json!({"connected":true});
+        with_http(
+            |req| match req.url().path() {
+                "/api/v2/torrents/info" => reply(json!([])),
+                _ => raw("<rss><channel/></rss>"),
+            },
+            || {
+                app.cycle().unwrap();
+                assert_eq!(app.personal.lock().unwrap()["error"], "个人 RSS 同步失败");
+                assert_eq!(app.read()["people"]["late"]["at"], 2);
+                assert_eq!(app.read()["people"]["private"], st["people"]["private"]);
+                app.cycle().unwrap();
+                fs::write(
+                    app.path.with_extension("anibt"),
+                    br#"{"key":"test","limit":1}"#,
+                )
+                .unwrap();
+                app.personal.lock().unwrap()["at"] = json!(0);
+                app.cycle().unwrap();
+                assert_eq!(app.personal.lock().unwrap()["matched"], 0);
+            },
+        )
+    })
+}
+
+#[test]
+fn cycle_discards_stale_reviews_and_stops_on_shutdown_or_pause() {
+    mounted(|app, _| {
+        let mut st = app.read();
+        st["live"] = json!(true);
+        st["shows"] = json!({"a":anime(),"b":anime()});
+        for action in ["stop", "pause", "edit", "status", "other"] {
+            app.commit(&st).unwrap();
+            app.stopping.store(false, Ordering::Relaxed);
+            let copy = app.clone();
+            with_http(
+                move |req| {
+                    if req.url().path() != "/feed" {
+                        return reply(json!([]));
+                    }
+                    let mut st = copy.read();
+                    match action {
+                        "stop" => copy.stopping.store(true, Ordering::Relaxed),
+                        "pause" => st["live"] = json!(false),
+                        "edit" => st["shows"]["a"]["title"] = json!("edited"),
+                        "status" => st["status"]["a"] = json!({"reason":"changed"}),
+                        "other" => st["shows"]["b"]["title"] = json!("edited"),
+                        _ => unreachable!(),
+                    }
+                    copy.commit(&st)?;
+                    raw("<rss><channel/></rss>")
+                },
+                || app.cycle().unwrap(),
+            );
+            let saved = app.read();
+            assert_eq!(saved["status"]["a"]["at"].is_number(), action == "other");
+            assert_eq!(
+                saved["status"]["b"]["at"].is_number(),
+                matches!(action, "edit" | "status")
+            );
+        }
+    })
+}
+
+#[test]
+fn gap_backfill_preserves_regular_schedule_and_refuses_incomplete_pack() {
+    mounted(|app, _| {
+        let mut st = app.read();
+        st["live"] = json!(true);
+        let mut v = anime();
+        v["total"] = json!(3);
+        let stamp = now() - 120;
+        st["shows"]["s"] = v;
+        st["status"]["s"] = json!({"backfillPending":true,"at":stamp,"gaps":[1]});
+        app.commit(&st).unwrap();
+        with_http(
+            |req| match req.url().path() {
+                "/feed" => raw(rss(&[(1, "Show 1", HASH), (2, "Show 2", SECOND)])),
+                "/api/v2/torrents/info" => reply(json!([])),
+                "/api/v2/torrents/add" => raw("Fails."),
+                path => panic!("{path}"),
+            },
+            || app.cycle().unwrap(),
+        );
+        let saved = app.read();
+        assert_eq!(saved["status"]["s"]["at"], stamp);
+        assert!(num(&saved["status"]["s"]["backfillAt"]) >= stamp);
+        assert_eq!(saved["status"]["s"]["errors"], json!(["下载器拒绝任务"]));
+        let jobs = saved["jobs"].as_object().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs.values().next().unwrap()["n"], 1);
+
+        let mut show = packs::show();
+        show["enabled"] = json!(true);
+        st["shows"]["s"] = show;
+        app.commit(&st).unwrap();
+        season_results("all", || app.cycle().unwrap());
+        assert!(app.read()["jobs"].as_object().unwrap().is_empty());
+        assert_eq!(app.read()["status"]["s"]["selected"], true);
+    })
+}
+
+#[test]
+fn metadata_renews_one_copy_of_a_sequel_and_retains_fresh_episode_data() {
+    mounted(|app, _| {
+        let mut st = app.read();
+        let mut v = anime();
+        merge(&mut v, json!({"renew":true,"bgm":1}));
+        st["live"] = json!(true);
+        st["shows"]["s"] = v;
+        st["status"]["s"] = json!({"gaps":[1],"at":now()-1000});
+        app.commit(&st).unwrap();
+        with_http(
+            |req| match req.url().path() {
+                "/api/v2/torrents/info" => reply(json!([])),
+                "/feed" => raw("<rss><channel/></rss>"),
+                "/v0/subjects/1" => {
+                    reply(json!({"eps":2,"images":{"common":"https://img.invalid/a"}}))
+                }
+                "/v0/episodes" => reply(json!({"data":[{"sort":1,"airdate":"2020-01-01"}]})),
+                "/v0/subjects/1/subjects" => reply(
+                    json!([{"id":2,"type":2,"relation":"续集"},{"id":2,"type":2,"relation":"续集"}]),
+                ),
+                "/v0/subjects/2" => reply(json!({"platform":"TV"})),
+                path => panic!("{path}"),
+            },
+            || app.cycle().unwrap(),
+        );
+        let saved = app.read();
+        assert_eq!(saved["status"]["s"]["aired"], json!([1]));
+        assert_eq!(saved["shows"]["s"]["total"], 2);
+        assert_eq!(saved["shows"].as_object().unwrap().len(), 2);
+        assert!(s(&saved["events"][0]["text"]).contains("已续订下一季"));
+    })
+}
+
+#[test]
+fn final_submission_rechecks_capacity_jobs_history_and_local_files() {
+    mounted(|app, base| {
+        let qb = Qb::connect(1).unwrap();
+        let mut base_state = app.read();
+        base_state["shows"]["s"] = anime();
+        for reason in [
+            "stop",
+            "full",
+            "disabled",
+            "errors",
+            "history",
+            "busy",
+            "occupied",
+            "pack",
+            "present_pack",
+            "present",
+            "upgrade",
+        ] {
+            let mut st = base_state.clone();
+            let mut row = json!({"url":format!("magnet:?xt=urn:btih:{HASH}"),"n":1});
+            if matches!(reason, "history" | "busy" | "pack" | "present_pack") {
+                row["_pack"] = json!({});
+            }
+            app.stopping.store(reason == "stop", Ordering::Relaxed);
+            match reason {
+                "full" => {
+                    for i in 0..5 {
+                        st["jobs"][i.to_string()] = json!({"at":now()});
+                    }
+                }
+                "disabled" => st["shows"]["s"]["enabled"] = json!(false),
+                "errors" => {
+                    st["shows"]["s"] = movie();
+                    st["status"]["s"]["errors"] = json!(["existing"]);
+                }
+                "history" => st["history"]["s"]["2"] = json!({}),
+                "busy" => st["jobs"]["busy"] = json!({"n":2,"key":"s"}),
+                "occupied" => st["jobs"]["busy"] = json!({"n":1,"key":"s"}),
+                "present_pack" => local_episode(base, 1),
+                "upgrade" => st["shows"]["s"]["upgrade"] = json!(true),
+                _ => {}
+            }
+            let v = st["shows"]["s"].clone();
+            let before = st.clone();
+            with_http(
+                move |_| {
+                    assert_eq!(reason, "upgrade");
+                    raw("Ok.")
+                },
+                || {
+                    app.submit_picks(&qb, &mut st, "s", &v, BTreeMap::from([(1, row)]), &[])
+                        .unwrap()
+                },
+            );
+            match reason {
+                "pack" => assert!(st["status"]["s"]["errors"][0].is_string()),
+                "upgrade" => assert_eq!(st["jobs"].as_object().unwrap().len(), 1),
+                _ => assert_eq!(st, before, "{reason}"),
+            }
+        }
+    })
+}
+
+#[test]
+fn private_mode_refreshes_private_rules_without_publishing_their_errors() {
+    mounted(|_, base| {
+        let (app, _rx) = Service::open(base.join("private"), "test".into(), false, true).unwrap();
+        let mut st = app.read();
+        st["live"] = json!(true);
+        st["people"]["p"] =
+            json!({"kind":"av","enabled":true,"role":"actress","ref":"javdb:star1","seen":[]});
+        app.commit(&st).unwrap();
+        with_http(
+            |req| {
+                if req.url().path() == "/api/v2/torrents/info" {
+                    reply(json!([]))
+                } else {
+                    Err("private provider failure")
+                }
+            },
+            || app.cycle().unwrap(),
+        );
+        let saved = app.read();
+        assert!(num(&saved["people"]["p"]["at"]) > 0);
+        assert!(saved["events"].as_array().unwrap().is_empty());
+    })
+}
+
+#[test]
+fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
+    for outcome in ["confirmed", "failed", "timeout"] {
+        mounted(|service, root| {
+            let stage = root.join("xl");
+            fs::create_dir(&stage).unwrap();
+            fs::write(stage.join(".media-subscriptions-root"), []).unwrap();
+            let mut st = service.read();
+            st["live"] = json!(true);
+            st["shows"]["k"] = json!({"kind":"movie","title":"Test","enabled":true});
+            let job = json!({"n":1,"url":format!("magnet:?xt=urn:btih:{HASH}")});
+            let path = stage.clone();
+            let qb = Qb::connect(1).unwrap();
+            let disk = root.join("state");
+            let mut polls = 0;
+            with_env(
+                &[
+                    ("XUNLEI_PRIMARY", "1"),
+                    ("XUNLEI_API_KEY", "key"),
+                    ("XUNLEI_STAGE", stage.to_str().unwrap()),
+                ],
+                || {
+                    with_http(
+                        move |req| {
+                            let saved = || {
+                                let data: Value =
+                                    serde_json::from_slice(&fs::read(&disk).unwrap()).unwrap();
+                                data["jobs"]
+                                    .as_object()
+                                    .unwrap()
+                                    .values()
+                                    .next()
+                                    .unwrap()
+                                    .clone()
+                            };
+                            match (req.method().as_str(), req.url().path()) {
+                                ("GET", "/v1/device") => {
+                                    reply(json!({"online":true,"logged_in":true}))
+                                }
+                                ("GET", "/v1/directories") => {
+                                    reply(json!({"directories":[{"id":"root","writable":true}]}))
+                                }
+                                ("POST", "/v1/directories") => {
+                                    let body: Value = serde_json::from_slice(
+                                        req.body().unwrap().as_bytes().unwrap(),
+                                    )
+                                    .unwrap();
+                                    fs::create_dir(path.join(s(&body["name"]))).unwrap();
+                                    reply(
+                                        json!({"operation":{"status":"confirmed","result":{"name":body["name"],"id":"dest"}}}),
+                                    )
+                                }
+                                ("POST", "/v1/tasks") => {
+                                    assert_eq!(saved()["_xl"]["digest"], HASH);
+                                    if outcome == "timeout" {
+                                        return Err("timeout");
+                                    }
+                                    reply(
+                                        json!({"operation":{"status":outcome,"result":{"id":"task"}}}),
+                                    )
+                                }
+                                ("POST", "/api/v2/torrents/add") => {
+                                    assert_eq!(outcome, "failed");
+                                    assert!(saved()["_xl"].is_null());
+                                    raw("Ok.")
+                                }
+                                ("GET", "/v1/tasks/task") => {
+                                    polls += 1;
+                                    if polls == 1 {
+                                        return Err("timeout");
+                                    }
+                                    reply(
+                                        json!({"id":"task","destination_id":"dest","status":if polls==2{"error"}else{"running"},"progress":65,"url":format!("magnet:?xt=urn:btih:{HASH}")}),
+                                    )
+                                }
+                                ("POST", "/v1/tasks/task/pause") => {
+                                    reply(json!({"operation":{"status":"confirmed"}}))
+                                }
+                                _ => panic!("unexpected request {:?}", req.url()),
+                            }
+                        },
+                        || {
+                            let result = qb.submit(&service, &mut st, "k", job, &[]);
+                            assert_eq!(result.is_err(), outcome == "timeout");
+                            let tag = st["jobs"]
+                                .as_object()
+                                .unwrap()
+                                .keys()
+                                .next()
+                                .unwrap()
+                                .clone();
+                            assert_eq!(
+                                service.read()["jobs"][&tag]["_xl"].is_object(),
+                                outcome != "failed"
+                            );
+                            if outcome == "confirmed" {
+                                crate::recovery::tick(&service, &qb, &[]).unwrap();
+                                advance(&service, &qb, &mut st, &tag, &[]).unwrap();
+                                assert_eq!(st["jobs"][&tag]["state"], "等待下载器");
+                                assert_eq!(
+                                    advance(&service, &qb, &mut st, &tag, &[]),
+                                    Err("迅雷下载失败，请核对任务")
+                                );
+                                advance(&service, &qb, &mut st, &tag, &[]).unwrap();
+                                assert_eq!(st["jobs"][&tag]["progress"], 0.65);
+                                crate::downloads::control(&mut st, "stop", &tag).unwrap();
+                                assert_eq!(st["jobs"][&tag]["_manual"], true);
+                            }
+                        },
+                    )
+                },
+            );
+        });
+    }
+}

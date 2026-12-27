@@ -1,0 +1,510 @@
+use super::{cancel, capacity, enabled, missing, observe, point, reconcile, seconds, tick};
+use crate::{
+    Result, Service,
+    downloads::{
+        Qb,
+        tests::{HASH, SECOND, TORRENT, local_task, mounted, raw},
+        torrent_hash,
+    },
+    merge, now, s,
+    support::{reply, with_env, with_http},
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+#[test]
+fn progress_or_a_long_poll_gap_resets_the_window() {
+    let mut j = json!({});
+    let mut t = json!({"state":"stalledDL","progress":0.1,"dlspeed":0,"downloaded":100});
+    assert!(!observe(&mut j, &t, 10, 100));
+    t["downloaded"] = json!(101);
+    assert!(!observe(&mut j, &t, 10, 110));
+    assert!(!observe(&mut j, &t, 10, 300));
+    assert!(observe(&mut j, &t, 10, 310));
+    j["_switches"] = json!(2);
+    assert!(!observe(&mut j, &t, 10, 330));
+}
+fn old(state: &str) -> Value {
+    local_task("old", HASH, state)
+}
+fn new(state: &str) -> Value {
+    let mut t = local_task("new", SECOND, state);
+    if state == "uploading" || state.ends_with("UP") {
+        t["progress"] = json!(1)
+    }
+    t
+}
+fn initial(service: &Service) -> Value {
+    let mut st = service.read();
+    st["jobs"] = json!({});
+    st["history"] = json!({});
+    st["live"] = json!(true);
+    st["shows"]["s"] = json!({"title":"Example","enabled":true,"kind":"anime","season":1,"start":1,"feeds":[{"url":"https://feed.invalid/rss"}]});
+    st["jobs"]["old"] = json!({"tag":"old","key":"s","n":1,"state":"异常","hash":HASH});
+    st
+}
+fn swap(service: &Service, phase: &str, reason: &str) -> Value {
+    let mut st = initial(service);
+    st["jobs"]["old"]["_swap"] = json!({"phase":phase,"reason":reason,"point":point(&old("stalledDL")),"at":now(),"next":{"tag":"new","key":"s","n":1,"_expected":SECOND}});
+    st
+}
+
+#[test]
+fn switch_limits_ignore_children_and_account_for_standby_submissions() {
+    assert!(!super::eligible_source(&json!({"_file":{}}), &[], HASH));
+    with_env(
+        &[("QB_STALL_SECONDS", "0"), ("QB_RETRY_SECONDS", "0")],
+        || {
+            assert_eq!(seconds("QB_STALL_SECONDS"), 0);
+            assert_eq!(seconds("QB_RETRY_SECONDS"), 5);
+        },
+    );
+    let mut j = json!({});
+    assert!(!observe(&mut j, &old("error"), 0, 50));
+    assert!(!observe(&mut j, &old("downloading"), 30, 50));
+    assert!(!observe(&mut j, &old("stoppedDL"), 30, 50));
+    j["_retryAfter"] = json!(55);
+    assert!(!observe(&mut j, &old("error"), 30, 50));
+    assert!(observe(&mut j, &old("error"), 30, 55));
+    let mut st = json!({"jobs":{}});
+    for i in 0..4 {
+        st["jobs"][i.to_string()] = json!({"at":now()});
+    }
+    st["jobs"]["child"] = json!({"at":now(),"_parentTag":"0","state":"完成"});
+    assert!(capacity(&st));
+    st["jobs"]["child"]["state"] = json!("异常");
+    assert!(!capacity(&st));
+    st["jobs"]["child"]["at"] = json!(now() - 1000);
+    st["jobs"]["0"]["_swap"]["next"]["at"] = json!(now());
+    assert!(!capacity(&st));
+}
+
+#[test]
+fn suppresses_replacement_for_paused_protected_or_duplicate_episodes() {
+    mounted(|service, _| {
+        let st = initial(&service);
+        let j = &st["jobs"]["old"];
+        assert!(missing(&st, j));
+        for (pointer, value) in [
+            ("/live", json!(false)),
+            ("/shows/s/enabled", json!(false)),
+            ("/jobs/old/_manual", json!(true)),
+            ("/jobs/old/state", json!("完成")),
+            ("/shows/s/locked", json!([1])),
+            ("/shows/s/skip", json!([1])),
+            ("/history/s/1", json!({})),
+        ] {
+            let mut changed = st.clone();
+            let mut node = &mut changed;
+            for key in pointer[1..].split('/') {
+                node = &mut node[key];
+            }
+            *node = value;
+            assert!(!enabled(&changed, &changed["jobs"]["old"]), "{pointer}");
+            assert!(!missing(&changed, &changed["jobs"]["old"]));
+        }
+        let mut changed = st.clone();
+        changed["jobs"]["duplicate"] = j.clone();
+        assert!(!missing(&changed, j));
+        with_env(&[("STAGE", "/missing")], || assert!(!missing(&st, j)));
+    });
+}
+
+#[test]
+fn cancellation_waits_for_a_stopped_or_completed_standby() {
+    mounted(|service, _| {
+        let qb = Qb::connect(1).unwrap();
+        for (before, after, ok) in [
+            ("stoppedDL", "", true),
+            ("pausedUP", "", true),
+            ("downloading", "pausedDL", true),
+            ("downloading", "uploading", true),
+            ("downloading", "downloading", false),
+        ] {
+            let mut st = swap(&service, "offer", "idle");
+            with_http(
+                move |req| {
+                    assert_ne!(after, "");
+                    if req.url().path().ends_with("/stop") {
+                        return raw("");
+                    }
+                    reply(json!([new(after)]))
+                },
+                || {
+                    assert_eq!(cancel(&mut st, &qb, "old", &[new(before)]).is_ok(), ok);
+                    assert_eq!(st["jobs"]["old"]["_swap"].is_null(), ok);
+                    if ok {
+                        assert_eq!(st["jobs"]["new"]["state"], "取消");
+                    }
+                },
+            );
+        }
+    })
+}
+
+// Repeat the same snapshot until qB confirms an action. The assertions check
+// both the persisted phase and the exact sequence of start/stop requests.
+fn run(
+    service: &Service,
+    st: &mut Value,
+    tasks: Vec<Value>,
+    online: bool,
+    expected: &str,
+    actions: &[&str],
+) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let calls = log.clone();
+    let qb = Qb::connect(1).unwrap();
+    with_http(
+        move |req| match req.url().path() {
+            "/api/v2/torrents/info" => reply(json!(tasks)),
+            "/api/v2/transfer/info" => {
+                reply(json!({"connection_status":if online{"connected"}else{"disconnected"}}))
+            }
+            path => {
+                let form = std::str::from_utf8(req.body().unwrap().as_bytes().unwrap()).unwrap();
+                let target = if form.contains(HASH) {
+                    "old"
+                } else {
+                    assert!(form.contains(SECOND));
+                    "new"
+                };
+                calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {target}", path.rsplit('/').next().unwrap()));
+                raw("")
+            }
+        },
+        || reconcile(service, st, "old", &qb).unwrap(),
+    );
+    assert_eq!(*log.lock().unwrap(), actions);
+    if matches!(expected, "取消" | "等待下载器") {
+        assert!(st["jobs"]["old"]["_swap"].is_null());
+        assert_eq!(st["jobs"]["new"]["state"], expected);
+        assert_eq!(
+            st["jobs"]["old"]["state"] == "取消",
+            expected == "等待下载器"
+        );
+    } else {
+        assert_eq!(st["jobs"]["old"]["_swap"]["phase"], expected);
+    }
+}
+
+#[test]
+fn checks_offer_ownership_freshness_and_progress_before_stopping() {
+    mounted(|service, _| {
+        let ready = vec![old("stalledDL"), new("pausedDL")];
+        let start = swap(&service, "offer", "idle");
+        run(&service, &mut start.clone(), vec![], true, "offer", &[]);
+        let mut expired = start.clone();
+        expired["jobs"]["old"]["_swap"]["at"] = json!(0);
+        run(&service, &mut expired, vec![], true, "取消", &[]);
+        for mutate in [
+            "cancel", "disabled", "file", "busy", "offline", "changed", "paused", "complete",
+        ] {
+            let mut st = start.clone();
+            let mut tasks = ready.clone();
+            match mutate {
+                "cancel" => st["jobs"]["old"]["_swap"]["cancel"] = json!(true),
+                "disabled" => st["shows"]["s"]["enabled"] = json!(false),
+                "file" => st["jobs"]["old"]["_swap"]["next"]["_file"] = json!({}),
+                "busy" => st["jobs"]["dup"] = st["jobs"]["old"].clone(),
+                "changed" => tasks[0]["progress"] = json!(0.4),
+                "paused" => tasks[0] = old("pausedDL"),
+                "complete" => tasks[1] = new("uploading"),
+                _ => {}
+            }
+            run(&service, &mut st, tasks, mutate != "offline", "取消", &[]);
+        }
+        for state in ["stalledDL", "error"] {
+            run(
+                &service,
+                &mut start.clone(),
+                vec![old(state), new("pausedDL")],
+                true,
+                "stop",
+                &["stop old"],
+            );
+        }
+        for reason in ["source", "unusable", "selection"] {
+            let mut st = swap(&service, "offer", reason);
+            run(
+                &service,
+                &mut st,
+                vec![new("pausedDL")],
+                true,
+                "start",
+                &["start new"],
+            );
+        }
+        let mut st = swap(&service, "offer", "source");
+        run(
+            &service,
+            &mut st,
+            vec![old("pausedDL"), new("pausedDL")],
+            true,
+            "取消",
+            &[],
+        );
+    })
+}
+
+#[test]
+fn resumes_or_restores_after_each_interrupted_transition() {
+    mounted(|service, _| {
+        let ready = vec![old("pausedDL"), new("pausedDL")];
+        let mut expired = swap(&service, "stop", "idle");
+        expired["jobs"]["old"]["_swap"]["at"] = json!(0);
+        run(&service, &mut expired, vec![], true, "取消", &[]);
+        for reject in ["missing", "progress", "busy", "offline", "file"] {
+            let mut st = swap(&service, "stop", "error");
+            let mut tasks = ready.clone();
+            match reject {
+                "missing" => {
+                    tasks.pop();
+                }
+                "progress" => tasks[0]["downloaded"] = json!(3),
+                "busy" => st["jobs"]["duplicate"] = st["jobs"]["old"].clone(),
+                "file" => st["jobs"]["old"]["_swap"]["next"]["_file"] = json!({}),
+                _ => {}
+            }
+            run(
+                &service,
+                &mut st,
+                tasks,
+                reject != "offline",
+                "restoring",
+                &["start old"],
+            );
+        }
+        for state in ["downloading", "uploading", "queuedDL", "allocating"] {
+            run(
+                &service,
+                &mut swap(&service, "check", "idle"),
+                vec![old("pausedDL"), new(state)],
+                true,
+                "等待下载器",
+                &[],
+            );
+        }
+        run(
+            &service,
+            &mut swap(&service, "start", "idle"),
+            vec![old("downloading"), new("uploading")],
+            true,
+            "取消",
+            &[],
+        );
+        run(
+            &service,
+            &mut swap(&service, "start", "idle"),
+            vec![new("error")],
+            true,
+            "restore",
+            &["stop new"],
+        );
+        let mut st = swap(&service, "start", "selection");
+        st["jobs"]["old"]["_swap"]["at"] = json!(0);
+        run(&service, &mut st, ready.clone(), true, "取消", &[]);
+        run(
+            &service,
+            &mut swap(&service, "restore", "idle"),
+            vec![new("uploading")],
+            true,
+            "取消",
+            &[],
+        );
+        run(
+            &service,
+            &mut swap(&service, "restoring", "idle"),
+            vec![old("downloading")],
+            true,
+            "取消",
+            &[],
+        );
+        let mut st = swap(&service, "restoring", "idle");
+        st["jobs"]["old"]["_swap"]["at"] = json!(0);
+        run(&service, &mut st, ready, true, "取消", &[]);
+        let mut st = swap(&service, "unknown", "idle");
+        with_http(
+            |_| reply(json!([])),
+            || {
+                assert_eq!(
+                    reconcile(&service, &mut st, "old", &Qb::connect(1).unwrap()),
+                    Err("无法核实换源阶段")
+                )
+            },
+        );
+    })
+}
+
+#[test]
+fn tick_skips_stale_jobs_missing_tasks_and_recent_progress() {
+    mounted(|service, _| {
+        let qb = Qb::connect(1).unwrap();
+        let mut st = initial(&service);
+        st["live"] = json!(false);
+        service.commit(&st).unwrap();
+        tick(&service, &qb, &[]).unwrap();
+        st["live"] = json!(true);
+        st["jobs"]["old"]["_watch"] = json!({});
+        service.commit(&st).unwrap();
+        tick(&service, &qb, &[]).unwrap();
+        assert!(service.read()["jobs"]["old"]["_watch"].is_object());
+        let mut moving = old("downloading");
+        moving["dlspeed"] = json!(1);
+        tick(&service, &qb, &[moving]).unwrap();
+        assert!(service.read()["jobs"]["old"]["_watch"].is_null());
+        with_env(&[("QB_STALL_SECONDS", "0")], || {
+            tick(&service, &qb, &[old("error")]).unwrap()
+        });
+        st["jobs"]["old"]["_manual"] = json!(true);
+        service.commit(&st).unwrap();
+        tick(&service, &qb, &[old("error")]).unwrap();
+        let mut st = swap(&service, "offer", "source");
+        st["jobs"]["old"]["_swap"]["cancel"] = json!(true);
+        st["jobs"]["old"]["_swap"]["next"]["tag"] = json!("z");
+        st["jobs"]["z"] = json!({"key":"s","n":1});
+        service.commit(&st).unwrap();
+        with_http(|_| reply(json!([])), || tick(&service, &qb, &[]).unwrap());
+        assert_eq!(service.read()["jobs"]["z"]["state"], "取消");
+    })
+}
+
+fn attempt(service: Arc<Service>, variant: &'static str) -> Result<Value> {
+    let mut st = initial(&service);
+    let mut task = old("error");
+    let url = if matches!(variant, "torrent" | "tried") {
+        "https://feed.invalid/file.torrent".to_string()
+    } else {
+        format!("magnet:?xt=urn:btih:{SECOND}")
+    };
+    match variant {
+        "pack" => merge(
+            &mut st["jobs"]["old"],
+            json!({"_pack":{},"_episodes":[1,2]}),
+        ),
+        "tried" => st["jobs"]["old"]["_tried"] = json!([torrent_hash(TORRENT)]),
+        "duplicate" => st["jobs"]["dup"] = st["jobs"]["old"].clone(),
+        "full" => fill_capacity(&mut st),
+        "stalled" | "watch" => {
+            task["state"] = json!("stalledDL");
+            if variant == "stalled" {
+                st["jobs"]["old"]["_watch"] =
+                    json!({"since":now()-1000,"last":now(),"point":point(&task)})
+            }
+        }
+        _ => {}
+    }
+    service.commit(&st)?;
+    let copy = service.clone();
+    let mut checked = false;
+    let mut added = false;
+    let snapshot = task.clone();
+    with_http(
+        move |req| match req.url().path() {
+            "/api/v2/transfer/info" => {
+                let online = variant != "offline" && !(checked && variant == "lost");
+                checked = true;
+                reply(json!({"connection_status":if online{"connected"}else{"disconnected"}}))
+            }
+            "/rss" => {
+                let mut changed = copy.read();
+                match variant {
+                    "job" => changed["jobs"]["old"]["_manual"] = json!(true),
+                    "show" => changed["shows"]["s"]["enabled"] = json!(false),
+                    "history" => changed["history"]["s"]["1"] = json!({}),
+                    "limit" => fill_capacity(&mut changed),
+                    "empty" => return raw("<rss><channel/></rss>"),
+                    _ => {}
+                }
+                copy.commit(&changed)?;
+                raw(format!(
+                    "<rss><channel><item><episode>1</episode><title>Show 1080p</title><link>{url}</link></item></channel></rss>"
+                ))
+            }
+            "/file.torrent" => raw(TORRENT),
+            "/api/v2/torrents/info" => {
+                let mut current = snapshot.clone();
+                match variant {
+                    "progress" => current["downloaded"] = json!(100),
+                    "case" => current["hash"] = json!(HASH.to_uppercase()),
+                    "paused" => current["state"] = json!("pausedDL"),
+                    "collision" => return reply(json!([current, new("pausedDL")])),
+                    _ => {}
+                }
+                reply(json!([current]))
+            }
+            "/api/v2/torrents/add" => {
+                assert!(!added);
+                added = true;
+                let durable = copy.read();
+                let swap = &durable["jobs"]["old"]["_swap"];
+                assert_eq!(swap["phase"], "offer");
+                assert!(s(&swap["next"]["tag"]).starts_with("af-"));
+                raw("Ok.")
+            }
+            path => panic!("{path}"),
+        },
+        || tick(&service, &Qb::connect(1)?, &[task]),
+    )?;
+    Ok(service.read()["jobs"]["old"].clone())
+}
+fn fill_capacity(st: &mut Value) {
+    for n in 0..5 {
+        st["jobs"][format!("x{n}")] = json!({"state":"完成","at":now()});
+    }
+}
+
+#[test]
+fn persists_offers_only_after_rechecking_capacity_state_and_downloader() {
+    mounted(|service, _| {
+        for variant in [
+            "offline",
+            "watch",
+            "full",
+            "duplicate",
+            "pack",
+            "tried",
+            "empty",
+            "job",
+            "show",
+            "history",
+            "limit",
+            "progress",
+            "case",
+            "paused",
+            "collision",
+            "lost",
+            "error",
+            "torrent",
+            "stalled",
+        ] {
+            service
+                .commit(&json!({"live":true,"jobs":{},"shows":{},"history":{},"events":[]}))
+                .unwrap();
+            let result = attempt(service.clone(), variant).unwrap();
+            if matches!(variant, "error" | "torrent" | "stalled") {
+                assert_eq!(result["_switches"], 1, "{variant}");
+                assert_eq!(
+                    result["_swap"]["reason"],
+                    if variant == "stalled" {
+                        "idle"
+                    } else {
+                        "error"
+                    }
+                );
+                assert_eq!(
+                    result["_swap"]["next"]["_expected"],
+                    if variant == "torrent" {
+                        torrent_hash(TORRENT).unwrap()
+                    } else {
+                        SECOND.to_owned()
+                    }
+                );
+            } else {
+                assert!(result["_swap"].is_null(), "{variant}");
+            }
+        }
+    })
+}
