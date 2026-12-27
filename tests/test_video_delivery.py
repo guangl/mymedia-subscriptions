@@ -4,8 +4,10 @@ All HTTP traffic terminates in this module. FFmpeg generates a colour sample
 and the test stages it on a disposable filesystem with the required markers.
 """
 
+import errno
 import json
 import logging
+import os
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +17,7 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
-from subscriptions import app, engine, io
+from subscriptions import app, engine, io, transfers
 from subscriptions.model import Show
 from subscriptions.video import catalogue, library, resources
 from subscriptions.video.model import Video
@@ -357,6 +359,102 @@ def test_restart_delivery_and_organized_file_never_requeued(
         assert sandbox.searches == [kind]
 
 
+@pytest.mark.parametrize("kind", ["movie", "series", "av"])
+@pytest.mark.parametrize("cross_volume", [True, False])
+def test_restart_after_publish_repairs_missing_subtitle_and_rebuilds_receipt(
+    sandbox, monkeypatch, kind, cross_volume
+):
+    key = sandbox.subscribe(kind)
+    [tag] = sandbox.tasks
+    source = sandbox.stage(tag, STEMS[kind])
+    target = sandbox.path / DESTINATIONS[kind]
+    folder = target.parent if kind == "av" else target.parent / "Subs"
+    subtitle = folder / (target.stem + ".chs.srt")
+
+    if cross_volume:
+        link = os.link
+
+        def separate_mount(src, dst, **kwargs):
+            if "src_dir_fd" not in kwargs:
+                raise OSError(errno.EXDEV, "cross-volume fixture")
+            return link(src, dst, **kwargs)
+
+        monkeypatch.setattr(os, "link", separate_mount)
+
+    def crash(*args):
+        raise SystemExit("stopped before state save")
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(transfers, "complete", crash)
+        with pytest.raises(SystemExit):
+            app.engine.cycle()
+    assert not app.st["history"].get(key)
+    assert subtitle.read_text() == CAPTION
+    assert source.samefile(target) != cross_volume
+    identity = [target.stat().st_dev, *io.identity(target)]
+    subtitle.unlink()
+    sandbox.restart(monkeypatch)
+    app.engine.cycle()
+    assert app.st["jobs"][tag]["state"] == "完成"
+    assert source.read_bytes() == target.read_bytes() == sandbox.sample.read_bytes()
+    assert [target.stat().st_dev, *io.identity(target)] == identity
+    assert subtitle.read_text() == CAPTION
+    state = json.loads(app.command("state", {"compact": True, "_readiness": True}).body)
+    assert state["_deliveries"] == {tag: identity}
+    assert sandbox.actions == ["torrents/add"]
+    if kind == "av":
+        private_checks(sandbox, tag)
+
+
+@pytest.mark.parametrize("kind", ["movie", "av"])
+def test_temporary_probe_error_retries_same_download_across_restart(
+    sandbox, monkeypatch, kind
+):
+    key = sandbox.subscribe(kind)
+    [tag] = sandbox.tasks
+    source = sandbox.stage(tag, STEMS[kind])
+
+    def timeout(path, *, require_audio):
+        assert path == source and require_audio
+        raise subprocess.TimeoutExpired(["ffprobe", str(path)], 40)
+
+    with monkeypatch.context() as outage:
+        outage.setattr(io, "probe", timeout)
+        app.engine.cycle()
+        assert app.st["jobs"][tag]["state"] == "等待入库"
+        assert not app.st["history"].get(key)
+        assert not (sandbox.path / DESTINATIONS[kind]).exists()
+        assert "_deliveryRetries" not in snapshot()["jobs"][tag]
+        if kind == "av":
+            private_checks(sandbox, tag)
+    sandbox.restart(monkeypatch)
+    app.engine.cycle()
+    assert app.st["jobs"][tag]["state"] == "完成"
+    assert sandbox.actions == ["torrents/add"]
+    assert sandbox.searches == [kind]
+
+
+def test_persistent_probe_errors_stop_after_two_retries(sandbox, monkeypatch):
+    key = sandbox.subscribe("movie")
+    [tag] = sandbox.tasks
+    sandbox.stage(tag, STEMS["movie"])
+    attempts = []
+
+    def timeout(path, *, require_audio):
+        attempts.append(path)
+        raise subprocess.TimeoutExpired("ffprobe", 40)
+
+    monkeypatch.setattr(io, "probe", timeout)
+    for expected in ("等待入库", "等待入库", "异常", "异常"):
+        sandbox.restart(monkeypatch)
+        app.engine.cycle()
+        assert app.st["jobs"][tag]["state"] == expected
+    assert len(attempts) == 3
+    assert sandbox.actions == ["torrents/add"] and sandbox.searches == ["movie"]
+    assert not app.st["history"].get(key)
+    assert not (sandbox.path / DESTINATIONS["movie"]).exists()
+
+
 @pytest.mark.parametrize(
     ("kind", "existing"),
     [
@@ -396,6 +494,7 @@ def test_downloaded_video_identity_rechecked_before_install(sandbox, kind, stem)
     src = sandbox.stage(tag, stem)
     app.engine.cycle()
     assert app.st["jobs"][tag]["state"] == "异常"
+    assert not app.st["jobs"][tag].get("_unusable")
     assert not app.st["history"].get(key)
     assert src.exists() and not (sandbox.path / DESTINATIONS[kind]).exists()
     if kind == "av":
@@ -540,6 +639,7 @@ def test_delivery_fails_closed_and_preserves_existing_files(sandbox, problem):
         dest.write_bytes(b"preserve this file")
     app.engine.cycle()
     assert app.st["jobs"][tag]["state"] == "异常"
+    assert bool(app.st["jobs"][tag].get("_unusable")) == (problem == "invalid")
     assert not app.st["history"].get(key)
     assert src.exists()
     if problem == "conflict":
@@ -798,6 +898,7 @@ def test_reject_video_only_delivery_before_creating_a_receipt(sandbox, kind):
     )
     app.engine.cycle()
     assert app.st["jobs"][tag]["state"] == "异常"
+    assert app.st["jobs"][tag].get("_unusable")
     assert not app.st["history"].get(key)
     assert not (sandbox.path / DESTINATIONS[kind]).exists()
     assert app.st["shows"][key]["enabled"]

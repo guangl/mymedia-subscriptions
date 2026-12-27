@@ -39,6 +39,21 @@
 - 订阅状态“完成”表示已交付。片屿处理后续整理、刮削、字幕、校对和播放判定。片屿网关调用 `/api/state` 时可附带 `_readiness: true`，由此取得仅供内部核对的 `_deliveries`。它只取同一任务与收据对应的设备号、inode、大小和修改时间，网关移除该字段后向客户端提供就绪进度。未配置网关、旧收据或无法核实文件时，不猜测播放状态。
 - 公共 tracker 策略见 [trackers.py](subscriptions/video/trackers.py)，交付过滤见 [delivery.py](subscriptions/video/delivery.py)，私密候选选择见 [candidates.py](subscriptions/video/av/candidates.py)，收据过滤见 [state.py](subscriptions/video/state.py)。相关测试包括[交付](tests/test_video_delivery.py)、[私密索引](tests/test_video_av_index.py)和[状态隔离](tests/test_video_readiness.py)。
 
+### 下载失败后怎样恢复
+
+| 设置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `QB_STALL_SECONDS` | 900 秒 | 持续零速且无新进度才开始换源。设为 0 关闭自动换源 |
+| `QB_RETRY_SECONDS` | 900 秒 | 查不到备选或已尝试切换后，再次寻找备选的间隔 |
+
+两项可设置 5 至 86400 秒。只处理启用调度、订阅有效、尚未入库的任务。暂停、锁定、忽略、校验和排队不计入停滞。下载速度恢复、已有字节数变化、qB 离线或连续两次采样超过 120 秒都会重算观察期。任务状态保存在 `STATE` 文件中。验收副本不会发起下载。
+
+索引组异常时，按已选择的公开索引和合法别名分查。在当前 8 秒窗口内最多启动 4 次额外请求，连接失败或限流后同一轮冷却 15 秒。不会自动开放其他索引。选择备选时再次核对片名、年份、季集或规范化番号，跳过已用资源和已知零做种资源。明确拒绝提交、下载器报错或确认无有效音视频轨时也可以尝试替换。多正片、错集、目标冲突或提交结果不明时保留现场。
+
+备选必须能核实 BTIH，支持十六进制、Base32 磁链和番剧种子文件。先将新标签、预期哈希和目录写盘，以停止状态提交新任务。确认 qB 回执后暂停旧下载并启动新任务，再次核对状态。启动失败时尝试恢复旧下载，不删除旧任务或原文件。服务重启后先核对任务，避免重复提交。每条任务链最多两次替换，和普通提交共用每 15 分钟 5 次的限额。找不到合适资源时保留原下载。
+
+交付优先使用硬链接，跨卷或不支持硬链接时先完整复制到临时文件再发布。目标已存在时只接纳能核实为相同内容的文件，不覆盖冲突。短时探测或读写失败可在本地重试两次。番剧升级必须能保留原视频的硬链接备份。片屿继续按媒体库语言验证字幕、资料和播放状态。
+
 ### 人物订阅
 
 在片屿「添加订阅」中选择电影的导演或演员、电视剧的演员，或私密库中 AV 番号的女优。先搜索姓名，通过来源编号和作品消歧，再选择已有作品单独订阅，或点「订阅新作」。首次确认会记下当前片单。后续出现的新条目会变成普通电影、剧集分季或番号订阅。来源补录和片单变化也可能让旧作首次出现。
@@ -88,6 +103,8 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 - subscriptions/calendar_feed.py 从公开周历补充本周具体播出集数。
 - subscriptions/providers.py 管理 Bangumi 发现和 AniBT 来源。自定义来源支持 HTTPS RSS 2.0。
 - subscriptions/engine.py 负责检查、提交、恢复、补集、续订和消息。当前为单进程、单调度器。状态文件包含订阅地址，备份应按敏感数据保管。
+- [monitor.py](subscriptions/monitor.py) 同步 qB 快照，[recovery.py](subscriptions/recovery.py) 判定停滞并查找同集候选，[switching.py](subscriptions/switching.py) 保存切换进度和恢复原任务，[torrent_identity.py](subscriptions/torrent_identity.py) 核对磁链、种子和下载器身份。见[换源与重启测试](tests/test_recovery.py)。
+- [resources.py](subscriptions/video/resources.py) 处理影视索引故障，[publication.py](subscriptions/video/publication.py) 安全发布视频及字幕。见[索引故障测试](tests/test_video_resource_recovery.py)和[跨卷交付测试](tests/test_video_publication.py)。
 - subscriptions/transfers.py 负责预留任务、更新进度和完成交付。提交下载和拷贝视频期间，客户端仍可读取状态。管理客户端向 `/api/state` 发送 `{"compact":true}` 省去候选判断和历史收据，备份仍保留完整订阅。
 - subscriptions/io.py 对接 qBittorrent，使用独立暂存路径。验证单视频后优先硬链接，跨文件系统复制。自动升级默认关闭，只有此服务管理且身份未变的原文件可以替换。字幕冲突或多视频任务转人工处理。回滚仅恢复上一版视频。
 - subscriptions/app.py 提供 JSON 接口。媒体文件进入目标目录后由片屿目录监听继续处理。入库成功不代表片屿已完成刮削或实际播放。

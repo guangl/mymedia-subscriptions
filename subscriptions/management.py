@@ -3,6 +3,7 @@
 import time
 from uuid import uuid4
 
+from . import io, recovery, switching, torrent_identity, transfers
 from .model import Show, migrate, season_number
 from .people.rules import remember_removal
 from .providers import feed
@@ -63,6 +64,7 @@ def save(engine, key, item):
     key = key or uuid4().hex
     previous = shows.get(key, {})
     shows[key] = show
+    recovery.reset(engine, key)
     if (previous.get("title"), previous.get("season")) == (
         show["title"],
         show["season"],
@@ -174,9 +176,12 @@ def control_task(engine, action, tag, downloader):
                 raise ValueError("任务已结束")
         qb = downloader()
         try:
-            task = next(
-                (row for row in qb.tasks() if tag in row["tags"].split(", ")), None
-            )
+            tasks = transfers.Tasks(qb.tasks())
+            task = tasks.get(job, io.REMOTE)
+            if task and not torrent_identity.digest(task.get("hash")):
+                raise ValueError("无法核实下载任务")
+            if "_swap" in job:
+                switching.cancel(engine, qb, job, tasks)
             if action == "retry":
                 if task is None:
                     raise ValueError("未找到任务，请核实下载器后取消并重新检查")
@@ -186,7 +191,14 @@ def control_task(engine, action, tag, downloader):
         finally:
             qb.client.close()
         with engine.lock:
-            if action == "retry":
+            job.pop("_watch", None)
+            if action == "stop":
+                job["_manual"] = True
+            elif action == "startTask":
+                job.pop("_manual", None)
+            elif action == "retry":
+                for flag in ("_deliveryRetries", "_unusable", "_downloadFailed"):
+                    job.pop(flag, None)
                 job.update(state="等待下载器", error="")
             elif action == "deleteTask":
                 job["state"] = "取消"

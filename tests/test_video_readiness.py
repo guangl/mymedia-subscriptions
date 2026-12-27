@@ -80,6 +80,49 @@ def test_compact_episode_keeps_the_number_for_catalog_verification(state):
 
 
 @pytest.mark.parametrize("compact", [True, False])
+@pytest.mark.parametrize("kind", ["anime", "movie", "series", "av"])
+def test_job_recovery_checkpoints_are_never_public(state, kind, compact):
+    state["shows"]["a"]["kind"] = kind
+    job = state["jobs"]["release"]
+    job.update(
+        _watch={"hash": "old hash"},
+        _swap={"next": {"url": "private source"}},
+        _tried=["prior candidates"],
+        _deliveryRetries=1,
+        hash="current hash",
+    )
+    if kind == "anime":  # Legacy anime jobs have no kind.
+        job.pop("kind")
+    else:
+        job["kind"] = kind
+    result = public_state(state, compact=compact, readiness=True)
+    visible = result["jobs"]["release"]
+    assert not any(k.startswith("_") for k in visible)
+    assert visible["state"] == "完成"
+    if compact or kind != "anime":
+        assert "url" not in visible and "hash" not in visible
+    else:
+        assert visible["url"] == "internal" and visible["hash"] == "current hash"
+    assert job["_swap"]["next"]["url"] == "private source"
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_legacy_private_job_inherits_visibility_from_its_subscription(
+    state, monkeypatch, compact
+):
+    job = state["jobs"]["release"]
+    job.pop("kind")
+    job.update(title="raw release", hash="private identifier")
+    result = public_state(state, compact=compact, readiness=True)
+    assert result["jobs"]["release"]["title"] == "私密视频"
+    assert "path" not in result["jobs"]["release"]
+    assert "private identifier" not in str(result)
+    assert not result["_deliveries"]
+    monkeypatch.delenv("AV_LIBRARY")
+    assert not public_state(state, compact=compact)["jobs"]
+
+
+@pytest.mark.parametrize("compact", [True, False])
 def test_person_rules_and_receipts_share_the_same_visibility(
     state, monkeypatch, compact
 ):

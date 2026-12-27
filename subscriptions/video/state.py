@@ -91,8 +91,10 @@ def public_state(st, *, compact=False, readiness=False):
         }
     jobs = {}
     for tag, job in st["jobs"].items():
-        if job.get("kind") == "av":
-            if job["key"] in hidden or job["key"] not in st["shows"]:
+        owner = st["shows"].get(job.get("key"), {}).get("kind")
+        kind = job.get("kind") or owner
+        if owner == "av" or kind == "av":
+            if not private or owner != "av":
                 continue
             job = {k: job[k] for k in JOB_FIELDS if k in job}
             job["title"] = "私密视频"
@@ -100,11 +102,15 @@ def public_state(st, *, compact=False, readiness=False):
                 job["error"] = DELIVERY_ERROR
         elif compact:
             keep = (*JOB_FIELDS, "title", "path")
-            if job.get("kind") == "series":
+            if kind == "series":
                 keep = (*keep, "n")
             job = {k: job[k] for k in keep if k in job}
-        elif job.get("kind") in ("series", "movie"):
-            job = {k: v for k, v in job.items() if k not in ("url", "hash")}
+        else:
+            # Recovery checkpoints may contain source URLs or downloader hashes.
+            omit = ("url", "hash") if kind in ("series", "movie") else ()
+            job = {
+                k: v for k, v in job.items() if not k.startswith("_") and k not in omit
+            }
         jobs[tag] = job
     result["jobs"] = jobs
     if readiness:

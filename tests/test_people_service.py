@@ -131,6 +131,10 @@ def test_scheduler_obeys_live_interval_toggle_and_uses_normal_work_path(
         return remaining
 
     monkeypatch.setattr(engine, "scan", scan)
+    # The initial rules were created in a preview. Only the mocked live
+    # scheduler should reach the downloader and scan below.
+    monkeypatch.setenv("PREVIEW", "0")
+    monkeypatch.setattr(app, "PREVIEW", False)
     engine.state["live"] = True
     engine.cycle()
     assert not scanned

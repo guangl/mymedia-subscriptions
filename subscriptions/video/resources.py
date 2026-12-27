@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
+from socket import gaierror
 from threading import Lock
 from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -24,9 +26,37 @@ _SENSITIVE = re.compile(
 _indexers_lock = Lock()
 _indexers_cache = None
 
+_FAILURES = (
+    OSError,
+    httpx.HTTPError,
+    httpx.InvalidURL,
+    TypeError,
+    KeyError,
+    ValueError,
+    RecursionError,
+)
+_RETRY_SECONDS = 15
+_MAX_PROBES = 4
+_PROBE_SECONDS = 8
+
 
 class _Unavailable(ValueError):
     """A short, safe status for the client. Never include raw upstream errors."""
+
+
+class _BatchFailure(_Unavailable):
+    """A rejected group can be retried as smaller public groups."""
+
+
+class _Stop(_Unavailable):
+    """A different title cannot fix authorization or rate limits."""
+
+
+@dataclass
+class _Result:
+    rows: list
+    error: str = ""
+    retry_at: float = 0
 
 
 def prowlarr():
@@ -57,8 +87,15 @@ def _connection():
     return host, token
 
 
-def _request(host, token, path, **params):
+def _stop_status(response):
+    return response.is_redirect or response.status_code in (401, 403, 407, 429)
+
+
+def _request(host, token, path, *, deadline=None, **params):
     start = monotonic()
+    end = min(deadline, start + 20) if deadline is not None else start + 20
+    if end <= start:
+        raise _Unavailable("Prowlarr 索引请求超时")
     with httpx.stream(
         "GET",
         host + "/api/v1/" + path,
@@ -66,26 +103,39 @@ def _request(host, token, path, **params):
         headers={"X-Api-Key": token},
         follow_redirects=False,
         trust_env=False,
-        timeout=15,
+        timeout=min(15, end - start),
     ) as response:
         if response.status_code != 200:
-            raise _Unavailable(f"Prowlarr 索引请求失败（HTTP {response.status_code}）")
+            if response.status_code in (500, 502, 503, 504):
+                error = _BatchFailure
+            elif _stop_status(response):
+                error = _Stop
+            else:
+                error = _Unavailable
+            raise error(f"Prowlarr 索引请求失败（HTTP {response.status_code}）")
         data = bytearray()
         for chunk in response.iter_bytes():
-            if len(data) + len(chunk) > 4 * 1024 * 1024 or monotonic() - start > 20:
+            if len(data) + len(chunk) > 4 * 1024 * 1024 or monotonic() > end:
                 raise _Unavailable("Prowlarr 响应超限")
             data.extend(chunk)
-    rows = json.loads(data)
+    try:
+        rows = json.loads(data)
+    except (ValueError, RecursionError):
+        raise _BatchFailure("Prowlarr 返回的索引格式无效") from None
     if not isinstance(rows, list):
-        raise _Unavailable("Prowlarr 返回的索引格式无效")
+        raise _BatchFailure("Prowlarr 返回的索引格式无效")
     return rows
 
 
-def _public_indexers(host, token):
+def _source_key(*connection):
+    return hashlib.sha256("\0".join(connection).encode()).digest()
+
+
+def _public_indexers(host, token, blocked=""):
     # Prowlarr's -2 means all torrent indexers, including private trackers.
     # Cache only public IDs, never the indexer configuration or credentials.
     global _indexers_cache
-    key = (host, hashlib.sha256(token.encode()).digest())
+    key = _source_key(host, token)
     with _indexers_lock:
         now = monotonic()
         if (
@@ -93,6 +143,8 @@ def _public_indexers(host, token):
             or _indexers_cache[0] != key
             or now >= _indexers_cache[1]
         ):
+            if blocked:
+                raise _Stop(blocked)
             ids = sorted(
                 {
                     item["id"]
@@ -127,14 +179,18 @@ def _category_matches(categories, kind):
     return standard == {_CATEGORIES[kind] // 1000}
 
 
-def _prowlarr(query, kind):
+def _prowlarr(query, kind, connection=None, indexers=None, deadline=None):
     _validate_query(query, kind)
-    host, token = _connection()
-    indexers = _public_indexers(host, token)
+    host, token = connection or _connection()
+    if indexers is None:
+        indexers = _public_indexers(host, token)
+    if not indexers:
+        raise _Stop("请在 Prowlarr 启用公开 BT 索引站")
     rows = _request(
         host,
         token,
         "search",
+        deadline=deadline,
         query=query,
         indexerIds=indexers,
         categories=_CATEGORIES[kind],
@@ -206,11 +262,13 @@ def _count(value, maximum=2**63 - 1):
     return value
 
 
-def _search(title, kind):
+def _search(title, kind, connection=None, indexers=None, deadline=None):
     _validate_query(title, kind)
-    token = os.getenv("PROWLARR_API_KEY", "").strip()
-    if prowlarr():
-        rows = _prowlarr(title, kind)
+    if connection is None:
+        connection = _connection() if prowlarr() else ()
+    token = connection[1] if connection else ""
+    if connection:
+        rows = _prowlarr(title, kind, connection, indexers, deadline)
     else:
         url = PUBLIC + "?" + urlencode({"q": title, "size": 100})
         rows = json.loads(fetch(url))["torrents"]
@@ -253,7 +311,7 @@ def _search(title, kind):
         yield row
 
 
-def _verified(show, rows):
+def _verified(show, rows, number=None):
     chosen, episodes = {}, {}
     for row in rows:
         if any(
@@ -275,38 +333,149 @@ def _verified(show, rows):
         if episodes.setdefault(url, n) != n:
             chosen.pop(url, None)
             episodes[url] = None
-        elif url not in chosen or row.get("seeders", 0) > chosen[url].get("seeders", 0):
+        elif url not in chosen or _availability(row) > _availability(chosen[url]):
             chosen[url] = row
-    return list(chosen.values())
+    # Check hash conflicts across all episodes before narrowing a replacement.
+    return [
+        row for url, row in chosen.items() if number is None or episodes[url] == number
+    ]
+
+
+def _availability(row):
+    # Unknown availability is usable, but prefer a measured positive count.
+    return row.get("seeders") != 0, row.get("seeders", 0)
+
+
+def _message(error, source):
+    if isinstance(error, _Unavailable):
+        return str(error)
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"{source} 索引请求失败（HTTP {error.response.status_code}）"
+    if isinstance(error, httpx.TimeoutException):
+        return source + " 索引请求超时"
+    if isinstance(error, (gaierror, httpx.ConnectError)):
+        return source + " 无法连接索引服务"
+    return source + " 无法读取资源，请检查来源配置或稍后重试"
+
+
+def _probe_deadline(cache, scope):
+    # Share a small recovery budget across all aliases and titles in this scan.
+    now = monotonic()
+    key = ("probes", scope)
+    started, count = cache.get(key, (now, 0))
+    if count >= _MAX_PROBES or now - started >= _PROBE_SECONDS:
+        return None
+    cache[key] = started, count + 1
+    # A slow first half must leave time for its sibling.
+    return min(started + _PROBE_SECONDS, now + _PROBE_SECONDS / 2)
+
+
+def _blocked(cache, scope):
+    until, failure = cache.get(("offline", scope), (0, ""))
+    return failure if until > monotonic() else ""
+
+
+def _lookup(alias, kind, connection, ids, cache, scope):
+    source = scope[0]
+    rows, failure = [], ""
+    # Keep healthy searches to one request. Split a failed batch breadth first
+    # and filter each reply against exactly the IDs sent in that request.
+    groups = [ids]
+    for index, group in enumerate(groups):
+        deadline = None
+        if index:
+            deadline = _probe_deadline(cache, scope)
+            if deadline is None:
+                break
+        try:
+            rows.extend(_search(alias, kind, connection, group, deadline))
+        except _FAILURES as error:
+            failure = _message(error, source)
+            if isinstance(
+                error, (_Stop, gaierror, httpx.ConnectError, httpx.ConnectTimeout)
+            ) or (
+                isinstance(error, httpx.HTTPStatusError)
+                and _stop_status(error.response)
+            ):
+                cache["offline", scope] = monotonic() + _RETRY_SECONDS, failure
+                break
+            if isinstance(error, (_BatchFailure, httpx.ReadTimeout)) and len(group) > 1:
+                pivot = len(group) // 2
+                groups.extend([group[:pivot], group[pivot:]])
+    return _Result(rows, failure, monotonic() + _RETRY_SECONDS if failure else 0)
+
+
+def recovery_cache(number):
+    """During a handoff the primary title can return only the stalled hash."""
+    if type(number) is not int or not 1 <= number <= 5000:
+        raise ValueError("无效的换源集数")
+    return {"replacement": number}
 
 
 def releases(show, cache):
     if show.kind not in _CATEGORIES:
         raise ValueError("不支持的资源类型")
-    aliases = dict.fromkeys(
-        t.strip() for t in (show.originalTitle, show.title) if t.strip()
-    )
-    inactive = []
-    for alias in aliases:
-        key = (label(), show.kind, alias)
+    aliases, errors = [], []
+    for title in (show.originalTitle, show.title):
+        alias = title.strip() if isinstance(title, str) else ""
+        if not alias or alias in aliases:
+            continue
         try:
-            if key not in cache:
-                cache[key] = list(_search(alias, show.kind))
-            rows = _verified(show, cache[key])
+            _validate_query(alias, show.kind)
+        except ValueError:
+            errors.append("无效的资源关键词")
+        else:
+            aliases.append(alias)
+    if not aliases:
+        return [], ["无效的资源关键词"]
+    if errors:
+        # Normalization strips URL punctuation. An excluded name must not
+        # accidentally authorize a release returned by the valid alias.
+        show = show.model_copy(update={"title": aliases[0], "originalTitle": ""})
+
+    source = label()
+    try:
+        connection = _connection() if prowlarr() else ()
+    except _FAILURES as error:
+        return [], [_message(error, source)]
+    # Neither old results nor a failure on a previous connection should survive
+    # a host, credential or enabled-indexer change. Do not put secrets in keys.
+    scope = (source, _source_key(*connection))
+    blocked = _blocked(cache, scope)
+    try:
+        ids = (
+            tuple(_public_indexers(*connection, blocked=blocked)) if connection else ()
+        )
+    except _FAILURES as error:
+        failure = _message(error, source)
+        if not blocked:
+            cache["offline", scope] = monotonic() + _RETRY_SECONDS, failure
+        return [], [failure]
+
+    number = cache.get("replacement")
+    scanned = []
+    for alias in aliases:
+        key = (scope, ids, show.kind, alias)
+        result = cache.get(key)
+        if result is None or (result.error and monotonic() >= result.retry_at):
+            # A sibling query may have hit a rate limit. Reuse already verified
+            # results while starting no further network requests in this scan.
+            if blocked := _blocked(cache, scope):
+                errors.append(blocked)
+                continue
+            result = cache[key] = _lookup(
+                alias, show.kind, connection, ids, cache, scope
+            )
+        scanned.extend(result.rows)
+        if result.error:
+            errors.append(result.error)
+        if number is None and len(aliases) > 1 and alias == aliases[0]:
+            # Healthy regular scans stop on the first active alias. Recovery
+            # also needs hashes available only under the localized title.
+            rows = _verified(show, scanned)
             if any(row.get("seeders") != 0 for row in rows):
                 return rows, []
-            if rows:
-                inactive = rows
-        except _Unavailable as e:
-            return [], [str(e)]
-        except (
-            OSError,
-            httpx.HTTPError,
-            httpx.InvalidURL,
-            TypeError,
-            KeyError,
-            ValueError,
-            RecursionError,
-        ):
-            return [], [label() + " 无法读取资源，请检查来源配置或稍后重试"]
-    return inactive, []
+    rows = _verified(show, scanned, number)
+    if any(row.get("seeders") != 0 for row in rows):
+        return rows, []
+    return rows, list(dict.fromkeys(errors))

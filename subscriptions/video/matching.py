@@ -3,6 +3,7 @@
 import re
 from unicodedata import normalize
 
+from ..model import SECONDARY
 from . import av
 
 YEAR = re.compile(r"(?<![a-z0-9])((?:18|19|20|21)[0-9]{2})(?![a-z0-9])", re.I)
@@ -211,10 +212,10 @@ def select(show, releases, have, busy):
             previous = picks.get(n)
             if not previous or _priority(candidate) > _priority(previous):
                 if previous:
-                    previous["reason"] = "有更优版本"
+                    previous["reason"] = SECONDARY
                 picks[n] = candidate
             else:
-                candidate["reason"] = "有更优版本"
+                candidate["reason"] = SECONDARY
     return rows, picks
 
 

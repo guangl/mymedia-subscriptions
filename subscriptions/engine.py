@@ -8,7 +8,16 @@ from uuid import uuid4
 
 import httpx
 
-from . import anibt, mikan, personal, torrents, transfers
+from . import (
+    anibt,
+    mikan,
+    monitor,
+    personal,
+    recovery,
+    torrent_identity,
+    torrents,
+    transfers,
+)
 from .io import QB, REMOTE, directory, fetch, guard, install
 from .model import Show, inventory, parse, select
 from .people.service import People
@@ -53,6 +62,7 @@ class Engine:
         self.personal = personal.Personal(self)
         self.people = People(self)
         self.cache = {}
+        self.downloads = set()
         self.wake = threading.Event()
 
     def save(self):
@@ -96,7 +106,7 @@ class Engine:
             if j["key"] == key and j["state"] not in ("完成", "取消")
         }
 
-    def evaluate(self, key, s, refresh=False):
+    def evaluate(self, key, s, refresh=False, *, replacing=None):
         feeds = []
         errors = []
         mapping = []
@@ -168,7 +178,9 @@ class Engine:
         with self.lock:
             hist = self.state["history"].get(key, {})
             seen = self.state["seen"].get(key, {}).copy()
-            results, picks = select(s, feeds, have, self.busy(key), hist, seen)
+            results, picks = select(
+                s, feeds, have, self.busy(key) - {replacing}, hist, seen
+            )
         return results, picks, errors, have, seen
 
     def metadata(self, key, s):
@@ -252,11 +264,13 @@ class Engine:
                 self.log(key, f"已续订 S{new.season}", True)
                 break
 
-    def review_video(self, key, show, scan, *, preview=False, refresh=False):
+    def review_video(
+        self, key, show, scan, *, preview=False, refresh=False, replacing=None
+    ):
         with self.lock:
             info = self.state["status"].get(key, {}).copy()
             history = self.state["history"].get(key, {}).copy()
-            busy = self.busy(key)
+            busy = self.busy(key) - {replacing}
         return video.review(
             show, info, history, busy, scan, preview=preview, refresh=refresh
         )
@@ -380,58 +394,61 @@ class Engine:
                 break
             with self.operations:
                 with self.lock:
-                    if not st["live"] or st["shows"].get(key) != s.model_dump():
+                    if (
+                        recovery.preview()
+                        or not st["live"]
+                        or not s.enabled
+                        or st["shows"].get(key) != s.model_dump()
+                    ):
                         break
                     job = transfers.reserve(self, key, s, n, release, have)
                     if job is None:
                         continue
                 remaining -= 1
                 try:
-                    qb.add(job)
+                    if job["url"].startswith("https:") and hasattr(qb, "source"):
+                        payload, identity = qb.source(job["url"])
+                        with self.lock:
+                            if transfers.taken(self, identity, except_tag=job["tag"]):
+                                raise ValueError("下载器已有相同种子")
+                            job["_expected"] = identity
+                            self.save()
+                        qb.add(job, payload=payload)
+                    else:
+                        qb.add(job)
                 except Exception as e:
+                    # Only a local source error or an explicit refusal proves
+                    # that no transfer was started. Never repeat a timed-out POST.
+                    rejected = isinstance(e, torrent_identity.Rejected)
                     with self.lock:
                         job.update(
-                            state="异常",
+                            state="异常" if isinstance(e, ValueError) else "等待下载器",
                             error=SUBMIT_ERROR if s.kind == "av" else error(e),
+                            _rejected=rejected,
+                            _uncertain=not rejected,
                         )
                         self.log(key, f"E{n} 提交异常 " + error(e), True)
                         self.save()
                 else:
                     with self.lock:
                         job["state"] = "等待下载器"
+                        self.downloads.add(
+                            job.get("_expected") or torrent_identity.magnet(job["url"])
+                        )
                         self.log(key, f"E{n} 已提交", True)
                         self.save()
         return remaining
 
     def sync(self, qb, tasks):
-        by_tag = {}
-        for task in tasks:
-            for tag in task.get("tags", "").split(", "):
-                by_tag.setdefault(tag, task)
-        with self.lock:
-            tags = list(self.state["jobs"])
-        for tag in tags:
-            # State readers remain live while ffprobe, cross-volume copies and
-            # tracker I/O run. A conflicting write waits for just this job.
-            with self.operations:
-                with self.lock:
-                    if not self.state["live"]:
-                        return
-                    job = self.state["jobs"].get(tag)
-                    if not job or job["state"] in ("完成", "取消", "异常"):
-                        continue
-                try:
-                    self.sync_task(qb, job, by_tag.get(tag))
-                except Exception as exc:
-                    with self.lock:
-                        job.update(
-                            state="异常",
-                            error=DELIVERY_ERROR
-                            if job.get("kind") == "av"
-                            else error(exc),
-                        )
-                        self.log(job["key"], f"E{job['n']} " + error(exc), True)
-                        self.save()
+        monitor.sync(self, qb, tasks)
+
+    def failed(self, job, exc):
+        job.update(
+            state="异常",
+            error=DELIVERY_ERROR if job.get("kind") == "av" else error(exc),
+        )
+        self.log(job["key"], f"E{job['n']} " + error(exc), True)
+        self.save()
 
     def sync_task(self, qb, job, task):
         key = job["key"]
@@ -458,17 +475,25 @@ class Engine:
 
     def cycle(self):
         st = self.state
-        if not st["live"]:
+        if not st["live"] or recovery.preview():
             return
-        guard()
-        qb = QB()
+        qb = None
         try:
-            self.sync(qb, qb.tasks())
+            guard()
+            qb = QB()
+            tasks = qb.tasks()
+        except Exception:
+            if qb is not None:
+                qb.client.close()
+            with self.lock:
+                recovery.reset(self)
+                self.save()
+            raise
+        try:
+            self.sync(qb, tasks)
             self.personal.sync(automatic=True)
             self.people.check_due()
-            remaining = max(
-                0, 5 - sum(j["at"] > time.time() - 900 for j in st["jobs"].values())
-            )
+            remaining = recovery.capacity(st)
             scan = video.Scan()
             for key in list(st["shows"]):
                 if not st["live"]:

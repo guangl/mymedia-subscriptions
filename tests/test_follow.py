@@ -1,3 +1,5 @@
+import errno
+import os
 import subprocess
 import time
 
@@ -150,6 +152,118 @@ def test_restart_upgrade_rollback(env):
     env.state.update(restored.state)
     app.command("rollback", dict(key="x", n=1))
     assert io.identity(dest) == old and env.state["shows"]["x"]["locked"] == [1]
+
+
+def test_legacy_anime_recovers_first_copy_then_upgrades_and_rolls_back(
+    env, monkeypatch
+):
+    # Old jobs have no kind. The feed offset is already applied to n.
+    job = dict(key="x", tag="legacy", n=1, score=100, url=URL, state="等待下载器")
+    env.state.update(live=True, jobs={"legacy": job})
+    env.save()
+    stage = io.STAGE / job["tag"]
+    sample(stage, "blue")
+    original = stage / "test.mkv"
+    (stage / "test.chs.ass").write_text("original caption")
+    dest = io.directory(show()) / "Test S02E01.mkv"
+    caption = dest.parent / "Subs" / "Test S02E01.chs.ass"
+
+    def unsupported(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "no hard links")
+
+    with monkeypatch.context() as limited:
+        limited.setattr(os, "link", unsupported)
+        first = io.install(show(), job, None)
+        assert not dest.samefile(original)
+        assert dest.read_bytes() == original.read_bytes()
+        # Simulate losing the state save and one sidecar after publication.
+        caption.unlink()
+        restored = Engine(env.file)
+        task = dict(
+            tags=job["tag"],
+            save_path=io.REMOTE + "/" + job["tag"],
+            state="stalledUP",
+            hash="fixture",
+            progress=1,
+        )
+        restored.sync(object(), [task])
+    assert restored.state["jobs"]["legacy"]["state"] == "完成"
+    history = restored.state["history"]["x"]
+    assert history["1"] == first and "device" not in first
+    assert caption.read_text() == "original caption"
+    assert not list(dest.parent.rglob("*.part"))
+
+    sample(io.STAGE / "revision", "red")
+    history["1"] = io.install(
+        show(upgrade=True),
+        dict(tag="revision", n=1, score=101, url="new"),
+        first,
+    )
+    assert io.identity(dest) != first["identity"]
+    env.state.update(restored.state)
+    app.command("rollback", dict(key="x", n=1))
+    assert io.identity(dest) == first["identity"]
+    assert dest.read_bytes() == original.read_bytes()
+    assert env.state["shows"]["x"]["locked"] == [1]
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_anime_first_delivery_preserves_existing_or_locked_episode(env, locked):
+    s = show(locked=[1] if locked else [])
+    job = dict(tag="legacy", n=1, score=100, url=URL)
+    stage = io.STAGE / job["tag"]
+    sample(stage, "blue")
+    original = (stage / "test.mkv").read_bytes()
+    dest = io.directory(s) / "Test S02E01.mkv"
+    dest.parent.mkdir(parents=True)
+    before = original if locked else b"x" * len(original)
+    dest.write_bytes(before)
+    with pytest.raises(ValueError, match="冲突"):
+        io.install(s, job, None)
+    assert dest.read_bytes() == before
+    assert (stage / "test.mkv").read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["no-link", "backup-conflict", "interrupted"])
+def test_anime_upgrade_requires_verified_backup_and_never_cleans_unowned_files(
+    env, monkeypatch, failure
+):
+    sample(io.STAGE / "initial", "blue")
+    previous = io.install(show(), dict(tag="initial", n=1, score=1, url=URL), None)
+    folder = io.directory(show())
+    dest = folder / "Test S02E01.mkv"
+    original = dest.read_bytes()
+    sample(io.STAGE / "upgrade", "red")
+    job = dict(tag="upgrade", n=1, score=2, url="new")
+    scratch = folder / ".upgrade.part"
+    scratch.write_bytes(b"not ours")
+    backup = folder / ".upgrade.bak"
+    if failure == "backup-conflict":
+        backup.write_bytes(b"user backup")
+    if failure == "interrupted":
+        os.link(dest, backup)
+
+    def unsupported(*args, **kwargs):
+        raise OSError(errno.EPERM, "no hard links")
+
+    if failure == "interrupted":
+        receipt = io.install(show(upgrade=True), job, previous)
+        assert receipt["backup"] == str(backup)
+        assert io.identity(backup) == previous["identity"]
+        assert backup.read_bytes() == original and dest.read_bytes() != original
+    else:
+        if failure == "no-link":
+            monkeypatch.setattr(os, "link", unsupported)
+        with pytest.raises(ValueError):
+            io.install(show(upgrade=True), job, previous)
+        assert dest.read_bytes() == original
+        assert io.identity(dest) == previous["identity"]
+        if failure == "backup-conflict":
+            assert backup.read_bytes() == b"user backup"
+        else:
+            assert not backup.exists()
+    assert scratch.read_bytes() == b"not ours"
+    assert not list(folder.glob(".delivery-*.part"))
 
 
 @pytest.mark.anyio

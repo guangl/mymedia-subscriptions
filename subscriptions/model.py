@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .torrents import torrent_url
 
+SECONDARY = "有更优版本"
 VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".webm"}
 SUB = {".ass", ".srt", ".ssa", ".vtt", ".sup"}
 DEFAULT_EXCLUDE = ["720[Pp]", r"\d-\d", "合集", "特别篇", "1280x720", "1920x720"]
@@ -379,10 +380,10 @@ def select(show, feeds, have, busy, history, seen, now=None):
                 winners[n].get("seeders", 0),
             ) < (r["score"], r.get("seeders", 0)):
                 if n in winners:
-                    winners[n]["reason"] = "有更优版本"
+                    winners[n]["reason"] = SECONDARY
                 winners[n] = r
             else:
-                r["reason"] = "有更优版本"
+                r["reason"] = SECONDARY
     return results, winners
 
 

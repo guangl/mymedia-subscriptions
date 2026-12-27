@@ -11,7 +11,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import management, torrents
+from . import management, recovery, torrents, transfers
 from .engine import Engine, error
 from .io import QB, fetch, guard, identity
 from .model import Show, migrate
@@ -164,9 +164,11 @@ def command(action, b):
         qb = QB()
         try:
             tasks = qb.tasks()
+            with engine.lock:
+                owned = transfers.owned_tags(st["jobs"])
             if any(
                 t.get("progress", 0) < 1
-                and not any(tag in st["jobs"] for tag in t.get("tags", "").split(", "))
+                and not owned.intersection(transfers.tags(t))
                 and "/番剧/" in t.get("save_path", "") + "/"
                 for t in tasks
             ):
@@ -260,6 +262,7 @@ def command(action, b):
             engine.cache.clear()
         elif action == "pause":
             st["live"] = False
+            recovery.reset(engine)
         elif action == "start":
             st["live"] = True
         elif action == "toggle":
@@ -267,6 +270,7 @@ def command(action, b):
                 raise ValueError("订阅不存在")
             for i in b["keys"]:
                 shows[i]["enabled"] = bool(b["enabled"])
+                recovery.reset(engine, i)
                 st["status"].get(i, {}).pop("finished", None)
         elif action == "rollback":
             if shows[key]["kind"] != "anime":
