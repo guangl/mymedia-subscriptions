@@ -7,7 +7,8 @@ import subprocess
 from functools import partial
 from unicodedata import normalize
 
-from ..model import SUB, VIDEO, inventory
+from .. import anime_library
+from ..model import SUB, VIDEO
 from . import av, library, matching, publication
 
 _SAMPLE_TAG = re.compile(r"[ ._-]sample(?=$|-[a-z0-9]+$)", re.I)
@@ -216,7 +217,9 @@ def publish(show, job, previous, src, files, dest, probe, directory, *, extra=No
         if anime and show.automatic and height < 1080:
             raise ValueError("实测视频分辨率不足，已阻止入库")
         current = (
-            inventory(dest.parent, show.season) if anime else library.inventory(show)
+            anime_library.inventory(dest.parent, show)
+            if anime
+            else library.inventory(show)
         ).get(n, [])
         revision = _revision(show, job, previous, current, dest, height, probe)
         if directory(show) != dest.parent:
@@ -232,6 +235,11 @@ def publish(show, job, previous, src, files, dest, probe, directory, *, extra=No
         with publication.staged(targets, revision) as commits:
             if directory(show) != dest.parent:
                 raise ValueError("交付期间目录发生变化")
+            if (
+                anime
+                and anime_library.inventory(dest.parent, show).get(n, []) != current
+            ):
+                raise ValueError("交付期间同集文件发生变化")
             for commit in commits[:-1]:
                 commit()
             return commits[-1](), revision.backup if revision else None

@@ -27,6 +27,42 @@ def owned_tags(jobs):
     }
 
 
+def _archived_anime_task(task):
+    """A completed ANI-RSS transfer may lose its original path after import."""
+    if task.get("category") != "ani-rss" or task.get("state") != "missingFiles":
+        return False
+    # qB resets both progress and completed bytes when it loses the file.
+    # Require the independent historical receipt and an idle, empty task.
+    fields = (
+        "added_on",
+        "completion_on",
+        "downloaded",
+        "size",
+        "completed",
+        "dlspeed",
+        "upspeed",
+    )
+    return (
+        all(type(task.get(k)) is int for k in fields)
+        and 0 < task["added_on"] <= task["completion_on"] <= time.time()
+        and task["downloaded"] >= task["size"] > 0
+        and task["completed"] == task["dlspeed"] == task["upspeed"] == 0
+    )
+
+
+def blocks_anime_start(task, owned):
+    """Check for concurrent writers. Library inventory alone proves delivery."""
+    if (
+        owned.intersection(tags(task))
+        or "/番剧/" not in task.get("save_path", "") + "/"
+    ):
+        return False
+    progress = task.get("progress")
+    if type(progress) not in (int, float):
+        return True
+    return progress != 1 and not (progress == 0 and _archived_anime_task(task))
+
+
 class Tasks:
     """A tag is useful only when it identifies exactly one task."""
 

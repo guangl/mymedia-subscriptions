@@ -144,6 +144,7 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 - [monitor.py](subscriptions/monitor.py) 同步 qB 快照，[recovery.py](subscriptions/recovery.py) 判定停滞并查找同集候选，[switching.py](subscriptions/switching.py) 保存切换进度和恢复原任务，[torrent_identity.py](subscriptions/torrent_identity.py) 核对磁链、种子和下载器身份。见[换源与重启测试](tests/test_recovery.py)。
 - [resources.py](subscriptions/video/resources.py) 处理影视索引故障，[publication.py](subscriptions/video/publication.py) 安全发布视频及字幕。见[索引故障测试](tests/test_video_resource_recovery.py)和[跨卷交付测试](tests/test_video_publication.py)。
 - subscriptions/transfers.py 负责预留任务、更新进度和完成交付。提交下载和拷贝视频期间，客户端仍可读取状态。管理客户端向 `/api/state` 发送 `{"compact":true}` 省去候选判断和历史收据，备份仍保留完整订阅。
+- [番剧库存](subscriptions/anime_library.py)在同一季中合并原订阅目录和整理后同名目录的集号，识别 `Season 1` 和 `Season 01`。跨目录匹配核对片名、显式年份和来源编号。只在原写入目录内升级，提交、换源和交付前复核库存，避免重复下载。见[跨目录回归](tests/test_anime_library.py)。
 - subscriptions/io.py 对接 qBittorrent，使用独立暂存目录。核实唯一主片后优先硬链接，跨文件系统复制。自动升级默认关闭，只有此服务管理且身份未变的原文件可以替换。字幕冲突或无法确认唯一主片时转人工处理。回滚仅恢复上一版视频。见[跨设备等待测试](tests/test_stage_wait.py)和[私密主片交付测试](tests/test_private_delivery.py)。
 - subscriptions/app.py 提供 JSON 接口。媒体文件进入目标目录后由片屿目录监听继续处理。入库成功不代表片屿已完成刮削或实际播放。
 
@@ -155,9 +156,11 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 ## 部署条件
 
-Python 3.12 以上，uv、ffprobe。AVI 尾包修复需要 ffmpeg，可选 DVD 识别还需要 ffmpeg、Tesseract 和 chi_sim 简体中文模型，容器镜像已包含。运行测试用 uv run python -m pytest。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查 .media-subscriptions-root 标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，按 JSON POST 发送 title、text、body。不要把该服务或未认证的片屿端口公开到公网。
+Python 3.12 以上，uv、ffprobe。AVI 尾包修复需要 ffmpeg，可选 DVD 识别还需要 ffmpeg、Tesseract 和 chi_sim 简体中文模型，容器镜像已包含。运行测试用 uv run python -m pytest。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查 .media-subscriptions-root 标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，默认按 JSON POST 发送 title、text、body。[通知模块](subscriptions/notifications.py)支持通过 WEBHOOK_AUTHORIZATION 传递完整的 Authorization 请求头。接入 Apprise 时设置 WEBHOOK_TAG 指定收件分组，此时发送 title、body、tag 和 type=info。鉴权字段只放在服务端的私密环境配置中。拒绝重定向，投递失败时保留队首重试。不要把该服务或未认证的片屿端口公开到公网。
 
-片屿端设置 MYMEDIA_SUBSCRIPTIONS_URL 和 MYMEDIA_SUBSCRIPTIONS_TOKEN。未配置时订阅页显示连接提示。切换工具 cutover.py 只在 Docker 宿主使用，默认仅预检。生产切换尚未执行。须先实测 qBittorrent 路径、通知和回滚，停用旧 Compose 自动启动项，避免两个调度器同时写入。验收副本不能直接用于生产。
+片屿端设置 MYMEDIA_SUBSCRIPTIONS_URL 和 MYMEDIA_SUBSCRIPTIONS_TOKEN。未配置时订阅页显示连接提示。切换工具 cutover.py 只在 Docker 宿主使用，默认仅预检。切换前须先实测 qBittorrent 路径、通知和回滚，停用旧 Compose 自动启动项，避免两个调度器同时写入。验收副本不能直接用于生产。
+
+迁移时先检查 qB 中指向番剧目录的外部任务。对于 `ani-rss` 分类下的 `missingFiles` 任务，仅在下载器保留完整下载量、有效完成时间，且当前进度、完成字节和上下行速度均为零时，才允许切换。旧任务保持原样，库存只按媒体文件判定。其他未完成的外部任务仍会阻止切换。见[切换检查](tests/test_cutover.py)和[通知配置测试](tests/test_notifications.py)。
 
 ## AniBT 与蜜柑
 

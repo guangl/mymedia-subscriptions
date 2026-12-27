@@ -166,12 +166,7 @@ def command(action, b):
             tasks = qb.tasks()
             with engine.lock:
                 owned = transfers.owned_tags(st["jobs"])
-            if any(
-                t.get("progress", 0) < 1
-                and not owned.intersection(transfers.tags(t))
-                and "/番剧/" in t.get("save_path", "") + "/"
-                for t in tasks
-            ):
+            if any(transfers.blocks_anime_start(task, owned) for task in tasks):
                 raise ValueError("番剧目录仍有外部未完成任务")
         finally:
             qb.client.close()

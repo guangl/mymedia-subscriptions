@@ -3,8 +3,8 @@
 import os
 import time
 
-from . import io, torrent_identity, transfers
-from .model import SECONDARY, inventory
+from . import anime_library, io, torrent_identity, transfers
+from .model import SECONDARY
 from .video import library, resources, service
 from .video.archive import transport
 from .video.model import Video
@@ -149,7 +149,7 @@ def missing(show, number, indexes):
     have = (
         library.inventory(show, indexes)
         if isinstance(show, Video)
-        else inventory(io.directory(show), show.season)
+        else anime_library.inventory(io.directory(show), show)
     )
     return number not in have
 

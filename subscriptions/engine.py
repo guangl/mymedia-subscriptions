@@ -10,8 +10,10 @@ import httpx
 
 from . import (
     anibt,
+    anime_library,
     mikan,
     monitor,
+    notifications,
     personal,
     recovery,
     torrent_identity,
@@ -185,15 +187,20 @@ class Engine:
         if s.automatic:
             feeds = [[dict(row) for row in rows] for rows in feeds]
             torrents.stats([row for rows in feeds for row in rows])
-        have = inventory(
-            directory(s),
-            s.season,
-            self.state.get("inventory", {}).get(f"{s.title}/{s.season}", [])
-            if os.environ.get("PREVIEW") == "1"
-            else None,
-        )
+        if recovery.preview():
+            names = self.state.get("inventory", {}).get(f"{s.title}/{s.season}")
+            have = inventory(Path(), s.season, names or ())
+            primary = None
+        else:
+            primary = directory(s)
+            have = anime_library.inventory(primary, s)
         with self.lock:
             hist = self.state["history"].get(key, {})
+            if s.upgrade and primary is not None:
+                hist = hist.copy()
+                for n, files in have.items():
+                    if not anime_library.upgradeable(primary, s, n, files):
+                        hist.pop(str(n), None)
             prior = self.state["seen"].get(key, {})
             seen = prior.copy()
             results, picks = select(
@@ -453,11 +460,24 @@ class Engine:
                 st["shows"][key]["enabled"] = False
                 self.log(key, "已完结", True)
                 return remaining
-            current = inventory(directory(s), s.season) if picks and remaining else {}
-        return self.submit(key, s, qb, remaining, picks, current)
+        return self.submit(key, s, qb, remaining, picks, have)
 
     def submit(self, key, s, qb, remaining, picks, have):
         st = self.state
+        if isinstance(s, Show) and picks and remaining and not recovery.preview():
+            primary = directory(s)
+            current = anime_library.inventory(primary, s)
+            if s.upgrade:
+                picks = {
+                    n: row
+                    for n, row in picks.items()
+                    if n not in current
+                    or (
+                        current[n] == have.get(n)
+                        and anime_library.upgradeable(primary, s, n, current[n])
+                    )
+                }
+            have = current
         for n, release in sorted(picks.items()):
             if remaining <= 0:
                 break
@@ -641,14 +661,10 @@ class Engine:
             try:
                 if self.state["outbox"] and os.getenv("WEBHOOK"):
                     msg = self.state["outbox"][0]
-                    httpx.post(
-                        os.environ["WEBHOOK"],
-                        json={"title": "订阅服务", "text": msg, "body": msg},
-                        timeout=8,
-                    ).raise_for_status()
+                    notifications.send(msg)
                     with self.lock:
                         self.state["outbox"].pop(0)
-            except httpx.HTTPError:
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError):
                 pass
             with self.lock:
                 self.save()
