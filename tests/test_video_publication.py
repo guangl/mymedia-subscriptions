@@ -114,7 +114,12 @@ def test_mount_removed_during_copy_cannot_publish_pending_files(movie, monkeypat
     assert not list(movie.target.parent.rglob("*.part"))
 
 
-def test_scratch_name_collision_cannot_unlink_an_unowned_file(movie, monkeypatch):
+@pytest.mark.parametrize("copied", [True, False])
+def test_scratch_name_collision_cannot_unlink_an_unowned_file(
+    movie, monkeypatch, copied
+):
+    if copied:
+        deny_links(monkeypatch)
     monkeypatch.setattr(publication, "token_hex", lambda n: "fixed")
     movie.target.parent.mkdir(parents=True)
     unrelated = movie.target.parent / ".delivery-fixed.part"

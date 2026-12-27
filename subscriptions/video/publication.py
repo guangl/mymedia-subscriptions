@@ -161,11 +161,13 @@ def _prepare(fd, source, original, target, revision):
 
     folder = target.parent
     temp = ".delivery-" + token_hex(16) + ".part"
-    created = None
-    try:
+    # Only register cleanup after acquiring a scratch file we own. A name
+    # collision must leave the other writer's inode untouched.
+    with ExitStack() as cleanup:
         try:
             os.link(source, temp, dst_dir_fd=fd, follow_symlinks=False)
             created = os.stat(temp, dir_fd=fd, follow_symlinks=False)
+            cleanup.callback(_discard, fd, temp, created)
             if _version(created) != _version(original):
                 raise ValueError("交付期间文件发生变化")
         except OSError as exc:
@@ -174,7 +176,7 @@ def _prepare(fd, source, original, target, revision):
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
             mode = (original.st_mode & 0o666) | 0o400
             with os.fdopen(os.open(temp, flags, mode, dir_fd=fd), "wb") as output:
-                created = os.fstat(output.fileno())
+                cleanup.callback(_discard, fd, temp, os.fstat(output.fileno()))
                 with open_source(source, original) as reader:
                     shutil.copyfileobj(reader, output, _BLOCK)
                 output.flush()
@@ -195,9 +197,6 @@ def _prepare(fd, source, original, target, revision):
             return verify(target, created)
 
         yield commit
-    finally:
-        if created is not None:
-            _discard(fd, temp, created)
 
 
 @contextmanager

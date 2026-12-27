@@ -299,7 +299,11 @@ def test_marker_removal_blocks_even_a_cached_inventory(roots, movie):
 
 def test_verified_directory_attribute_replaces_marker(roots, monkeypatch):
     path = roots["av"]
+    monkeypatch.delattr(os, "getxattr", raising=False)
+    assert library.root("av") == path
     (path / library.MARKER).unlink()
+    with pytest.raises(ValueError, match="挂载标记"):
+        library.root("av")
     monkeypatch.setattr(os, "getxattr", lambda *a, **kw: b"1", raising=False)
     assert library.root("av") == path
     monkeypatch.setattr(os, "getxattr", lambda *a, **kw: b"0")
