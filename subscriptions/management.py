@@ -7,6 +7,7 @@ from . import io, recovery, switching, torrent_identity, transfers
 from .model import Show, migrate, season_number
 from .people.rules import remember_removal
 from .providers import feed
+from .video import selection
 from .video import service as video
 from .video.model import KINDS, Video, filename, parse_show, video_input
 
@@ -187,16 +188,28 @@ def control_task(engine, action, tag, downloader):
                     raise ValueError("未找到任务，请核实下载器后取消并重新检查")
             elif task:
                 command = {"deleteTask": "delete", "stop": "stop", "startTask": "start"}
+                if action == "startTask" and job.get("_selectionFailed"):
+                    raise ValueError("请先重新核对下载文件")
+                if action == "startTask" and job.get("_selecting"):
+                    if not selection.prepare(qb, job, task):
+                        raise ValueError("正在核对下载文件")
+                    with engine.lock:
+                        job.pop("_selecting")
+                        engine.save()
                 qb.action(command[action], task["hash"])
         finally:
             qb.client.close()
         with engine.lock:
             job.pop("_watch", None)
+            job.pop("_starting", None)
             if action == "stop":
                 job["_manual"] = True
             elif action == "startTask":
                 job.pop("_manual", None)
             elif action == "retry":
+                if job.pop("_selectionFailed", None):
+                    job["_selecting"] = True
+                    job.pop("_selectionSince", None)
                 for flag in (
                     "_deliveryRetries",
                     "_unusable",

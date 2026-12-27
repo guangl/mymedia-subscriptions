@@ -34,7 +34,11 @@ def magnet(link):
 
 
 def torrent(data):
-    """Hash the original bencoded info span. Do not decode or reserialize pieces."""
+    return hashlib.sha1(info_bytes(data), usedforsecurity=False).hexdigest()
+
+
+def info_bytes(data):
+    """Preserve the original info span. Do not decode or reserialize pieces."""
     bad = "种子内容无效"
 
     def read(pos, depth):
@@ -70,7 +74,7 @@ def torrent(data):
     if not data.startswith(b"d") or not data.endswith(b"e") or len(data) > 8388608:
         raise Rejected(bad)
     pos = 1
-    found = ""
+    found = b""
     while pos < len(data) - 1:
         if not 48 <= data[pos] <= 57:
             raise Rejected(bad)
@@ -79,7 +83,7 @@ def torrent(data):
         if data[pos:start] == b"4:info":
             if found or data[start] != ord("d"):
                 raise Rejected(bad)
-            found = hashlib.sha1(data[start:stop], usedforsecurity=False).hexdigest()
+            found = data[start:stop]
         pos = stop
     if pos != len(data) - 1 or not found:
         raise Rejected(bad)

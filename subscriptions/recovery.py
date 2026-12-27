@@ -6,6 +6,7 @@ import time
 from . import io, torrent_identity, transfers
 from .model import SECONDARY, inventory
 from .video import library, resources, service
+from .video.archive import transport
 from .video.model import Video
 
 STOPPED = frozenset(("stoppedDL", "pausedDL"))
@@ -40,6 +41,7 @@ def capacity(state):
             (job["at"] > recent)
             + (job.get("_swap", {}).get("next", {}).get("at", 0) > recent)
             for job in state["jobs"].values()
+            if not (job.get("_parentTag") and job["state"] == "完成")
         ),
     )
 
@@ -94,6 +96,12 @@ def observe(state, job, task, online):
     elif not task or not torrent_identity.digest(task.get("hash")):
         return None
     elif (
+        job.get("_selectionFailed")
+        and task["state"] in STOPPED
+        and task["progress"] == 0
+    ):
+        reason = "selection"
+    elif (
         job.get("_unusable")
         and task["progress"] == 1
         and task["state"] in transfers.COMPLETED
@@ -127,6 +135,8 @@ def unchanged(reason, task, point):
         return task is None
     if not task or sample(task) != point:
         return False
+    if reason == "selection":
+        return task["state"] in STOPPED and task["progress"] == 0
     if reason == "unusable":
         return task["progress"] == 1 and task["state"] in transfers.COMPLETED
     if reason == "error":
@@ -142,6 +152,14 @@ def missing(show, number, indexes):
         else inventory(io.directory(show), show.season)
     )
     return number not in have
+
+
+def disc_issue(engine, key, show, row):
+    issue = io.disc_issue(show, row)
+    if issue:
+        with engine.lock:
+            engine.log(key, f"E{row['n']} {issue}，已跳过该来源")
+    return issue
 
 
 def candidate(engine, job, show, tasks, *, indexes=None):
@@ -179,6 +197,11 @@ def candidate(engine, job, show, tasks, *, indexes=None):
     )
     with engine.lock:
         used = others.copy()
+        discs = (
+            transfers.retained_discs(engine.state, key, replacing=number)
+            if any(row.get("_disc") for row in rows)
+            else set()
+        )
         blocked = (
             tasks.hashes
             | set(job.get("_tried", []))
@@ -198,14 +221,26 @@ def candidate(engine, job, show, tasks, *, indexes=None):
     attempts = 0
     for row in rows:
         url = row["url"]
-        if url in used:
+        if url in used or (
+            row.get("_disc") and service.disc_key(row.get("_file")) in discs
+        ):
+            continue
+        if disc_issue(engine, key, show, row):
             continue
         used.add(url)
         payload = None
         if url.startswith("magnet:"):
             identity = torrent_identity.magnet(url)
         else:
-            if isinstance(show, Video) or attempts >= 3:
+            if (
+                attempts >= 3
+                or isinstance(show, Video)
+                and not (
+                    show.kind in ("series", "movie")
+                    and row.get("_file")
+                    and transport.identifier(url)
+                )
+            ):
                 continue
             attempts += 1
             try:

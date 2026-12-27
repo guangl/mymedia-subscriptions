@@ -19,11 +19,12 @@ from . import (
     transfers,
 )
 from .io import QB, REMOTE, PendingStage, directory, fetch, guard, install
-from .model import Show, inventory, parse, select
+from .model import SECONDARY, Show, inventory, parse, select
 from .people.service import People
 from .providers import BGM, feed
 from .video import library
 from .video import service as video
+from .video.archive import handoff, preparation
 from .video.model import Video, parse_show
 from .video.state import DELIVERY_ERROR, MOUNT_ERROR, SUBMIT_ERROR
 
@@ -79,6 +80,7 @@ class Engine:
         self.cache = {}
         self.downloads = set()
         self.wake = threading.Event()
+        self.archive = preparation.Worker(self.wake)
 
     def save(self):
         tmp = self.file.with_suffix(".tmp")
@@ -192,10 +194,27 @@ class Engine:
         )
         with self.lock:
             hist = self.state["history"].get(key, {})
-            seen = self.state["seen"].get(key, {}).copy()
+            prior = self.state["seen"].get(key, {})
+            seen = prior.copy()
             results, picks = select(
                 s, feeds, have, self.busy(key) - {replacing}, hist, seen
             )
+            # Normal scans skip busy episodes. A newly eligible secondary feed
+            # first seen during recovery must keep its original wait deadline.
+            if replacing is not None and s.wait:
+                episode = str(replacing)
+                if (
+                    episode in seen
+                    and episode not in prior
+                    and self.state["shows"].get(key) == s.model_dump()
+                    and any(
+                        job["key"] == key
+                        and job["n"] == replacing
+                        and recovery.enabled(self.state, job)
+                        for job in self.state["jobs"].values()
+                    )
+                ):
+                    self.state["seen"].setdefault(key, {})[episode] = seen[episode]
         return results, picks, errors, have, seen
 
     def metadata(self, key, s):
@@ -286,9 +305,42 @@ class Engine:
             info = self.state["status"].get(key, {}).copy()
             history = self.state["history"].get(key, {}).copy()
             busy = self.busy(key) - {replacing}
+            retained = (
+                transfers.retained_discs(self.state, key, replacing=replacing)
+                if show.kind == "series" and os.getenv("VIDEO_DVD_EPISODES") == "1"
+                else None
+            )
         return video.review(
-            show, info, history, busy, scan, preview=preview, refresh=refresh
+            show,
+            info,
+            history,
+            busy,
+            scan,
+            preview=preview,
+            refresh=refresh,
+            retained=retained,
         )
+
+    def _disc_options(self, key, show, result):
+        # Only reconsider approved alternatives for the same aired episode.
+        # Record the reason before building the visible selection summary.
+        for n, release in list(result.picks.items()):
+            if not release.get("_disc"):
+                continue
+            options = sorted(
+                (r for r in result.rows if r["n"] == n and r["reason"] == SECONDARY),
+                key=lambda r: r["score"],
+                reverse=True,
+            )
+            for row in [release, *options]:
+                row["reason"] = recovery.disc_issue(self, key, show, row)
+                if not row["reason"]:
+                    result.picks[n] = row
+                    break
+            else:
+                del result.picks[n]
+                if not result.picks:
+                    result.errors.append(release["reason"])
 
     def scan_video(self, key, show, qb, remaining, scan):
         st = self.state
@@ -301,6 +353,8 @@ class Engine:
                 # state lock. A disconnected disk must never look like an empty library.
                 guard(show)
                 have = library.inventory(show, scan.libraries)
+                if show.kind == "series":
+                    self._disc_options(key, show, result)
         except (OSError, ValueError) as exc:
             with self.lock:
                 if st["shows"].get(key) == show.model_dump() and st["live"]:
@@ -408,6 +462,8 @@ class Engine:
             if remaining <= 0:
                 break
             with self.operations:
+                if recovery.disc_issue(self, key, s, release):
+                    continue
                 with self.lock:
                     if (
                         recovery.preview()
@@ -423,12 +479,25 @@ class Engine:
                 try:
                     if job["url"].startswith("https:") and hasattr(qb, "source"):
                         payload, identity = qb.source(job["url"])
+                        # Space or mounts may have changed during the HTTPS request.
+                        # No POST has happened, so this reservation can be withdrawn.
+                        if recovery.disc_issue(self, key, s, job):
+                            with self.lock:
+                                del st["jobs"][job["tag"]]
+                                self.save()
+                            remaining += 1
+                            continue
                         with self.lock:
                             if transfers.taken(self, identity, except_tag=job["tag"]):
                                 raise ValueError("下载器已有相同种子")
                             job["_expected"] = identity
+                            if "_file" in job:
+                                job["_selecting"] = True
                             self.save()
-                        qb.add(job, payload=payload)
+                        if "_file" in job:
+                            qb.add(job, stopped=True, payload=payload)
+                        else:
+                            qb.add(job, payload=payload)
                     else:
                         qb.add(job)
                 except Exception as e:
@@ -487,7 +556,13 @@ class Engine:
         if waiting:
             _verify_stage_receipt(job, task)
         try:
-            receipt = install(show, job, previous)
+            if job.get("_file"):
+                _verify_stage_receipt(job, task)
+                receipt = handoff.deliver(self, show, job)
+                if receipt is None:
+                    return
+            else:
+                receipt = install(show, job, previous)
         except PendingStage:
             if not waiting:
                 _verify_stage_receipt(job, task)
@@ -511,6 +586,11 @@ class Engine:
 
     def cycle(self):
         st = self.state
+        with self.operations:
+            with self.lock:
+                owner = st["jobs"].get(self.archive.tag)
+                enabled = owner is not None and recovery.enabled(st, owner)
+            self.archive.expire(enabled, st["jobs"])
         if not st["live"] or recovery.preview():
             return
         qb = None

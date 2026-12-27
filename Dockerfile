@@ -1,5 +1,5 @@
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-chi-sim && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/media-subscriptions
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev

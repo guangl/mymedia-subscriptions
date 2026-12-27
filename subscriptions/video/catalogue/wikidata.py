@@ -1,4 +1,4 @@
-"""Find film items and fetch the original title and dates in one batch."""
+"""Find film and TV entities and fetch titles, dates and identifiers in a batch."""
 
 import re
 from functools import lru_cache
@@ -6,7 +6,16 @@ from time import monotonic
 
 from .request import get
 
-__all__ = ["FILM_FILTER", "LANGUAGES", "claims", "film_metadata", "movies"]
+__all__ = [
+    "FILM_FILTER",
+    "LANGUAGES",
+    "claim_values",
+    "claims",
+    "entities",
+    "film_metadata",
+    "first_year",
+    "movies",
+]
 
 # Keep the film classes in sync with MyMedia's metadata collector.
 _FILMS = (
@@ -24,12 +33,28 @@ FILM_FILTER = "|".join(f"P31={value}" for value in _FILMS)
 LANGUAGES = ("zh-cn", "zh-hans", "zh", "en", "ja")
 
 
-def claims(item: dict, prop: str):
+def claim_values(item: dict, prop: str):
     for claim in item["claims"].get(prop, []):
         if claim.get("rank") != "deprecated":
-            value = claim["mainsnak"].get("datavalue", {}).get("value")
-            if isinstance(value, dict):
-                yield value
+            yield claim["mainsnak"].get("datavalue", {}).get("value")
+
+
+def claims(item: dict, prop: str):
+    return (v for v in claim_values(item, prop) if isinstance(v, dict))
+
+
+def first_year(item: dict, prop: str) -> int:
+    # Ignore imprecise decades and later home-video releases.
+    return min(
+        (
+            int(match[1])
+            for v in claims(item, prop)
+            if v.get("precision", 0) >= 9
+            and (match := re.match(r"\+([0-9]{4})-", v.get("time", "")))
+            and 1870 <= int(match[1]) <= 2199
+        ),
+        default=0,
+    )
 
 
 def film_metadata(item: dict) -> dict | None:
@@ -39,58 +64,70 @@ def film_metadata(item: dict) -> dict | None:
     names = (labels.get(lang, {}).get("value") for lang in LANGUAGES)
     original = next(
         (v["text"] for v in claims(item, "P1476") if v.get("text")),
-        labels.get("en", {}).get("value"),
+        None,
     )
     title = next((name for name in names if name), original)
-    # Ignore imprecise decades and later home-video releases.
-    years = (
-        int(match[1])
-        for v in claims(item, "P577")
-        if v.get("precision", 0) >= 9
-        and (match := re.match(r"\+([0-9]{4})-", v.get("time", "")))
-        and 1870 <= int(match[1]) <= 2199
-    )
+    # The release matcher has two title slots. Preserve a distinct original
+    # title, but use the English label when both slots would be identical.
+    english = labels.get("en", {}).get("value")
+    if (
+        (not original or original == title)
+        and isinstance(english, str)
+        and "\x00" not in english
+        and 0 < len(english.strip()) <= 300
+        and english.strip() != title
+    ):
+        original = english.strip()
     return dict(
-        title=title, originalTitle=original or title, year=min(years, default=0)
+        title=title, originalTitle=original or title, year=first_year(item, "P577")
     )
 
 
-@lru_cache(maxsize=64)
-def _search(query: str, window: int):
-    # The window bounds freshness while keeping repeat lookups within API limits.
+def entities(query: str, classes: str, *, aliases=False):
+    text = query.replace('"', " ").replace("\\", " ").strip()
+    if not text:
+        return
     hits = get(
         "wikidata",
         "/w/api.php",
         format="json",
         action="query",
         list="search",
-        srsearch=f'"{query}" haswbstatement:{FILM_FILTER}',
+        srsearch=f'"{text}" haswbstatement:{classes}',
         srnamespace=0,
         srprop="",
         srlimit=8,
     )["query"]["search"]
-    ids = [
+    ids = dict.fromkeys(
         h["title"] for h in hits[:8] if re.fullmatch(r"Q[1-9][0-9]{0,11}", h["title"])
-    ]
+    )
     if not ids:
-        return []
+        return
+    languages = LANGUAGES + ("zh-hant", "zh-tw", "zh-hk") if aliases else LANGUAGES
     entries = get(
         "wikidata",
         "/w/api.php",
         format="json",
         action="wbgetentities",
         ids="|".join(ids),
-        props="labels|claims",
-        languages="|".join(LANGUAGES),
+        props="labels|claims|aliases" if aliases else "labels|claims",
+        languages="|".join(languages),
     )["entities"]
-    rows = []
     for qid in ids:
         item = entries.get(qid, {})
-        if item.get("id") == qid and "claims" in item and (row := film_metadata(item)):
-            rows.append(dict(ref=f"wikidata:{qid}", **row))
-    return rows
+        if item.get("id") == qid and isinstance(item.get("claims"), dict):
+            yield item
+
+
+@lru_cache(maxsize=64)
+def _search(query: str, window: int):
+    # The window bounds freshness while keeping repeat lookups within API limits.
+    return [
+        dict(ref=f"wikidata:{item['id']}", **row)
+        for item in entities(query, FILM_FILTER)
+        if (row := film_metadata(item))
+    ]
 
 
 def movies(query: str) -> list[dict]:
-    text = query.replace('"', " ").replace("\\", " ").strip()
-    return _search(text, int(monotonic() // 300)) if text else []
+    return _search(query, int(monotonic() // 300))

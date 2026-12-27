@@ -42,7 +42,7 @@ def verify(path, expected):
 
 
 @contextmanager
-def _reader(path, expected):
+def open_source(path, expected):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
         if _version(os.fstat(fd)) != _version(expected):
@@ -56,7 +56,7 @@ def _identical(source, original, target, existing):
     if original.st_size != existing.st_size:
         return False
     # Only a restart after a cross-volume copy pays for a byte comparison.
-    with _reader(source, original) as left, _reader(target, existing) as right:
+    with open_source(source, original) as left, open_source(target, existing) as right:
         while chunk := left.read(_BLOCK):
             if chunk != right.read(_BLOCK):
                 return False
@@ -175,7 +175,7 @@ def _prepare(fd, source, original, target, revision):
             mode = (original.st_mode & 0o666) | 0o400
             with os.fdopen(os.open(temp, flags, mode, dir_fd=fd), "wb") as output:
                 created = os.fstat(output.fileno())
-                with _reader(source, original) as reader:
+                with open_source(source, original) as reader:
                     shutil.copyfileobj(reader, output, _BLOCK)
                 output.flush()
                 os.fsync(output.fileno())

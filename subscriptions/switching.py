@@ -7,12 +7,14 @@ from .recovery import (
     STOPPED,
     candidate,
     capacity,
+    disc_issue,
     enabled,
     missing,
     sample,
     seconds,
     unchanged,
 )
+from .video import selection
 from .video.model import parse_show
 
 ACTIVE = transfers.DOWNLOADING | {"queuedDL", "allocating"}
@@ -62,7 +64,8 @@ def replace(engine, qb, tasks, job, reason, point):
             with engine.lock:
                 job.pop("_watch", None)
             return
-        begin(engine, qb, job, show, reason, point, result, indexes)
+        if not disc_issue(engine, job["key"], show, result[0]):
+            begin(engine, qb, job, show, reason, point, result, indexes)
 
 
 def begin(engine, qb, job, show, reason, point, result, indexes):
@@ -169,6 +172,22 @@ def reconcile(engine, qb, job, tasks, *, indexes=None):
                 if new["state"] in ACTIVE or expired:
                     cancel(engine, qb, job, tasks)
                 return
+            if "_file" in swap["next"]:
+                try:
+                    ready = selection.prepare(qb, swap["next"], new)
+                except ValueError:
+                    return close(engine, job, False)
+                if not ready:
+                    if expired:
+                        close(engine, job, False)
+                    return
+                # Selection can require several network round trips. Re-check
+                # ownership and progress immediately before stopping the old task.
+                tasks = transfers.Tasks(qb.tasks())
+                old = tasks.get(job, io.REMOTE)
+                new = tasks.get(swap["next"], io.REMOTE)
+                if not new or new["state"] not in STOPPED:
+                    return cancel(engine, qb, job, tasks)
             if not unchanged(swap["reason"], old, swap["point"]) or not eligible(
                 engine, job, indexes
             ):
@@ -204,6 +223,16 @@ def reconcile(engine, qb, job, tasks, *, indexes=None):
             if not tasks.online(qb):
                 phase(engine, job, "restore")
                 continue
+            if "_file" in swap["next"]:
+                # A restart or an operator changing priorities during the stop
+                # handshake invalidates the previous file-list confirmation.
+                try:
+                    confirmed = selection.prepare(qb, swap["next"], new)
+                except ValueError:
+                    confirmed = False
+                if not confirmed:
+                    phase(engine, job, "restore")
+                    continue
             phase(engine, job, "start")
             try:
                 qb.action("start", new["hash"])

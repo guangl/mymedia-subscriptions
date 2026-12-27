@@ -4,10 +4,18 @@ import re
 
 from ..model import IMAGE, SOURCES
 from .request import get, tmdb_key
-from .seasons import check_season, season_info
+from .seasons import check_season, episode_names, season_info
+from .series import shows
 from .wikidata import movies
 
-__all__ = ["clean_text", "label", "release_year", "search", "season_info"]
+__all__ = [
+    "clean_text",
+    "episode_names",
+    "label",
+    "release_year",
+    "search",
+    "season_info",
+]
 
 
 def _source(kind: str) -> str:
@@ -44,15 +52,15 @@ def _tmdb(kind, q):
 
 
 def _tvmaze(q):
-    for result in get("tvmaze", "/search/shows", q=q)[:20]:
-        show = result["show"]
+    for show, title, year in shows(q):
         if type(show.get("id")) is not int:
             continue
         yield dict(
             ref=f"tvmaze:{show['id']}",
-            title=show.get("name"),
+            title=title or show.get("name"),
+            originalTitle=show.get("name"),
             image=(show.get("image") or {}).get("medium"),
-            year=release_year(show.get("premiered")),
+            year=release_year(show.get("premiered")) or year,
         )
 
 

@@ -14,6 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 import httpx
 
 from ..io import fetch
+from . import archive
 from .matching import TMDB, match
 
 PUBLIC = "https://torrents-csv.com/service/search"
@@ -412,7 +413,7 @@ def recovery_cache(number):
     return {"replacement": number}
 
 
-def releases(show, cache):
+def _indexed(show, cache):
     if show.kind not in _CATEGORIES:
         raise ValueError("不支持的资源类型")
     aliases, errors = [], []
@@ -479,3 +480,50 @@ def releases(show, cache):
     if any(row.get("seeders") != 0 for row in rows):
         return rows, []
     return rows, list(dict.fromkeys(errors))
+
+
+def _series_target(show, rows, missing, number):
+    # The disc resolver takes the first non-skipped episode as an OCR target.
+    # A handoff must inspect that exact episode even if the stalled row is seeded.
+    skipped = set(show.skip)
+    if number is None:
+        covered = {match(show, r["title"]) for r in rows if r.get("seeders") != 0}
+        skipped.update(n for n in covered if n)
+        if missing is not None:
+            number = min(missing - skipped, default=0)
+    if number is not None:
+        if (
+            not 1 <= number <= (show.total or 5000)
+            or number in skipped
+            or (missing is not None and number not in missing)
+        ):
+            return None
+        skipped.update(range(1, number))
+    return show.model_copy(update={"skip": sorted(skipped)})
+
+
+def releases(show, cache, *, missing=None):
+    rows, errors = _indexed(show, cache)
+    if not archive.enabled() or show.kind not in _CATEGORIES:
+        return rows, errors
+    number = cache.get("replacement")
+    if not number and show.kind == "movie" and any(r.get("seeders") != 0 for r in rows):
+        return rows, errors
+    # Never pass an invalid alias, a credential or a private index query
+    # through the public fallback. Operators choose this provider globally.
+    try:
+        for name in (show.title, show.originalTitle):
+            if name:
+                _validate_query(name, show.kind)
+    except ValueError:
+        return rows, errors
+    target = show
+    if show.kind == "series":
+        target = _series_target(show, rows, missing, number)
+        if target is None:
+            return rows, errors
+    extra, problems = archive.releases(target)
+    rows = _verified(show, [*rows, *extra], number)
+    if any(r.get("seeders") != 0 for r in rows):
+        return rows, []
+    return rows, list(dict.fromkeys([*errors, *problems]))

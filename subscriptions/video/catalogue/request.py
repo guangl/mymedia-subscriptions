@@ -77,7 +77,7 @@ def _read(source: str, response: httpx.Response, start: float):
         raise ValueError(f"{label} 返回的资料格式无效") from None
 
 
-def get(source: str, path: str, **params):
+def get(source: str, path: str, *, optional=False, **params):
     if source not in _BASE or not re.fullmatch(r"/[a-z0-9]+(?:[./][a-z0-9]+)*", path):
         raise ValueError("无效的影视资料来源")
     headers = {
@@ -100,6 +100,19 @@ def get(source: str, path: str, **params):
             extensions={"timeout": httpx.Timeout(8, connect=4).as_dict()},
         )
         with closing(_transport.handle_request(request)) as response:
+            if optional and response.status_code == 404:
+                return None
+            if source == "tvmaze" and path == "/lookup/shows":
+                # TVmaze resolves IMDb IDs with a 301. Only read the numeric ID,
+                # never request a provider-supplied URL or pass on its headers.
+                if response.status_code == 301:
+                    match = re.fullmatch(
+                        r"https://api\.tvmaze\.com/shows/([1-9][0-9]{0,11})",
+                        response.headers.get("location", ""),
+                    )
+                    if not match:
+                        raise ValueError("TVmaze 剧集编号不匹配")
+                    return {"id": int(match[1])}
             return _read(source, response, start)
     except (httpx.HTTPError, OSError, UnicodeError):
         raise ValueError(f"{SOURCES[source]} 暂时无法获取影视资料") from None

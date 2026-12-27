@@ -4,7 +4,8 @@ import os
 import time
 from dataclasses import dataclass, field
 
-from . import av, catalogue, library, resources
+from .. import torrent_identity
+from . import archive, av, catalogue, library, resources
 from .matching import select
 from .model import KINDS, Video
 from .state import MOUNT_ERROR
@@ -20,6 +21,8 @@ def sources():
         text = (
             av.label() if k == "av" else f"{catalogue.label(k)} · {resources.label()}"
         )
+        if k in ("movie", "series") and archive.enabled():
+            text += " · Internet Archive"
         if os.getenv("PREVIEW") != "1" and not library.configured(k):
             text += " · 未配置入库目录，仅可订阅"
         result[k] = text
@@ -76,7 +79,27 @@ class Review:
         )
 
 
-def review(show, info, history, busy, scan, *, preview=False, refresh=False):
+def disc_key(entry):
+    """Archive identifiers and BT hashes can differ for identical ISO contents."""
+    if isinstance(entry, dict):
+        digest = torrent_identity.digest(entry.get("sha1"))
+        size = entry.get("size")
+        if digest and type(size) is int and size > 0:
+            return digest, size
+    return None
+
+
+def consumed_discs(history):
+    return {
+        key
+        for receipt in history.values()
+        if isinstance(receipt, dict) and (key := disc_key(receipt.get("disc")))
+    }
+
+
+def review(
+    show, info, history, busy, scan, *, preview=False, refresh=False, retained=None
+):
     result = Review(total=show.total)
     if show.kind == "av" and not library.private_enabled():
         result.errors.append("未启用私密媒体库")
@@ -100,7 +123,8 @@ def review(show, info, history, busy, scan, *, preview=False, refresh=False):
             except (OSError, ValueError):
                 result.errors.append("无法核实该季已播集数，稍后再试")
                 return result
-        if not set(result.aired) - known:
+        missing = set(result.aired) - known
+        if not missing:
             return result
     elif 1 in known:
         return result
@@ -116,8 +140,18 @@ def review(show, info, history, busy, scan, *, preview=False, refresh=False):
                 )
                 return result
         releases, errors = av.releases(show.title)
+    elif show.kind == "series" and archive.enabled():
+        releases, errors = resources.releases(show, scan.releases, missing=missing)
+        if retained is None:
+            retained = consumed_discs(history)
     else:
         releases, errors = resources.releases(show, scan.releases)
+    if retained:
+        releases = [
+            r
+            for r in releases
+            if not r.get("_disc") or disc_key(r.get("_file")) not in retained
+        ]
     result.errors.extend(errors)
     result.rows, result.picks = select(show, releases, result.have, busy)
     if show.kind == "series":

@@ -15,7 +15,8 @@ import httpx
 
 from . import torrent_identity, torrents
 from .model import VIDEO
-from .video import delivery, library, trackers
+from .video import archive, delivery, library, trackers
+from .video.archive import intake, transport
 from .video.model import Video
 
 # Preserve the configured path so guard() can detect links even at startup.
@@ -66,6 +67,33 @@ def guard(show=None):
             raise ValueError(f"{name} 挂载标记缺失或目录无效")
         if shutil.disk_usage(path).free < int(os.getenv("MIN_GIB", "5")) * 2**30:
             raise ValueError("磁盘空间不足")
+
+
+def disc_issue(show, release):
+    """Check the original ISO, extracted stream and remux before starting qB."""
+    if not release.get("_disc"):
+        return ""
+    entry = release.get("_file")
+    size = entry.get("size") if isinstance(entry, dict) else None
+    if (
+        show.kind != "series"
+        or type(size) is not int
+        or not 0 < size <= archive.MAX_DVD_BYTES
+        or release.get("size", size) != size
+    ):
+        return "DVD 大小无效或超过 9 GiB"
+    try:
+        guard(show)
+        reserve = max(0, int(os.getenv("MIN_GIB", "5"))) * 1024**3
+        for label, folder, needed in (
+            ("暂存目录", STAGE, reserve + 3 * size),
+            ("剧集库", library.root("series"), reserve + size),
+        ):
+            if shutil.disk_usage(folder).free < needed:
+                return f"DVD {label}空间不足，至少需要 {math.ceil(needed / 1024**2)} MiB 可用空间"
+    except (OSError, ValueError):
+        return "无法核实 DVD 挂载或可用空间"
+    return ""
 
 
 def directory(show):
@@ -129,7 +157,7 @@ class PendingStage(ValueError):
     """The downloader may be done before the local mirror publishes its folder."""
 
 
-def _stage_directory(tag):
+def stage_directory(tag):
     stage = STAGE / tag
     if stage.name != tag or stage.parent != STAGE:
         raise ValueError("下载目录映射错误")
@@ -150,12 +178,19 @@ def _stage_directory(tag):
 
 def install(s, j, previous):
     guard(s)
-    folder = directory(s)
-    n = j["n"]
-    stage = _stage_directory(j["tag"])
+    stage = stage_directory(j["tag"])
     files = [p for p in stage.rglob("*") if p.is_file() and p.resolve() == p]
     if isinstance(s, Video) and s.kind in ("movie", "series"):
+        if "_file" in j:
+            with intake.selected(stage, files, j, s, probe) as path:
+                return publish_selected(s, j, previous, stage, [path])
         files = delivery.release_files(stage, files)
+    return publish_selected(s, j, previous, stage, files)
+
+
+def publish_selected(s, j, previous, stage, files, *, measured=None):
+    folder = directory(s)
+    n = j["n"]
     videos = [p for p in files if p.suffix.lower() in VIDEO]
     extra = None
     if s.kind == "av" and len(videos) == 2:
@@ -167,7 +202,7 @@ def install(s, j, previous):
     video = isinstance(s, Video)
     dest = folder / (s.target(n) + src.suffix.lower())
     delivered, backup = delivery.publish(
-        s, j, previous, src, files, dest, probe, directory, extra=extra
+        s, j, previous, src, files, dest, measured or probe, directory, extra=extra
     )
     return dict(
         score=j["score"],
@@ -236,6 +271,8 @@ class QB:
 
     @staticmethod
     def source(url):
+        if transport.identifier(url):
+            return transport.source(url)
         rid = torrents.release_id(url)
         try:
             data = fetch(torrents.torrent_url(rid) if rid else url)
@@ -266,6 +303,9 @@ class QB:
             "savepath": REMOTE + "/" + j["tag"],
             "tags": j["tag"],
             "autoTMM": "false",
+            # Keep even partial files under this tag, away from qB's shared
+            # incomplete folder and a previous release with the same name.
+            "useDownloadPath": "false",
             "stopped": str(stopped).lower(),
             "paused": str(stopped).lower(),
         }
@@ -294,11 +334,17 @@ class QB:
             files = {
                 "torrents": ("episode.torrent", torrent, "application/x-bittorrent")
             }
-        response = self.client.post(
-            self.url + "torrents/add", data=data, files=files
-        ).raise_for_status()
-        if response.text.strip() == "Fails.":
+        response = self.client.post(self.url + "torrents/add", data=data, files=files)
+        # qB 5.3 returns a plain 409 Conflict only when no add succeeded or
+        # remains pending. A proxy error must not authorize another download.
+        media_type = response.headers.get("content-type", "").partition(";")[0]
+        if (
+            response.status_code == 409
+            and media_type.strip().lower() == "text/plain"
+            and response.content.strip() == b"Conflict"
+        ) or (response.status_code == 200 and response.text.strip() == "Fails."):
             raise torrent_identity.Rejected("下载器拒绝任务")
+        response.raise_for_status()
 
     def ensure_tracker(self, hash_id):
         current = (

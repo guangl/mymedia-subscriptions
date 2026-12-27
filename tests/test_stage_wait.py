@@ -145,6 +145,100 @@ def test_each_waiting_poll_rechecks_the_task_and_mapping(box):
     assert not box.control and len(box.adds) == 1
 
 
+@pytest.mark.parametrize("kind", ["movie", "series", "av", "anime"])
+def test_old_download_can_rejoin_one_complete_receipt_after_qb_restart(
+    box, kind, sample
+):
+    task = complete(box, kind)
+    box.sync(3600)
+    started = box.now
+    box.remote.clear()
+    box.sync(30)
+    assert box.active()[0]["state"] == "等待入库"
+    box.restart()
+    box.sync(179)
+    assert box.active()[0]["state"] == "等待入库"
+    box.sync(1)
+    [job] = box.active()
+    assert job["state"] == "异常" and job["_stageWaitSince"] == started
+    events = box.worker.state["events"].copy()
+    folder = io.STAGE / box.old
+    folder.mkdir()
+    shutil.copyfile(sample, folder / (NAMES[kind] + ".mkv"))
+    box.restart()
+    box.sync(30)
+    assert box.worker.state["events"] == events
+    box.remote[box.old] = dict(task, state="checkingResumeData", progress=0)
+    box.sync(30)
+    assert not box.worker.state["history"]
+    box.restart()
+    box.remote[box.old] = task
+    box.sync(30)
+    job = box.worker.state["jobs"][box.old]
+    assert job["state"] == "完成" and "_missingReceipt" not in job
+    assert box.worker.state["history"]["k"]["1"]["path"] == job["path"]
+    assert not box.control and not box.searches and len(box.adds) == 1
+
+
+@pytest.mark.parametrize(
+    "fault", ["hash", "path", "duplicate", "tag", "progress", "state"]
+)
+def test_conflicting_returned_receipt_needs_manual_review(box, fault, sample):
+    task = complete(box)
+    box.sync(3600)
+    box.remote.clear()
+    box.sync(1)
+    box.sync(181)
+    folder = io.STAGE / box.old
+    folder.mkdir()
+    shutil.copyfile(sample, folder / (NAMES["movie"] + ".mkv"))
+    row = box.remote[box.old] = task.copy()
+    if fault == "hash":
+        row["hash"] = "f" * 40
+    elif fault == "path":
+        row["save_path"] = "/other"
+    elif fault == "duplicate":
+        box.remote["other"] = task.copy()
+    elif fault == "tag":
+        row["tags"] = "foreign"
+    elif fault == "progress":
+        row["progress"] = True
+    else:
+        row.update(state="stalledDL", progress=0.2)
+    box.restart()
+    box.sync(1)
+    box.remote = {box.old: task}
+    box.restart()
+    box.sync(30)
+    [job] = box.active()
+    assert job["state"] == "异常" and "_missingReceipt" not in job
+    assert not box.worker.state["history"] and not box.control and len(box.adds) == 1
+
+
+@pytest.mark.parametrize("action", ["stop", "deleteTask", "skip", "disable"])
+def test_restored_receipt_cannot_override_a_user_decision(box, action, sample):
+    task = complete(box)
+    box.sync(3600)
+    box.remote.clear()
+    box.sync(30)
+    if action in ("stop", "deleteTask"):
+        management.control_task(box.worker, action, box.old, io.QB)
+    elif action == "skip":
+        box.worker.state["shows"]["k"]["skip"] = [1]
+    else:
+        box.worker.state["shows"]["k"]["enabled"] = False
+    box.worker.save()
+    folder = io.STAGE / box.old
+    folder.mkdir()
+    shutil.copyfile(sample, folder / (NAMES["movie"] + ".mkv"))
+    box.restart()
+    box.remote[box.old] = task
+    box.sync(30)
+    assert not box.worker.state["history"] and not box.control and len(box.adds) == 1
+    if action == "deleteTask":
+        assert box.worker.state["jobs"][box.old]["state"] == "取消"
+
+
 def test_retry_after_corrected_mapping_starts_a_new_mirror_window(box, sample):
     task = complete(box)
     box.sync()

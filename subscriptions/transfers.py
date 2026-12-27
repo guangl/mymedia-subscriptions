@@ -11,6 +11,7 @@ DOWNLOADING = frozenset(
     ("downloading", "stalledDL", "forcedDL", "metaDL", "forcedMetaDL")
 )
 COMPLETED = {"uploading", "stalledUP", "pausedUP", "stoppedUP", "forcedUP", "queuedUP"}
+RECHECKING = {"checkingResumeData", "checkingUP", "checkingDL"}
 
 
 def tags(task):
@@ -68,6 +69,38 @@ def verify(job, task, stage):
         raise ValueError("下载任务标识不符")
 
 
+def waiting_for_receipt(engine, job, task, stage):
+    """Rejoin only an already complete download after qB rebuilds its task list."""
+    digest = torrent_identity.digest(job.get("hash"))
+    path = stage + "/" + job["tag"]
+    now = time.time()
+    lost = job.get("_missingReceipt")
+    if (
+        not digest
+        or type(job.get("progress")) not in (int, float)
+        or job["progress"] != 1
+        or (lost and (lost["hash"] != digest or lost["path"] != path))
+        or (task is None and digest in engine.downloads)
+    ):
+        raise ValueError("无法核实下载任务")
+    # Tasks.get already verified uniqueness, tag, hash and save path. Never
+    # reinterpret a conflicting download as a new transfer or a stall.
+    if task and task["state"] not in RECHECKING:
+        if (
+            task["state"] not in COMPLETED
+            or type(task["progress"]) not in (int, float)
+            or task["progress"] != 1
+        ):
+            raise ValueError("无法核实下载任务")
+        job.pop("_missingReceipt")
+        return False
+    if lost is None:
+        job["_missingReceipt"] = dict(since=now, hash=digest, path=path)
+    elif job["state"] != "异常" and not 0 <= now - lost["since"] < 180:
+        engine.failed(job, ValueError("下载器暂未返回已完成任务，等待原回执"))
+    return True
+
+
 def identity(job):
     return (
         torrent_identity.digest(job.get("hash"))
@@ -92,6 +125,27 @@ def taken(engine, digest, *, except_tag=None):
     )
 
 
+def retained_discs(state, key, *, replacing=None):
+    """Skip completed and reserved discs even after qB removes a task."""
+    discs = video.consumed_discs(state["history"].get(key, {}))
+    for job in state["jobs"].values():
+        if job["key"] != key:
+            continue
+        for item in (job, job.get("_swap", {}).get("next", {})):
+            if not item.get("_disc"):
+                continue
+            # A stalled transfer may use the same ISO on a different swarm.
+            # Once fully downloaded, only local processing may reuse that ISO.
+            if (
+                item["state"] == "完成"
+                or item.get("progress") == 1
+                or item.get("_unusable")
+                or (item["state"] != "取消" and item["n"] != replacing)
+            ) and (disc := video.disc_key(item.get("_file"))):
+                discs.add(disc)
+    return discs
+
+
 def new_job(key, show, release):
     tag = "af-" + uuid4().hex
     job = dict(**release, key=key, tag=tag, state="提交中", at=time.time(), progress=0)
@@ -106,6 +160,14 @@ def reserve(engine, key, show, number, release, have):
     ):
         return None
     jobs = engine.state["jobs"]
+    if release.get("_disc"):
+        disc = video.disc_key(release.get("_file"))
+        if (
+            not disc
+            or str(number) in engine.state["history"].get(key, {})
+            or disc in retained_discs(engine.state, key)
+        ):
+            return None
     candidate = torrent_identity.magnet(release["url"])
     if taken(engine, candidate) or any(
         j["url"] == release["url"] and j["state"] not in ("完成", "取消")

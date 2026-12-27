@@ -1,11 +1,18 @@
 """Episode availability is distinct from a confirmed final episode count."""
 
 import re
+from collections import Counter
 from datetime import UTC, date, datetime, timedelta, timezone
+from threading import Lock
+from time import monotonic
+from unicodedata import normalize
 
+from ...localization import converter
 from .request import get
 
 _CHINA = timezone(timedelta(hours=8))
+_recent: dict[tuple[str, int], tuple[float, dict[int, str]]] = {}
+_lock = Lock()
 
 
 def check_season(season: int):
@@ -25,28 +32,100 @@ def _aired(row: dict, now: datetime) -> bool:
         return False
 
 
-def _episodes(rows, season, closed, expected, now, series_id=None):
-    numbers, aired, finales = set(), set(), set()
+def _seasons(items, field):
+    seasons = {}
+    identifiers = set()
+    for item in items:
+        n, uid = item[field], item.get("id")
+        if type(n) is not int or n in seasons:
+            raise ValueError("季号无效或重复")
+        if uid is not None:
+            if type(uid) is not int or uid <= 0 or uid in identifiers:
+                raise ValueError("季编号无效或重复")
+            identifiers.add(uid)
+        seasons[n] = item
+    return seasons
+
+
+def _episode_number(row, season, series_id, tmdb):
+    if tmdb:
+        if row.get("episode_type") not in (
+            None,
+            "standard",
+            "finale",
+            "mid_season",
+            "premiere",
+            "regular",
+        ):
+            return None
+        part, n = row.get("season_number"), row.get("episode_number")
+    else:
+        if row.get("type") != "regular":
+            return None
+        href = row.get("_links", {}).get("show", {}).get("href")
+        if href is not None and href != f"https://api.tvmaze.com/shows/{series_id}":
+            return None
+        part, n = row.get("season"), row.get("number")
+    owner = row.get("show_id", series_id)
+    if (
+        type(owner) is not int
+        or owner != series_id
+        or type(part) is not int
+        or part != season
+    ):
+        return None
+    return n if type(n) is int and 1 <= n <= 5000 else None
+
+
+def _title_key(name):
+    if not isinstance(name, str) or len(name) > 300 or not name.isprintable():
+        return ""
+    text = converter.convert(normalize("NFKC", name)).casefold()
+    key = "".join(c for c in text if c.isalnum())
+    if re.fullmatch(
+        r"(?:(?:episode|ep|e)?\d+|第?[零一二三四五六七八九十百千\d]+[集话]|tba|tbd)",
+        key,
+    ):
+        return ""
+    return key
+
+
+def _episode_id(row, series_id, tmdb):
+    uid = row.get("id")
+    if type(uid) is not int or uid <= 0:
+        return None
+    if tmdb:
+        return uid if row.get("show_id") == series_id else None
+    links = row.get("_links", {})
+    if links.get("show", {}).get("href") != f"https://api.tvmaze.com/shows/{series_id}":
+        return None
+    own_url = links.get("self", {}).get("href")
+    if own_url and own_url != f"https://api.tvmaze.com/episodes/{uid}":
+        return None
+    return uid
+
+
+def _episodes(rows, season, closed, expected, now, series_id, *, tmdb=False):
+    numbers, ids, keys = Counter(), Counter(), Counter()
+    aired, finales, titles = set(), set(), {}
     for row in rows:
-        if series_id is not None:
-            if (
-                row.get("show_id", series_id) != series_id
-                or row.get("season_number") != season
-                or row.get("episode_type") == "special"
-            ):
-                continue
-            n = row.get("episode_number")
-        else:
-            if row.get("season") != season or row.get("type") != "regular":
-                continue
-            n = row.get("number")
-        if type(n) is not int or not 1 <= n <= 5000:
+        n = _episode_number(row, season, series_id, tmdb)
+        if n is None:
             continue
-        numbers.add(n)
+        numbers[n] += 1
         if _aired(row, now):
             aired.add(n)
         if row.get("episode_type") == "finale":
             finales.add(n)
+        # Disc titles must identify just one episode, even before filtering out
+        # unaired rows. Do not let a duplicate overwrite an earlier identity.
+        uid = _episode_id(row, series_id, tmdb)
+        if uid:
+            ids[uid] += 1
+        if key := _title_key(row.get("name")):
+            keys[key] += 1
+            if uid:
+                titles[n] = uid, key, row["name"].strip()
     last = max(numbers, default=0)
     # Today's last listed episode is not evidence that the season has ended.
     complete = (
@@ -54,21 +133,30 @@ def _episodes(rows, season, closed, expected, now, series_id=None):
         and last == len(numbers)
         and (not expected or expected == last)
     )
-    return (last if complete else 0, sorted(aired))
+    names = {
+        n: name
+        for n, (uid, key, name) in sorted(titles.items())
+        if n in aired and numbers[n] == ids[uid] == keys[key] == 1
+    }
+    return (last if complete else 0, sorted(aired), names)
 
 
 def _tmdb(series_id, season, now):
     path = f"season/{season}"
     show = get("tmdb", f"/tv/{series_id}", append_to_response=path)
-    if show["id"] != series_id:
+    if type(show["id"]) is not int or show["id"] != series_id:
         raise ValueError("TMDB 剧集编号不匹配")
-    seasons = {s["season_number"]: s for s in show["seasons"]}
+    seasons = _seasons(show["seasons"], "season_number")
     if season not in seasons:
-        return 0, []
+        return 0, [], {}
     # Some responses omit the appended object, request just that season then.
     detail = show.get(path) or get("tmdb", f"/tv/{series_id}/{path}")
-    if detail["season_number"] != season:
+    if type(detail["season_number"]) is not int or detail["season_number"] != season:
         raise ValueError("TMDB 季号不匹配")
+    if "id" in seasons[season] and (
+        type(detail.get("id")) is not int or detail["id"] != seasons[season]["id"]
+    ):
+        raise ValueError("TMDB 季编号不匹配")
     closed = show.get("status") in {"Ended", "Canceled"} or any(
         n > season and _aired(item, now) for n, item in seasons.items()
     )
@@ -79,16 +167,17 @@ def _tmdb(series_id, season, now):
         seasons[season].get("episode_count"),
         now,
         series_id,
+        tmdb=True,
     )
 
 
 def _tvmaze(series_id, season, now):
     show = get("tvmaze", f"/shows/{series_id}", embed="seasons")
-    if show["id"] != series_id:
+    if type(show["id"]) is not int or show["id"] != series_id:
         raise ValueError("TVmaze 剧集编号不匹配")
-    seasons = {s["number"]: s for s in show["_embedded"]["seasons"]}
+    seasons = _seasons(show["_embedded"]["seasons"], "number")
     if season not in seasons:
-        return 0, []
+        return 0, [], {}
     item = seasons[season]
     season_id = item["id"]
     if type(season_id) is not int or season_id <= 0:
@@ -105,10 +194,10 @@ def _tvmaze(series_id, season, now):
             for n, s in seasons.items()
         )
     )
-    return _episodes(episodes, season, closed, ordered, now)
+    return _episodes(episodes, season, closed, ordered, now, series_id)
 
 
-def season_info(ref: str, season: int) -> tuple[int, list[int]]:
+def _load(ref, season):
     check_season(season)
     match = isinstance(ref, str) and re.fullmatch(
         "(tmdb|tvmaze):([1-9][0-9]{0,11})", ref
@@ -116,7 +205,31 @@ def season_info(ref: str, season: int) -> tuple[int, list[int]]:
     if not match:
         raise ValueError("无效的剧集编号")
     provider = _tmdb if match[1] == "tmdb" else _tvmaze
+    key = ref, season
+    with _lock:
+        _recent.pop(key, None)
     try:
-        return provider(int(match[2]), season, datetime.now(UTC))
+        total, aired, names = provider(int(match[2]), season, datetime.now(UTC))
     except (AttributeError, KeyError, IndexError, TypeError):
         raise ValueError("剧集播出资料格式无效，请稍后再试") from None
+    with _lock:
+        _recent[key] = monotonic() + 300, names
+        if len(_recent) > 32:
+            del _recent[next(iter(_recent))]
+    return total, aired, names
+
+
+def season_info(ref: str, season: int) -> tuple[int, list[int]]:
+    total, aired, _ = _load(ref, season)
+    return total, aired
+
+
+def episode_names(ref: str, season: int) -> dict[int, str]:
+    """Reuse a recent season check. Always return a private copy of the map."""
+    check_season(season)
+    if isinstance(ref, str):
+        with _lock:
+            row = _recent.get((ref, season))
+        if row and row[0] > monotonic():
+            return row[1].copy()
+    return _load(ref, season)[2].copy()

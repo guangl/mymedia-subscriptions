@@ -111,7 +111,7 @@ def private_pair(stage, code, videos, files):
     return main, extra, captions
 
 
-def _inspect(source, probe, *, require_audio):
+def inspect_media(source, probe, *, require_audio):
     original = publication.regular(source)
     try:
         result = probe(source, require_audio=require_audio)
@@ -152,10 +152,10 @@ def _inspect_pair(main, extra, probe):
     ):
         raise ValueError("需人工确认多文件或空任务")
     detailed = partial(probe, with_duration=True)
-    _, (_, seconds) = _inspect(extra, detailed, require_audio=False)
+    _, (_, seconds) = inspect_media(extra, detailed, require_audio=False)
     if not 0 < seconds <= 30:
         raise ValueError("需人工确认多文件或空任务")
-    _, (height, duration) = _inspect(main, detailed, require_audio=True)
+    _, (height, duration) = inspect_media(main, detailed, require_audio=True)
     if duration < 40 * 60:
         raise ValueError("需人工确认多文件或空任务")
     publication.verify(extra, clip)
@@ -197,7 +197,7 @@ def _revision(show, job, previous, current, dest, height, probe):
         prior.st_mtime_ns,
     ] or previous.get("path", str(dest)) != str(dest):
         raise ValueError("保留已有文件，版本或质量冲突")
-    _, old_height = _inspect(dest, probe, require_audio=False)
+    _, old_height = inspect_media(dest, probe, require_audio=False)
     if height < old_height:
         raise ValueError("保留已有文件，版本或质量冲突")
     return publication.Revision(dest, prior, dest.with_name("." + job["tag"] + ".bak"))
@@ -212,7 +212,7 @@ def publish(show, job, previous, src, files, dest, probe, directory, *, extra=No
         if extra is not None:
             original, height = _inspect_pair(src, extra, probe)
         else:
-            original, height = _inspect(src, probe, require_audio=not anime)
+            original, height = inspect_media(src, probe, require_audio=not anime)
         if anime and show.automatic and height < 1080:
             raise ValueError("实测视频分辨率不足，已阻止入库")
         current = (
