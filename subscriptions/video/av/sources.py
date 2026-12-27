@@ -2,7 +2,9 @@
 
 import os
 import re
+from array import array
 from contextlib import closing
+from html.parser import HTMLParser
 from time import monotonic
 from urllib.parse import urlencode
 
@@ -14,6 +16,7 @@ from .pages import Page
 
 _DB = "https://javdb.com"
 _BUS = "https://www.javbus.com"
+_JAVDATABASE = "https://www.javdatabase.com"
 _CSV = "https://torrents-csv.com"
 _DEFAULT = "javdb-javbus"
 _LABELS = {_DEFAULT: "JavDB / JavBus", "torrents-csv": "Torrents.csv"}
@@ -28,11 +31,18 @@ _transport = httpx.HTTPTransport(
 _retry_at: dict[str, float] = {}
 _DB_DETAIL = re.compile(r"(?:https://javdb\.com)?(/v/[a-zA-Z0-9_-]{1,64})/?(?:[?#].*)?")
 _BUS_DETAIL = re.compile(r"(?:https://www\.javbus\.com)?/([a-zA-Z0-9_-]{1,64})/?")
-_BLOCKED = re.compile(
+_DB_ACTORS = re.compile(
+    r"/(?:search\?q=[^&?#]+&f=actor&locale=zh|actors/[A-Za-z0-9_-]{1,64}\?(?:page=[23]&)?locale=zh)"
+)
+_GATE = re.compile(
     r"<title>\s*(?:Just a moment|Sign in|Log ?in|登录|登入|Rate limit)|"
-    r"Too many requests|人机验证|人機驗證|验证码|驗證碼|请求过于频繁|請求過於頻繁|"
+    r"Too many requests|人机验证|人機驗證|请求过于频繁|請求過於頻繁|"
     r"/cdn-cgi/challenge-platform/|请先登录|請先登入|"
-    r"""id=['"]challenge-form|_cf_chl_opt|cf-turnstile|g-recaptcha|h-captcha|"""
+    r"""id=['"]challenge-form|_cf_chl_opt|cf-turnstile|g-recaptcha|h-captcha""",
+    re.I,
+)
+_BLOCKED = re.compile(
+    _GATE.pattern + r"|验证码|驗證碼|"
     r"""<input\b[^>]{0,400}\btype\s*=\s*['"]?password\b""",
     re.I,
 )
@@ -40,6 +50,56 @@ _BLOCKED = re.compile(
 
 class Unavailable(Exception):
     pass
+
+
+class _InactiveAuth(HTMLParser):
+    """Drop only complete, dormant login controls from public actor pages."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.html = html
+        self.lines = array("I", [0])
+        self.lines.extend(m.end() for m in re.finditer("\n", html))
+        self.stack = []
+        self.parts = []
+        self.last = 0
+        self.feed(html)
+        self.close()
+        self.parts.append(html[self.last :])
+
+    def _offset(self):
+        line, column = self.getpos()
+        return self.lines[line - 1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in {"div", "section", "form", "dialog"}:
+            return
+        if len(self.stack) >= 128:
+            raise Unavailable
+        attrs = dict(attrs)
+        classes = set((attrs.get("class") or "").split())
+        modal = self.stack[-1][1] if self.stack else None
+        visible = (
+            bool(classes & {"is-active", "show", "is-visible"})
+            or attrs.get("aria-hidden") == "false"
+            or "open" in attrs
+            or bool(attrs.get("style"))
+        )
+        if "modal" in classes:
+            modal = not visible
+        start = None
+        if classes & {"auth-body", "auth-view"} and modal is not False and not visible:
+            if modal or "is-hidden" in classes:
+                start = self._offset()
+        self.stack.append((tag, modal, start))
+
+    def handle_endtag(self, tag):
+        if not self.stack or self.stack[-1][0] != tag:
+            return
+        _, _, start = self.stack.pop()
+        if start is not None and not any(s is not None for _, _, s in self.stack):
+            self.parts.append(self.html[self.last : start])
+            self.last = self.html.index(">", self._offset()) + 1
 
 
 def _source():
@@ -64,7 +124,7 @@ def _redact_trace(event, info):
 def _fetch(origin, path, deadline, referer=None):
     # Only locally constructed paths, including the opaque ID from _DB_DETAIL.
     if (
-        origin not in (_DB, _BUS, _CSV)
+        origin not in (_DB, _BUS, _JAVDATABASE, _CSV)
         or not path.startswith("/")
         or path.startswith("//")
         or "\\" in path
@@ -115,11 +175,13 @@ def _fetch(origin, path, deadline, referer=None):
 
 
 def read_html(origin, path, deadline, referer=None):
-    if origin not in (_DB, _BUS):
+    if origin not in (_DB, _BUS, _JAVDATABASE):
         raise Unavailable
     html = _fetch(origin, path, deadline, referer)
     if html is None:
         return None
+    if origin == _DB and _DB_ACTORS.fullmatch(path) and not _GATE.search(html):
+        html = "".join(_InactiveAuth(html).parts)
     if _BLOCKED.search(html):
         _retry_at[origin] = monotonic() + 60
         raise Unavailable

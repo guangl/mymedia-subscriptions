@@ -2,11 +2,13 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
 import unicodedata
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from urllib.parse import urlsplit
 
 import httpx
@@ -16,8 +18,9 @@ from .model import VIDEO
 from .video import delivery, library, trackers
 from .video.model import Video
 
-ROOT = Path(os.getenv("LIBRARY", "library")).resolve()
-STAGE = Path(os.getenv("STAGE", "downloads")).resolve()
+# Preserve the configured path so guard() can detect links even at startup.
+ROOT = Path(os.getenv("LIBRARY", "library")).absolute()
+STAGE = Path(os.getenv("STAGE", "downloads")).absolute()
 REMOTE = os.getenv("QB_STAGE", "/downloads/media-subscriptions").rstrip("/")
 MARKER = ".media-subscriptions-root"
 UA = {"User-Agent": "MediaSubscriptions/0.1 (personal anime calendar)"}
@@ -42,14 +45,25 @@ def fetch(url, **kw):
     return bytes(data)
 
 
+def _mounted(path):
+    try:
+        return (
+            S_ISDIR(path.lstat().st_mode)
+            and path.resolve(strict=True) == path
+            and S_ISREG((path / MARKER).lstat().st_mode)
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
 def guard(show=None):
     if isinstance(show, Video):
         library.guard(show, ROOT, STAGE)
     if ROOT in STAGE.parents or STAGE in ROOT.parents or STAGE == ROOT:
         raise ValueError("下载目录和媒体库必须相互独立")
-    for path in [ROOT, STAGE]:
-        if not (path / MARKER).is_file():
-            raise ValueError(f"{path} 挂载标记缺失")
+    for name, path in (("LIBRARY", ROOT), ("STAGE", STAGE)):
+        if not _mounted(path):
+            raise ValueError(f"{name} 挂载标记缺失或目录无效")
         if shutil.disk_usage(path).free < int(os.getenv("MIN_GIB", "5")) * 2**30:
             raise ValueError("磁盘空间不足")
 
@@ -69,7 +83,7 @@ def directory(show):
     return folder
 
 
-def probe(path, *, require_audio=False):
+def probe(path, *, require_audio=False, with_duration=False):
     out = subprocess.run(
         [
             "ffprobe",
@@ -107,32 +121,53 @@ def probe(path, *, require_audio=False):
         for stream in streams
     ):
         raise delivery.UnusableRelease("缺少音频轨，已阻止入库")
-    return videos[0]["height"]
+    height = videos[0]["height"]
+    return (height, duration) if with_duration else height
+
+
+class PendingStage(ValueError):
+    """The downloader may be done before the local mirror publishes its folder."""
+
+
+def _stage_directory(tag):
+    stage = STAGE / tag
+    if stage.name != tag or stage.parent != STAGE:
+        raise ValueError("下载目录映射错误")
+    try:
+        info = stage.lstat()
+    except FileNotFoundError:
+        # Only a missing final component can mean an atomic handoff is pending.
+        # Recheck the mounts in case one disappeared after guard().
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", tag) or not all(
+            _mounted(root) for root in (ROOT, STAGE)
+        ):
+            raise ValueError("下载目录映射错误") from None
+        raise PendingStage("下载目录尚未同步") from None
+    if not S_ISDIR(info.st_mode) or stage.resolve(strict=True) != stage:
+        raise ValueError("下载目录映射错误")
+    return stage
 
 
 def install(s, j, previous):
     guard(s)
     folder = directory(s)
     n = j["n"]
-    stage = STAGE / j["tag"]
-    if (
-        stage.name != j["tag"]
-        or stage.parent != STAGE
-        or stage.resolve() != stage
-        or not stage.is_dir()
-    ):
-        raise ValueError("下载目录映射错误")
+    stage = _stage_directory(j["tag"])
     files = [p for p in stage.rglob("*") if p.is_file() and p.resolve() == p]
     if isinstance(s, Video) and s.kind in ("movie", "series"):
         files = delivery.release_files(stage, files)
     videos = [p for p in files if p.suffix.lower() in VIDEO]
-    if len(videos) != 1:
+    extra = None
+    if s.kind == "av" and len(videos) == 2:
+        src, extra, files = delivery.private_pair(stage, s.title, videos, files)
+    elif len(videos) == 1:
+        src = videos[0]
+    else:
         raise ValueError("需人工确认多文件或空任务")
-    src = videos[0]
     video = isinstance(s, Video)
     dest = folder / (s.target(n) + src.suffix.lower())
     delivered, backup = delivery.publish(
-        s, j, previous, src, files, dest, probe, directory
+        s, j, previous, src, files, dest, probe, directory, extra=extra
     )
     return dict(
         score=j["score"],

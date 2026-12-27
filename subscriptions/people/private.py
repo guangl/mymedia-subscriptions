@@ -25,10 +25,12 @@ _VOID = set(
     "area base br col embed hr img input link meta param source track wbr".split()
 )
 _UNRELATED = set(
-    "related related-videos recommendation recommendations recommended suggestions".split()
+    "related related-videos recommendation recommendations recommended suggestions "
+    "comments comments-area comment-list comment-respond".split()
 )
 _FEMALE = {"actor-female", "icon-female", "fa-venus", "female"}
 _MALE = {"actor-male", "icon-male", "fa-mars", "male"}
+_MALE_LABELS = {"男優", "男优", "男性", "男", "♂"}
 
 
 def _guard(kind, role):
@@ -51,6 +53,26 @@ class _Actor:
     title: str | None
     classes: set = field(default_factory=set)
     parts: list[str] = field(default_factory=list)
+    names: list[list[str]] = field(default_factory=list)
+
+
+@dataclass
+class _Box:
+    depth: int
+    actors: list[_Actor] = field(default_factory=list)
+    classes: set = field(default_factory=set)
+
+
+@dataclass
+class _Scope:
+    tag: str = ""
+    skip: bool = False
+    movies: bool = False
+    actors: bool = False
+    directory: bool = False
+    box: _Box | None = None
+    actor: _Actor | None = None
+    strong: list[str] | None = None
 
 
 class _Profiles(HTMLParser):
@@ -59,35 +81,64 @@ class _Profiles(HTMLParser):
     def __init__(self, html, site):
         super().__init__()
         self.site = site
-        self.stack = []
-        self.actor = None
+        self.stack = [_Scope()]
         self.names = {}
+        self._compact = {}
+        self._directory = False
         self.identities = set()
         self.next_links = set()
         self.empty = False
         self.cards = set()
         self.feed(html)
         self.close()
+        if not self._directory:
+            self.names = self._compact
 
     def handle_starttag(self, tag, attrs):
         if len(self.stack) >= 128:
             raise sources.Unavailable
         attrs = dict(attrs)
-        classes = set((attrs.get("class") or "").split())
-        classes.add(attrs.get("id"))
-        skip = bool(
-            self.stack
-            and self.stack[-1][1]
+        css = set((attrs.get("class") or "").split())
+        classes = css | {attrs.get("id")}
+        parent = self.stack[-1]
+        node = _Scope(tag)
+        aria_hidden = (attrs.get("aria-hidden") or "").strip().casefold() == "true"
+        node.skip = bool(
+            parent.skip
             or tag in {"script", "style", "template", "aside", "footer", "noscript"}
             or classes & _UNRELATED
+            or classes & {"auth-body", "auth-view", "modal", "is-hidden"}
+            or "hidden" in attrs
+            or aria_hidden
         )
-        in_list = ("movie-list" if self.site == "javdb" else "waterfall") in classes
-        if self.stack:
-            in_list |= self.stack[-1][2]
         if tag not in _VOID:
-            self.stack.append((tag, skip, in_list))
-        if skip:
+            self.stack.append(node)
+        if node.skip:
+            # Decorative icons often hide their glyph from screen readers.
+            # Preserve gender evidence, never hidden links or display names.
+            if aria_hidden and not parent.skip and tag in {"i", "span"}:
+                icons = css & (_MALE | _FEMALE)
+                if parent.actor:
+                    parent.actor.classes.update(icons)
+                if parent.box:
+                    parent.box.classes.update(icons)
             return
+        node.movies = (
+            parent.movies
+            or ("movie-list" if self.site == "javdb" else "waterfall") in classes
+        )
+        node.directory = self.site == "javdb" and "actors" in css
+        node.actors = parent.actors or node.directory
+        self._directory |= node.directory
+        node.box = parent.box
+        if parent.directory and {"box", "actor-box"} <= css:
+            if node.box is not None:
+                raise sources.Unavailable
+            node.box = _Box(len(self.stack))
+        if node.box is not None:
+            node.box.classes.update(classes)
+            if attrs.get("title") in _MALE_LABELS:
+                node.box.classes.add("male")
         href = attrs.get("href") or ""
         rel = (attrs.get("rel") or "").split()
         if tag == "link" and "canonical" in rel:
@@ -102,41 +153,74 @@ class _Profiles(HTMLParser):
             self.next_links.add(href)
         if classes & {"empty-message", "alert-warning"}:
             self.empty = True
+        node.actor, node.strong = parent.actor, parent.strong
         if tag == "a":
-            if in_list and ("box" if self.site == "javdb" else "movie-box") in classes:
+            if (
+                node.movies
+                and ("box" if self.site == "javdb" else "movie-box") in classes
+            ):
                 self.cards.add(href)
             path = href.removeprefix(_ORIGIN[self.site])
             match = re.fullmatch(
                 _PREFIX[self.site] + rf"({_ID})/?(?:\?locale=zh)?", path
             )
-            self.actor = _Actor(match[1], attrs.get("title")) if match else None
-        if self.actor:
-            self.actor.classes.update(classes)
-            if tag == "img" and not self.actor.title:
-                self.actor.title = attrs.get("title") or attrs.get("alt")
+            node.actor = _Actor(match[1], attrs.get("title")) if match else None
+            node.strong = None
+            if node.actor and node.box:
+                node.box.actors.append(node.actor)
+        if node.actor:
+            node.actor.classes.update(classes)
+            if tag == "img" and not node.actor.title:
+                node.actor.title = attrs.get("title") or attrs.get("alt")
+            if tag == "strong" and node.box:
+                name = []
+                node.actor.names.append(name)
+                if parent.tag == "a" and len(self.stack) == node.box.depth + 2:
+                    node.strong = name
 
     def handle_data(self, data):
-        if self.actor and self.stack and not self.stack[-1][1]:
-            self.actor.parts.append(data)
+        node = self.stack[-1]
+        if node.box and data.strip() in _MALE_LABELS:
+            node.box.classes.add("male")
+        if node.actor:
+            node.actor.parts.append(data)
+            if node.strong is not None:
+                node.strong.append(data)
 
     def handle_endtag(self, tag):
-        for i in range(len(self.stack) - 1, -1, -1):
-            if self.stack[i][0] == tag:
+        for i in range(len(self.stack) - 1, 0, -1):
+            node = self.stack[i]
+            if node.tag == tag:
                 del self.stack[i:]
-                break
-        if tag != "a" or not self.actor:
+                if node.box and node.box is not self.stack[-1].box:
+                    self._box(node.box)
+                elif tag == "a" and node.actor and not node.actors:
+                    actor = node.actor
+                    name = _name("".join(actor.parts)) or _name(actor.title)
+                    if actor.classes & _MALE:
+                        self._record(self._compact, actor.identifier, "")
+                    elif actor.classes & _FEMALE or (
+                        self.site == "javbus" and "avatar-box" in actor.classes
+                    ):
+                        self._record(self._compact, actor.identifier, name)
+                return
+
+    def _box(self, box):
+        # A directory card identifies a performer even if no gender icon is
+        # shown. Only return the exact linked name, never infer a gender.
+        keys = {actor.identifier for actor in box.actors}
+        names = {_name("".join(parts)) for actor in box.actors for parts in actor.names}
+        valid = len(keys) == len(names) == 1 and not box.classes & _MALE
+        name = next(iter(names)) if valid else ""
+        for key in keys:
+            self._record(self.names, key, name)
+
+    @staticmethod
+    def _record(rows, key, name):
+        if key not in rows and len(rows) >= 100:
             return
-        actor, self.actor = self.actor, None
-        if actor.classes & _MALE or not (
-            actor.classes & _FEMALE
-            or self.site == "javbus"
-            and "avatar-box" in actor.classes
-        ):
-            return
-        name = _name("".join(actor.parts)) or _name(actor.title)
-        if name and len(self.names) < 100:
-            if self.names.setdefault(actor.identifier, name) != name:
-                self.names[actor.identifier] = ""
+        if rows.setdefault(key, name) != name:
+            rows[key] = ""
 
 
 def _read(site, path, deadline):
@@ -166,7 +250,7 @@ def search(kind, role, q):
         rows = [
             dict(ref=site + ":" + key, name=name, hint="")
             for key, name in page.names.items()
-            if name and query.casefold() in name.casefold()
+            if name and query.casefold() == name.casefold()
         ]
         if rows:
             return rows[:30]

@@ -197,7 +197,12 @@ def control_task(engine, action, tag, downloader):
             elif action == "startTask":
                 job.pop("_manual", None)
             elif action == "retry":
-                for flag in ("_deliveryRetries", "_unusable", "_downloadFailed"):
+                for flag in (
+                    "_deliveryRetries",
+                    "_unusable",
+                    "_downloadFailed",
+                    "_stageWaitSince",
+                ):
                     job.pop(flag, None)
                 job.update(state="等待下载器", error="")
             elif action == "deleteTask":

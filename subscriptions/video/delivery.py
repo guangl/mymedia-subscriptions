@@ -4,13 +4,24 @@ import errno
 import json
 import re
 import subprocess
+from functools import partial
+from unicodedata import normalize
 
 from ..model import SUB, VIDEO, inventory
-from . import library, matching, publication
+from . import av, library, matching, publication
 
 _SAMPLE_TAG = re.compile(r"[ ._-]sample(?=$|-[a-z0-9]+$)", re.I)
 _SAMPLE_CAPTION = re.compile(r"(?:^|[ ._-])sample(?:$|[ ._-])", re.I)
 _AVERROR_INVALIDDATA = -int.from_bytes(b"INDA", "little")
+_AMBIGUOUS_EXTRA = re.compile(
+    r"^[\d ._-]+$|(?:^|[ ._-])(?:[ab]|\d{1,3}|cd|dvd|dis[ck]|part|pt|vol)(?:$|[ ._-])|"
+    r"(?<![a-z0-9])(?:[a-z]{2,8}[ ._-]*\d{3,6}[ab]|[248]k|[0-9]{3,4}[pi]|[0-9]{3,4}x[0-9]{3,4}|"
+    r"[uf]?hd|full[ ._-]?hd|hdr(?:10)?|sd|remux|blu[ ._-]?ray(?:rip)?|(?:bd|dvd|web)[ ._-]?(?:rip|dl)|"
+    r"[hx][ ._-]?26[45]|hevc|avc|v(?:er(?:sion)?)?[ ._-]*\d+|"
+    r"(?:part|pt|vol|dis[ck]|cd|dvd)[ ._-]*(?:[ivx]+|one|two|three))(?![a-z0-9])|"
+    r"高清|画质|畫質|版本|分段|[上下前后後](?:部|篇|半)|第\s*[0-9一二三四五六七八九十]+\s*部",
+    re.I,
+)
 
 
 class RetryableError(ValueError):
@@ -67,10 +78,43 @@ def release_files(stage, files):
     ]
 
 
-def _inspect(source, probe, *, anime):
+def private_pair(stage, code, videos, files):
+    """Allow one unnumbered clip only alongside an independently identified feature."""
+    main, extra = videos
+    if not av.matches(main.stem, code):
+        main, extra = extra, main
+    clip = normalize("NFKC", extra.stem)
+    if (
+        main.parent.parent != stage
+        or main.parent != extra.parent
+        or main.suffix.lower() != ".mp4"
+        or extra.suffix.lower() != ".mp4"
+        or not av.matches(main.parent.name, code)
+        or not av.matches(main.stem, code)
+        or av.extract(main.stem) != code
+        or av.extract(clip) is not None
+        # extract() also returns None for conflicting numbers. Applying the
+        # candidate rules to the combined names rejects those and split sets.
+        or not av.matches(f"{code} {clip}", code)
+        or _AMBIGUOUS_EXTRA.search(clip)
+        or matching.HEIGHT.search(clip)
+    ):
+        raise ValueError("需人工确认多文件或空任务")
+    captions = [
+        p
+        for p in files
+        if p.suffix.lower() in SUB
+        and (p.parent == main.parent or p.parent == main.parent / "Subs")
+        and (p.stem == main.stem or p.stem.startswith(main.stem + "."))
+        and av.matches(p.stem, code)
+    ]
+    return main, extra, captions
+
+
+def _inspect(source, probe, *, require_audio):
     original = publication.regular(source)
     try:
-        height = probe(source, require_audio=not anime)
+        result = probe(source, require_audio=require_audio)
     except subprocess.CalledProcessError as exc:
         # Only a clear demuxer rejection identifies a bad download. A killed
         # process or inaccessible mount says nothing about the release.
@@ -80,7 +124,7 @@ def _inspect(source, probe, *, anime):
         except (ValueError, KeyError, TypeError):
             code = None
         if exc.returncode > 0 and code == _AVERROR_INVALIDDATA:
-            if anime:
+            if not require_audio:
                 raise ValueError("视频检测失败") from None
             raise UnusableRelease("视频检测失败") from None
         raise RetryableError("视频检测暂时失败") from None
@@ -95,7 +139,27 @@ def _inspect(source, probe, *, anime):
         TypeError,
     ):
         raise RetryableError("视频检测暂时失败") from None
-    return publication.verify(source, original), height
+    return publication.verify(source, original), result
+
+
+def _inspect_pair(main, extra, probe):
+    original = publication.regular(main)
+    clip = publication.regular(extra)
+    if (
+        not 0 < clip.st_size <= 4 * 1024**2
+        or original.st_size < 512 * 1024**2
+        or clip.st_size * 1000 > original.st_size
+    ):
+        raise ValueError("需人工确认多文件或空任务")
+    detailed = partial(probe, with_duration=True)
+    _, (_, seconds) = _inspect(extra, detailed, require_audio=False)
+    if not 0 < seconds <= 30:
+        raise ValueError("需人工确认多文件或空任务")
+    _, (height, duration) = _inspect(main, detailed, require_audio=True)
+    if duration < 40 * 60:
+        raise ValueError("需人工确认多文件或空任务")
+    publication.verify(extra, clip)
+    return publication.verify(main, original), height
 
 
 def _captions(show, src, files, dest):
@@ -133,19 +197,22 @@ def _revision(show, job, previous, current, dest, height, probe):
         prior.st_mtime_ns,
     ] or previous.get("path", str(dest)) != str(dest):
         raise ValueError("保留已有文件，版本或质量冲突")
-    _, old_height = _inspect(dest, probe, anime=True)
+    _, old_height = _inspect(dest, probe, require_audio=False)
     if height < old_height:
         raise ValueError("保留已有文件，版本或质量冲突")
     return publication.Revision(dest, prior, dest.with_name("." + job["tag"] + ".bak"))
 
 
-def publish(show, job, previous, src, files, dest, probe, directory):
+def publish(show, job, previous, src, files, dest, probe, directory, *, extra=None):
     n = job["n"]
     anime = show.kind == "anime"
     if not anime and matching.match(show, src.stem) != n:
         raise ValueError("视频文件与订阅不匹配，请人工确认")
     try:
-        original, height = _inspect(src, probe, anime=anime)
+        if extra is not None:
+            original, height = _inspect_pair(src, extra, probe)
+        else:
+            original, height = _inspect(src, probe, require_audio=not anime)
         if anime and show.automatic and height < 1080:
             raise ValueError("实测视频分辨率不足，已阻止入库")
         current = (

@@ -8,7 +8,7 @@ ROLES = {"movie": ("director", "actor"), "series": ("actor",), "av": ("actress",
 REFS = {
     "movie": r"(?:tmdb:|wikidata:Q)[1-9][0-9]{0,11}",
     "series": r"(?:tmdb:|tvmaze:)[1-9][0-9]{0,11}",
-    "av": r"(?:javdb|javbus):[a-zA-Z0-9_-]{1,64}",
+    "av": r"(?:(?:javdb|javbus):[a-zA-Z0-9_-]{1,64}|javdatabase:(?=[a-z0-9-]{1,64}$)[a-z0-9]+(?:-[a-z0-9]+)*)",
 }
 FIELDS = ("kind", "role", "ref", "name", "enabled", "at", "added", "error")
 
@@ -57,7 +57,7 @@ def marker(work):
     return f"{work['ref']}:{work['season']}"
 
 
-def follow(rules, who, name, baseline, now):
+def follow(rules, who, name, baseline, now, *, profile=None):
     kind, role, ref = who
     for rule in rules.values():
         if (rule["kind"], rule["role"], rule["ref"]) == who:
@@ -72,6 +72,7 @@ def follow(rules, who, name, baseline, now):
         added=0,
         error="",
         seen=sorted(baseline),
+        **({"_profile": profile} if profile else {}),
     )
 
 

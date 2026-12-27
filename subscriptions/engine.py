@@ -18,7 +18,7 @@ from . import (
     torrents,
     transfers,
 )
-from .io import QB, REMOTE, directory, fetch, guard, install
+from .io import QB, REMOTE, PendingStage, directory, fetch, guard, install
 from .model import Show, inventory, parse, select
 from .people.service import People
 from .providers import BGM, feed
@@ -27,9 +27,24 @@ from .video import service as video
 from .video.model import Video, parse_show
 from .video.state import DELIVERY_ERROR, MOUNT_ERROR, SUBMIT_ERROR
 
+STAGE_WAIT_SECONDS = 30 * 60
+
 
 def error(e):
     return str(e)[:180] if isinstance(e, ValueError) else type(e).__name__
+
+
+def _verify_stage_receipt(job, task):
+    # advance() verifies the expected hash and remote save path. A mirrored
+    # handoff also requires an unambiguous completion report on every attempt.
+    if (
+        task["state"] not in transfers.COMPLETED
+        or type(task["progress"]) not in (int, float)
+        or task["progress"] != 1
+        or job["tag"] not in transfers.tags(task)
+        or not torrent_identity.digest(task["hash"])
+    ):
+        raise ValueError("无法核实下载任务") from None
 
 
 def initial():
@@ -468,8 +483,29 @@ class Engine:
             with self.lock:
                 job["trackerChecked"] = True
             return
-        receipt = install(show, job, previous)
+        waiting = "_stageWaitSince" in job
+        if waiting:
+            _verify_stage_receipt(job, task)
+        try:
+            receipt = install(show, job, previous)
+        except PendingStage:
+            if not waiting:
+                _verify_stage_receipt(job, task)
+            with self.lock:
+                now = time.time()
+                started = job.setdefault("_stageWaitSince", now)
+                if (
+                    type(started) not in (int, float)
+                    or not 0 <= now - started < STAGE_WAIT_SECONDS
+                ):
+                    job.pop("_stageWaitSince", None)
+                    raise ValueError("下载目录同步超时，请核对暂存目录映射") from None
+                job.update(state="等待入库", speed=0)
+                if started == now:
+                    self.save()
+            return
         with self.lock:
+            job.pop("_stageWaitSince", None)
             transfers.complete(self, show, job, receipt)
             self.save()
 

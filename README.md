@@ -35,9 +35,25 @@
 ### 下载与播放验收
 
 - qBittorrent 登录兼容返回 `Ok.` 的旧版本和携带有效会话 Cookie 的 HTTP 204。普通电影、剧集可选 `VIDEO_PUBLIC_TRACKERS`，用空白分开最多 8 个公开的 UDP 或 HTTPS announce 地址。仅在提交公开裸磁链时附加，原链接不改，不发给番剧或私密任务。公开 tracker 可以看到网络地址和种子标识，请勿在共用 qB 实例设置全局追加。
-- 限于与正片同扩展名、同发行名且位于相邻 `Sample/` 的单个样片，体积最多为正片的 5% 且不超过 64 MiB，交付时才排除它和相关字幕。仍有多个正片时停止交付。视频轨、音轨、时长及文件身份检查都在写入收据前进行。
+- 电影和剧集允许附带一个样片。样片必须与正片同扩展名、同发行名，位于相邻的 `Sample/` 目录，体积最多为正片的 5% 且不超过 64 MiB。交付时排除样片及其字幕，仍有多个正片时停止交付。
+- AV 只交付一部匹配订阅番号的主片。单视频沿用原有的番号、视频轨、音轨和时长检查。若任务恰有两个视频，只有满足下表全部条件才会排除附带的极小短片。此时仅交付主片和能按主片文件名、番号确认归属的字幕，保留暂存中的原件。
+
+| AV 双视频任务 | 必须满足的条件 |
+| --- | --- |
+| 目录和格式 | 两个视频均为 MP4，位于任务目录下同一个一级子目录。子目录名和主片文件名都能独立匹配订阅番号 |
+| 主片 | 有可识别的视频轨和音轨，至少 512 MiB，时长至少 40 分钟 |
+| 附带短片 | 可探测到视频，时长大于 0 且不超过 30 秒，体积大于 0 且同时不超过 4 MiB 和主片的 0.1%。文件名不含番号、分卷、合集或其他画质版本等歧义标记 |
+
 - 订阅状态“完成”表示已交付。片屿处理后续整理、刮削、字幕、校对和播放判定。片屿网关调用 `/api/state` 时可附带 `_readiness: true`，由此取得仅供内部核对的 `_deliveries`。它只取同一任务与收据对应的设备号、inode、大小和修改时间，网关移除该字段后向客户端提供就绪进度。未配置网关、旧收据或无法核实文件时，不猜测播放状态。
 - 公共 tracker 策略见 [trackers.py](subscriptions/video/trackers.py)，交付过滤见 [delivery.py](subscriptions/video/delivery.py)，私密候选选择见 [candidates.py](subscriptions/video/av/candidates.py)，收据过滤见 [state.py](subscriptions/video/state.py)。相关测试包括[交付](tests/test_video_delivery.py)、[私密索引](tests/test_video_av_index.py)和[状态隔离](tests/test_video_readiness.py)。
+
+### qBittorrent 跨设备交付
+
+下载器与服务不共享暂存目录时，需要自行把 `QB_STAGE` 下的任务同步到 `STAGE`。先在本地临时目录写完全部文件，再将整个目录一次性改名为任务标签，让订阅服务看到完整内容。请勿提前创建空的任务目录。
+
+番剧、电影、剧集和 AV 都支持「等待入库」。qB 须报告已完成且进度为 100%，任务唯一，标签、哈希和保存位置均可核实。服务会检查挂载和标记，只有本地最终任务目录尚未出现这一种情况会等待同步。空目录、同名文件、符号链接或映射不符都需要核查。
+
+从首次确认目录尚未出现开始计时，重启后继续计时。等待期间会复核任务，不重新提交下载，也不占用视频探测的重试次数。满 30 分钟仍未同步时，任务转为「异常」。核对目录映射并完成同步后，手动重试原任务。
 
 ### 下载失败后怎样恢复
 
@@ -56,10 +72,14 @@
 
 ### 人物订阅
 
-在片屿「添加订阅」中选择电影的导演或演员、电视剧的演员，或私密库中 AV 番号的女优。先搜索姓名，通过来源编号和作品消歧，再选择已有作品单独订阅，或点「订阅新作」。首次确认会记下当前片单。后续出现的新条目会变成普通电影、剧集分季或番号订阅。来源补录和片单变化也可能让旧作首次出现。
+在片屿「添加订阅」中选择电影的导演或演员、电视剧的演员，或私密库中 AV 番号的女优。先检索人物，核对来源、姓名和作品。要收录已有作品，请在片单中逐项订阅。
+
+「订阅新作」首次只记录当前可确认的片单作为基线，不批量订阅旧作。服务优先复用同一人物 5 分钟内的预览，预览过期或不可用时重新读取。后续检查发现未记录的条目时，才会创建普通电影、剧集分季或番号订阅。来源补录或排序变化也可能让旧作首次进入可见片单。
 
 - 电影通过 Wikidata 核对导演和演职员声明。电视剧通过 TVmaze 确认单季主演或有明确季号的客串，不推测多季主演的出演范围。配置 `TMDB_API_KEY` 后使用 TMDB 检索新人物，按导演职位和演员表区分身份，按演出记录核实季号。已保存的人物固定使用原来的来源编号。
-- 私密人物检索会把姓名发到 JavDB，必要时再查 JavBus。选定后仅检查原站的对应人物页。关闭私密库会停止检查和隐藏私密人物，保留服务器状态。私密姓名和订阅记录仅应在可信网络、受保护的状态文件中管理。
+- 私密人物可输入完整姓名。服务先向 JavDB 查询，必要时再查 JavBus，仅展示姓名精确匹配的候选。同名时需自行核对作品。公开页内隐藏的登录控件可与实际验证页区分。遇到登录、年龄验证、验证码或重定向时，服务不会代为验证或跟随跳转。
+- 也可在「AV 番号 → 女优」的搜索框粘贴 JavDatabase 的公开演员主页。使用 `www.javdatabase.com` 的 HTTPS 演员详情首页，去掉分页参数、分享参数和锚点。服务只向该站核对主页身份、姓名和片单中的作品编号。其他站点链接、作品页和搜索页不可用作此入口。
+- 选定人物后仅检查原站对应的演员页，不跨站复用人物编号。人物来源用于获取片单，番号资源仍按 `AV_SOURCE` 配置检索。关闭私密库会停止检查和隐藏私密人物，保留服务器状态。私密姓名和订阅记录仅应在可信网络、受保护的状态文件中管理。
 - 每次返回最多 48 项。Wikidata 取最近创建的电影条目，TMDB 电影按上映日期筛选，电视剧最多核实最近 10 条演出记录或剧目，私密来源最多查 3 页。来源失败保留上次记录。调度按检查间隔每轮处理最早到期的一条。单个人物可随时手动检查，验收副本会新增作品订阅，但不会下载。
 - 多个角色、人物或已有订阅命中同一作品和季时不会重复创建。手动删除作品后，现有人物规则会记住这次取消。暂停或取消人物订阅不影响已添加的作品。Web 导出备份只包含作品，请另外备份 `STATE` 文件以保留人物规则和已检查记录。
 
@@ -95,7 +115,7 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 - subscriptions/model.py 定义通用订阅字段和番剧规则、ANI-RSS 导入、正则、偏移及版本排序。
 - subscriptions/summary.py 统一生成作品、媒体类型、进度、更新时间与状态。历史任务按订阅编号一次分组。
-- [人物订阅](subscriptions/people/)的 service.py 管理检查和新增作品，rules.py 负责身份与去重，public.py 和 private.py 分别接入公开与私密来源。测试见 [调度与并发](tests/test_people_service.py)、[身份与状态](tests/test_people_rules.py)、[公开来源](tests/test_people_public.py)及[私密来源](tests/test_people_private.py)。
+- [人物订阅](subscriptions/people/)的 service.py 管理检查和新增作品，rules.py 负责身份与去重，public.py 接入普通影视来源，private.py 处理 JavDB 和 JavBus，[_javdatabase.py](subscriptions/people/_javdatabase.py) 核对指定的演员主页。测试见 [调度与并发](tests/test_people_service.py)、[身份与状态](tests/test_people_rules.py)、[公开来源](tests/test_people_public.py)、[私密姓名检索](tests/test_people_private.py)和[演员主页](tests/test_people_javdatabase.py)。
 - subscriptions/management.py 负责新建、重复检查、备份恢复和模拟检查。
 - subscriptions/video/model.py 定义作品身份与文件名。catalogue/ 提供片名和分集信息，resources.py 管理普通影视索引，av/ 管理私密来源。
 - subscriptions/video/service.py 协调每轮核对，library.py 管理挂载和目录盘点，matching.py 同时校验候选和实际文件，state.py 管理客户端可见的任务字段和提示。
@@ -106,7 +126,7 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 - [monitor.py](subscriptions/monitor.py) 同步 qB 快照，[recovery.py](subscriptions/recovery.py) 判定停滞并查找同集候选，[switching.py](subscriptions/switching.py) 保存切换进度和恢复原任务，[torrent_identity.py](subscriptions/torrent_identity.py) 核对磁链、种子和下载器身份。见[换源与重启测试](tests/test_recovery.py)。
 - [resources.py](subscriptions/video/resources.py) 处理影视索引故障，[publication.py](subscriptions/video/publication.py) 安全发布视频及字幕。见[索引故障测试](tests/test_video_resource_recovery.py)和[跨卷交付测试](tests/test_video_publication.py)。
 - subscriptions/transfers.py 负责预留任务、更新进度和完成交付。提交下载和拷贝视频期间，客户端仍可读取状态。管理客户端向 `/api/state` 发送 `{"compact":true}` 省去候选判断和历史收据，备份仍保留完整订阅。
-- subscriptions/io.py 对接 qBittorrent，使用独立暂存路径。验证单视频后优先硬链接，跨文件系统复制。自动升级默认关闭，只有此服务管理且身份未变的原文件可以替换。字幕冲突或多视频任务转人工处理。回滚仅恢复上一版视频。
+- subscriptions/io.py 对接 qBittorrent，使用独立暂存目录。核实唯一主片后优先硬链接，跨文件系统复制。自动升级默认关闭，只有此服务管理且身份未变的原文件可以替换。字幕冲突或无法确认唯一主片时转人工处理。回滚仅恢复上一版视频。见[跨设备等待测试](tests/test_stage_wait.py)和[私密主片交付测试](tests/test_private_delivery.py)。
 - subscriptions/app.py 提供 JSON 接口。媒体文件进入目标目录后由片屿目录监听继续处理。入库成功不代表片屿已完成刮削或实际播放。
 
 ## 上线前字幕验收
@@ -115,7 +135,7 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 ## 部署条件
 
-Python 3.12 以上，uv、ffprobe。运行测试用 uv run python -m pytest。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查 .media-subscriptions-root 标记。QB_STAGE 对应 qBittorrent 看到的同一暂存目录。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，按 JSON POST 发送 title、text、body。不要把该服务或未认证的片屿端口公开到公网。
+Python 3.12 以上，uv、ffprobe。运行测试用 uv run python -m pytest。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查 .media-subscriptions-root 标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，按 JSON POST 发送 title、text、body。不要把该服务或未认证的片屿端口公开到公网。
 
 片屿端设置 MYMEDIA_SUBSCRIPTIONS_URL 和 MYMEDIA_SUBSCRIPTIONS_TOKEN。未配置时订阅页显示连接提示。切换工具 cutover.py 只在 Docker 宿主使用，默认仅预检。生产切换尚未执行。须先实测 qBittorrent 路径、通知和回滚，停用旧 Compose 自动启动项，避免两个调度器同时写入。验收副本不能直接用于生产。
 

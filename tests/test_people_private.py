@@ -17,6 +17,11 @@ BUS_SEARCH = BUS + "/search/" + quote(NAME)
 DB_PROFILE = DB + "/actors/demo?locale=zh"
 BUS_PROFILE = BUS + "/star/demo"
 EMPTY = '<div class="empty-message"></div>'
+HIDDEN_AUTH = (
+    '<div class="auth-body">\n<div class="auth-view is-hidden">'
+    '<div class="field"><button>验证码</button><input type="password"></div>'
+    '</div>\r\n<div class="auth-view is-hidden">驗證碼</div></div>'
+)
 
 
 @pytest.fixture
@@ -44,6 +49,10 @@ def network(monkeypatch):
 
 def actor(key="demo", name=NAME):
     return f'<a href="/actors/{key}"><i class="icon-female"></i>{name}</a>'
+
+
+def actor_box(content, marker="icon-female"):
+    return f'<div class="box actor-box">{content}<i class="{marker}"></i></div>'
 
 
 def card(key="demo", code="ZZZ-005"):
@@ -132,6 +141,159 @@ def test_verified_names_only_and_distinct_people_with_same_name(network):
     assert all(set(r) == {"ref", "name", "hint"} and r["name"] == NAME for r in rows)
     assert "https:" not in str(rows)
     assert calls == [DB_SEARCH]
+
+
+@pytest.mark.parametrize(
+    "scope", ['id="comments"', 'class="comments-area"', 'aria-hidden="true"']
+)
+def test_comments_and_hidden_actor_boxes_cannot_replace_actual_results(network, scope):
+    calls, responses = network
+    link = f'<a href="/actors/hidden"><strong>{NAME}</strong></a>'
+    responses[DB_SEARCH] = (
+        actor().replace("<i ", '<i aria-hidden="true" ')
+        + f"<section {scope}>"
+        + actor("ignored")
+        + '<div class="actors">'
+        + actor_box(link)
+        + "</div></section>"
+    )
+    assert private.search("av", "actress", NAME) == [
+        dict(ref="javdb:demo", name=NAME, hint="")
+    ]
+    responses[DB_PROFILE] = f"<section {scope}>" + profile(card()) + "</section>"
+    with pytest.raises(ValueError, match="暂不可用"):
+        private.credits("av", "actress", "javdb:demo")
+    assert calls == [DB_SEARCH, DB_PROFILE]
+
+
+def test_scoped_actor_cards_only_use_linked_exact_names_and_local_gender(network):
+    calls, responses = network
+    link = f'<a href="/actors/demo?locale=zh"><strong>{NAME}</strong><span>1</span></a>'
+    responses[DB_SEARCH] = (
+        actor("outside")
+        + '<section class="actors">'
+        + actor_box(link)
+        + actor_box(link.replace("demo", "male-label"), "icon-female").replace(
+            '<i class="icon-female">', '<i title="男優">'
+        )
+        + actor_box(link.replace("demo", "male"), "icon-male icon-female")
+        + actor_box(link.replace("demo", "male-icon"), "icon-male").replace(
+            "<i ", '<i aria-hidden="true" '
+        )
+        + actor_box(link.replace("demo", "approx").replace(NAME, NAME + "乙"))
+        + actor_box(link.replace("demo", "alias").replace("strong", "span"))
+        + actor_box(link.replace("demo", "one") + link.replace("demo", "two"))
+        + actor_box(
+            link.replace("demo", "conflict").replace("1", "<strong>乙</strong>")
+        )
+        + actor_box(
+            link.replace("demo", "other").replace("/actors/", "//wrong.test/actors/")
+        )
+        + '<div class="related">'
+        + actor_box(link.replace("demo", "related"))
+        + "</div></section>"
+    )
+    assert private.search("av", "actress", NAME) == [
+        dict(ref="javdb:demo", name=NAME, hint="")
+    ]
+    assert calls == [DB_SEARCH]
+
+
+def test_public_exact_actor_directory_and_credits_ignore_only_hidden_auth(network):
+    calls, responses = network
+    link = f'<a href="/actors/demo"><strong>{NAME}</strong></a>'
+    responses[DB_SEARCH] = (
+        HIDDEN_AUTH
+        + '<section class="section"><div class="container"><div class="actors">'
+        + f'<div class="box actor-box">{link}</div>'
+        + "</div></div></section>"
+    )
+    responses[DB_PROFILE] = (
+        '<div class="modal"><div class="auth-body"><input type=password>'
+        + profile(card("private", "ZZZ-006"), owner="/actors/wrong")
+        + "</div></div>"
+        + profile(card())
+        + HIDDEN_AUTH
+    )
+    assert private.search("av", "actress", NAME) == [
+        dict(ref="javdb:demo", name=NAME, hint="")
+    ]
+    assert private.credits("av", "actress", "javdb:demo") == [
+        dict(kind="av", ref="av:ZZZ-005", title="ZZZ-005")
+    ]
+    assert calls == [DB_SEARCH, DB_PROFILE]
+    assert not sources._retry_at
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        '<a href="/actors/demo"><strong>乙</strong></a>',
+        f'<a href="/actors/demo"><strong>{NAME}</strong></a><i class="male"></i>',
+        f'<a href="/actors/demo"><strong>{NAME}</strong></a><span>♂</span>',
+        f'<a href="/actors/demo"><strong>{NAME}</strong><strong>乙</strong></a>',
+    ],
+)
+def test_conflicting_evidence_for_the_same_actor_card_ref_is_never_used(network, other):
+    _, responses = network
+    link = f'<a href="/actors/demo"><strong>{NAME}</strong></a>'
+    responses[DB_SEARCH] = (
+        '<div class="actors">' + actor_box(link) + actor_box(other) + "</div>"
+    )
+    responses[BUS_SEARCH] = EMPTY
+    assert private.search("av", "actress", NAME) == []
+
+
+@pytest.mark.parametrize(
+    "wall",
+    [
+        HIDDEN_AUTH.replace("is-hidden", ""),
+        HIDDEN_AUTH.replace("is-hidden", "is-hidden is-active"),
+        '<div class="modal is-active">' + HIDDEN_AUTH + "</div>",
+        '<div class="modal" aria-hidden="false">' + HIDDEN_AUTH + "</div>",
+        '<div class="auth-view is-hidden">验证码',
+        '<div class="is-hidden">验证码</div>',
+        HIDDEN_AUTH + "<input type=password>",
+        HIDDEN_AUTH + "<p>驗證碼</p>",
+        HIDDEN_AUTH + "<title>Login</title>",
+        HIDDEN_AUTH.replace("验证码", "请先登录"),
+        HIDDEN_AUTH.replace("验证码", "Too many requests"),
+        HIDDEN_AUTH.replace("验证码", '<form id="challenge-form"></form>'),
+        HIDDEN_AUTH.replace("验证码", '<div class="g-recaptcha"></div>'),
+    ],
+)
+def test_auth_challenges_and_visible_forms_still_block_actor_catalogue(network, wall):
+    calls, responses = network
+    responses[DB_PROFILE] = profile(card()) + wall
+    for _ in range(2):
+        with pytest.raises(ValueError, match="暂不可用"):
+            private.credits("av", "actress", "javdb:demo")
+    assert calls == [DB_PROFILE]
+
+
+def test_hidden_auth_exception_never_applies_outside_javdb_actor_pages(network):
+    calls, responses = network
+    for origin, path in [
+        (DB, "/search?q=demo&f=all&locale=zh"),
+        (BUS, "/star/demo"),
+        (sources._JAVDATABASE, "/actors/demo?locale=zh"),
+    ]:
+        responses[origin + path] = HIDDEN_AUTH
+        with pytest.raises(sources.Unavailable):
+            sources.read_html(origin, path, float("inf"))
+    assert len(calls) == 3
+
+
+def test_short_name_and_conflicting_evidence_do_not_select_an_actor(network):
+    calls, responses = network
+    responses[DB_SEARCH] = (
+        actor("partial", NAME + "乙")
+        + actor()
+        + actor().replace("icon-female", "icon-male")
+    )
+    responses[BUS_SEARCH] = EMPTY
+    assert private.search("av", "actress", NAME) == []
+    assert calls == [DB_SEARCH, BUS_SEARCH]
 
 
 def test_fallback_stays_on_private_sources_and_never_crosses_ids(network):

@@ -1,11 +1,13 @@
 """Manage person rules separately from the individual works they create."""
 
 from time import monotonic, time
+from unicodedata import normalize
+from urllib.parse import unquote
 
 from .. import management
 from ..video import library
 from ..video.model import video_input
-from . import private, public, rules
+from . import _javdatabase, private, public, rules
 
 
 def _provider(kind):
@@ -14,14 +16,18 @@ def _provider(kind):
 
 def _credits(who):
     kind, role, ref = who
-    rows = _provider(kind).credits(kind, role, ref)
+    profile = None
+    if kind == "av" and ref.startswith("javdatabase:"):
+        rows, profile = _javdatabase.credits(kind, role, ref, with_identity=True)
+    else:
+        rows = _provider(kind).credits(kind, role, ref)
     result = {}
     for row in rows:
         if row.get("kind") != kind:
             raise ValueError("作品类型与人物订阅不一致")
         work = video_input(row).model_dump()
         result[rules.marker(work)] = work
-    return result
+    return result, profile
 
 
 def _active(rule):
@@ -66,15 +72,24 @@ class People:
         if op == "search":
             kind, role = rules.scope(body, allowed)
             query = rules.person_name(body.get("q"))
+            if kind == "av" and (slug := _javdatabase.profile_slug(query)):
+                return _javdatabase.search(kind, role, slug)
+            # Never forward a pasted private path as a public name search,
+            # including copied links that omit the scheme or escape slashes.
+            location = normalize("NFKC", unquote(query))
+            if "/" in location or "\\" in location:
+                raise ValueError("请输入有效的人物姓名或受支持的演员主页")
             return _provider(kind).search(kind, role, query)
         if op in ("works", "follow"):
             who = rules.identity(body, allowed)
             if op == "works":
-                works = _credits(who)
+                works, profile = _credits(who)
+                if profile and "name" in body:
+                    _javdatabase.verify(profile, body["name"])
                 with self.engine.lock:
                     if len(self.previews) >= 64:
                         self.previews.pop(next(iter(self.previews)))
-                    self.previews[who] = monotonic(), list(works)
+                    self.previews[who] = monotonic(), list(works), profile
                 return list(works.values())
             self.follow(who, rules.person_name(body.get("name")))
         elif op in ("refresh", "toggle", "unfollow"):
@@ -91,15 +106,19 @@ class People:
 
     def follow(self, who, name):
         with self.engine.lock:
-            at, baseline = self.previews.pop(who, (0, None))
+            at, baseline, profile = self.previews.pop(who, (0, None, None))
+        preview_profile = profile
         if baseline is None or monotonic() - at > 300:
-            baseline = list(_credits(who))
+            works, profile = _credits(who)
+            baseline = list(works)
+        if profile:
+            _javdatabase.verify(profile, name, preview_profile)
         if not baseline:
             raise ValueError("暂无可确认的相关作品")
         with self.engine.operations, self.engine.lock:
             if who[0] == "av" and not library.private_enabled():
                 raise ValueError("请先配置私密媒体库")
-            rules.follow(self.entries, who, name, baseline, time())
+            rules.follow(self.entries, who, name, baseline, time(), profile=profile)
             self.engine.save()
 
     def manage(self, key, op, enabled):
@@ -132,7 +151,9 @@ class People:
         # A provider can be slow or temporarily inaccessible. Never hold
         # either writer lock during these calls, or log private names/URLs.
         try:
-            works = _credits(who)
+            works, profile = _credits(who)
+            if profile:
+                _javdatabase.verify(profile, rule["name"], rule.get("_profile"))
             error = "" if works else "暂无可确认的相关作品"
         except Exception as exc:
             if rule["kind"] == "av":
@@ -149,6 +170,8 @@ class People:
                 return
             if works:
                 _append(engine, rule, works)
+                if profile:
+                    rule["_profile"] = profile
             self.entries[key] = dict(rule, at=time(), error=error)
             engine.save()
             if not automatic:
