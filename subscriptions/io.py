@@ -8,7 +8,7 @@ import socket
 import subprocess
 import unicodedata
 from pathlib import Path
-from stat import S_ISDIR, S_ISREG
+from stat import S_ISDIR
 from urllib.parse import urlsplit
 
 import httpx
@@ -27,7 +27,7 @@ MARKER = ".media-subscriptions-root"
 UA = {"User-Agent": "MediaSubscriptions/0.1 (personal anime calendar)"}
 
 
-def fetch(url, **kw):
+def fetch(url, *, timeout=12, **kw):
     u = urlsplit(url)
     if u.scheme != "https" or not u.hostname or u.username or u.port not in (None, 443):
         raise ValueError("仅支持公网 HTTPS")
@@ -37,7 +37,7 @@ def fetch(url, **kw):
     ):
         raise ValueError("拒绝非公网来源")
     data = bytearray()
-    with httpx.stream("GET", url, headers=UA, timeout=12, **kw) as response:
+    with httpx.stream("GET", url, headers=UA, timeout=timeout, **kw) as response:
         response.raise_for_status()
         for chunk in response.iter_bytes(65536):
             data.extend(chunk)
@@ -51,7 +51,7 @@ def _mounted(path):
         return (
             S_ISDIR(path.lstat().st_mode)
             and path.resolve(strict=True) == path
-            and S_ISREG((path / MARKER).lstat().st_mode)
+            and library.marked_root(path)
         )
     except (OSError, RuntimeError):
         return False
@@ -99,9 +99,15 @@ def disc_issue(show, release):
 def directory(show):
     if isinstance(show, Video):
         return library.directory(show)
-    folder = ROOT / show.title / f"Season {show.season}"
+    title = re.sub(
+        r"(?<=\S)(?:\s*[（(]\d{4}[）)]|\s*[［\[]tmdbid[=＝]\d+[］\]])+$",
+        "",
+        show.title,
+        flags=re.I,
+    )
+    folder = ROOT / title / f"Season {show.season}"
     if show.automatic:
-        name = unicodedata.normalize("NFKC", show.title)
+        name = unicodedata.normalize("NFKC", title)
         if not name.startswith(".") and not any(c in name for c in "/\\"):
             canonical = ROOT / name / f"Season {show.season:02}"
             if canonical.exists() or not folder.exists():

@@ -1,6 +1,7 @@
 """Stable identities and safe filenames for non-anime video subscriptions."""
 
 import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from unicodedata import normalize
 
@@ -30,9 +31,29 @@ def filename(title):
     return clean
 
 
+def release_day(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value
+    ):
+        return ""
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return ""
+
+
+def upcoming(value):
+    # Japanese catalogues publish calendar days with no time or offset.
+    return (
+        release_day(value)
+        > datetime.now(timezone(timedelta(hours=9))).date().isoformat()
+    )
+
+
 class Video(Subscription):
     kind: Literal["movie", "series", "av"]
     ref: str = Field(max_length=90)
+    releaseDate: str = Field(default="", exclude_if=lambda value: not value)
     originalTitle: str = Field(default="", max_length=300)
     source: str = ""
     year: int = Field(default=0, ge=0, le=9999)
@@ -45,6 +66,7 @@ class Video(Subscription):
 
     @model_validator(mode="after")
     def validate_identity(self):
+        self.releaseDate = release_day(self.releaseDate) if self.kind == "av" else ""
         if self.kind == "av":
             code = av.normalize(self.title)
             if self.ref != "av:" + code:
@@ -89,7 +111,16 @@ def parse_show(row):
 
 def video_input(row, *, backup=False):
     # A new search result cannot inject skipped episodes, updater state or a feed.
-    fields = {"kind", "ref", "title", "originalTitle", "image", "year", "season"}
+    fields = {
+        "releaseDate",
+        "kind",
+        "ref",
+        "title",
+        "originalTitle",
+        "image",
+        "year",
+        "season",
+    }
     if backup:
         fields.update(("enabled", "skip", "notify", "updated", "total"))
     try:

@@ -874,3 +874,77 @@ def test_restart_recognizes_both_tags_during_an_interrupted_handoff(box):
     tags = transfers.owned_tags(box.worker.state["jobs"])
     assert tags == {box.old, job["_swap"]["next"]["tag"]}
     assert all(tags.intersection(transfers.tags(row)) for row in box.remote.values())
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_backfill_rechecks_only_missing_episodes(box, monkeypatch, manual):
+    worker = box.worker
+    state = worker.state
+    state["interval"] = 120
+    state["shows"]["k"] = Show(title="Fixture", feeds=[dict(url=FEED)]).model_dump()
+    state["shows"]["paused"] = dict(state["shows"]["k"], enabled=False)
+    last = box.now
+    state["status"] = {
+        key: dict(at=last, gaps=[1], localCheck=last) for key in state["shows"]
+    }
+    monkeypatch.setattr(app, "engine", worker)
+    monkeypatch.setattr(app, "st", state)
+    monkeypatch.setattr(app, "PREVIEW", False)
+    rows = []
+    monkeypatch.setattr(engine, "fetch", lambda url: b"fixture")
+    monkeypatch.setattr(engine, "parse", lambda raw: rows)
+    with pytest.raises(ValueError):
+        app.command("backfill", {"key": "paused"})
+    with pytest.raises(ValueError):
+        app.command("backfill", {})
+    if manual:
+        assert app.command("backfill", {"all": True})["count"] == 1
+        assert worker.wake.is_set()
+        assert worker.check_due("k", box.qb, 0, None) == 0
+        assert state["status"]["k"]["backfillPending"]
+        app.command("backfill", {"key": "k"})
+    else:
+        box.now += 899
+        worker.cycle()
+        assert "backfillAt" not in state["status"]["k"]
+        box.now += 1
+    worker.cycle()
+    assert state["status"]["k"]["gaps"] == [1]
+    assert state["status"]["k"]["backfillAt"] == box.now
+    assert state["status"]["k"]["at"] == last
+    rows.extend([release("anime", 0), dict(release("anime", 1), ep=2)])
+    if manual:
+        app.command("backfill", {"key": "k"})
+    else:
+        box.now += 900
+    worker.cycle()
+    assert len(box.adds) == 1
+    assert box.active()[0]["n"] == 1
+    with pytest.raises(ValueError):
+        app.command("backfill", {"key": "k"})
+    worker.cycle()
+    assert len(box.adds) == 1
+
+
+def test_series_backfill_only_submits_requested_aired_episode(box, monkeypatch):
+    worker = box.worker
+    state = worker.state
+    show = Video(
+        kind="series", title="Demo Orbit", year=2025, ref="tmdb:25", season=2, total=2
+    )
+    state["shows"]["k"] = show.model_dump()
+    state["status"]["k"] = dict(at=box.now, gaps=[1])
+    box.rows = [release("series", 0), release("series", 1, "Demo.Orbit.S02E02")]
+    monkeypatch.setattr(catalogue, "season_info", lambda ref, season: (2, [1, 2]))
+    monkeypatch.setattr(app, "engine", worker)
+    monkeypatch.setattr(app, "st", state)
+    monkeypatch.setattr(app, "PREVIEW", False)
+    state["live"] = False
+    with pytest.raises(ValueError):
+        app.command("backfill", {"all": True})
+    state["live"] = True
+    app.command("backfill", {"key": "k"})
+    box.restart()
+    box.worker.cycle()
+    assert [job["n"] for job in box.active()] == [1]
+    assert not box.worker.state["status"]["k"].get("backfillPending")

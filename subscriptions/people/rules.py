@@ -43,7 +43,14 @@ def person_name(value):
 
 def visible(rules, private_enabled):
     return [
-        dict(key=key, **{field: rule[field] for field in FIELDS})
+        dict(
+            key=key,
+            **{
+                field: rule[field]
+                for field in (*FIELDS, "creditFilter")
+                if field in rule
+            },
+        )
         for key, rule in rules.items()
         if rule["kind"] != "av" or private_enabled
     ]
@@ -57,7 +64,7 @@ def marker(work):
     return f"{work['ref']}:{work['season']}"
 
 
-def follow(rules, who, name, baseline, now, *, profile=None):
+def follow(rules, who, name, baseline, now, *, profile=None, mode=None):
     kind, role, ref = who
     for rule in rules.values():
         if (rule["kind"], rule["role"], rule["ref"]) == who:
@@ -72,6 +79,7 @@ def follow(rules, who, name, baseline, now, *, profile=None):
         added=0,
         error="",
         seen=sorted(baseline),
+        **({"creditFilter": mode} if mode else {}),
         **({"_profile": profile} if profile else {}),
     )
 

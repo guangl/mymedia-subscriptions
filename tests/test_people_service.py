@@ -258,3 +258,42 @@ def test_private_baseline_and_cancellations_do_not_retain_plaintext_codes(servic
         assert code["title"] not in service.engine.file.read_text()
     people("refresh", key=key)
     assert not state()["shows"]
+
+
+def test_solo_rule_waits_for_metadata_and_rechecks_cancellations(service):
+    people("follow", **ACTRESS, creditFilter="solo")
+    key = state()["people"][0]["key"]
+    app.st["live"] = True
+    third = dict(NEXT, title="DEMO-105", ref="av:DEMO-105")
+    service.works["av"] += [NEXT, third]
+    people("refresh", key=key)
+    pending = service.engine.people.candidates()
+    assert len(pending) == 2 and not state()["shows"]
+    assert "_credits" not in state(False)
+    assert state()["people"][0]["creditFilter"] == "solo"
+    for work in pending:
+        service.engine.people.resolve(
+            dict(work, solo=work["ref"] == NEXT["ref"], date="2099-01-01")
+        )
+    assert [s["title"] for s in state()["shows"].values()] == [NEXT["title"]]
+    assert state()["items"][0]["status"] == "待发行"
+    app.command("delete", {"key": next(iter(state()["shows"]))})
+    people("refresh", key=key)
+    assert not service.engine.people.candidates() and not state()["shows"]
+
+
+def test_all_credits_rule_includes_compilations_but_ignores_paused_results(service):
+    people("follow", **ACTRESS, creditFilter="all")
+    key = state()["people"][0]["key"]
+    app.st["live"] = True
+    service.works["av"].append(NEXT)
+    people("refresh", key=key)
+    (work,) = service.engine.people.candidates()
+    result = dict(work, solo=False, date="2021-02-05")
+    people("toggle", key=key, enabled=False)
+    service.engine.people.resolve(result)
+    assert not state()["shows"]
+    people("toggle", key=key, enabled=True)
+    people("refresh", key=key)
+    service.engine.people.resolve(result)
+    assert state()["people"][0]["added"] == 1

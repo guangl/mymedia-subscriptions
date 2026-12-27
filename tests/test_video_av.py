@@ -664,3 +664,24 @@ def test_multi_uses_only_exact_public_index_candidates_after_access_denied(
     assert network.calls == [SEARCH, BUS_DETAIL, csv, bay]
     network({bay: httpx.Response(200, json=[])})
     assert av.releases(CODE) == ([], ["JavDB 要求登录或验证", "JavBus 要求登录或验证"])
+
+
+def test_restart_keeps_opaque_ids_only_and_revalidates_details(
+    network, monkeypatch, tmp_path
+):
+    path = tmp_path / "private.details.json"
+    monkeypatch.setattr(sources, "_link_file", None)
+    monkeypatch.setattr(sources, "_links", {})
+    sources.load_details(path)
+    sources.remember_details({CODE: "Demo", "AAA-001": "../invalid"})
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert CODE not in path.read_text() and "invalid" not in path.read_text()
+    sources._links.clear()
+    sources.load_details(path)
+    network({DETAIL: db_detail(link())})
+    assert av.releases(CODE)[0] and network.calls == [DETAIL]
+    network({DETAIL: db_detail(link(), identifier="AAA-002"), BUS_DETAIL: bus_detail()})
+    assert not av.releases(CODE)[0]
+    path.write_text("bad json")
+    sources.load_details(path)
+    assert not sources._links

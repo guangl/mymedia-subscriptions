@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from .. import torrent_identity
 from . import archive, av, catalogue, library, resources
 from .matching import select
-from .model import KINDS, Video
+from .model import KINDS, Video, upcoming
 from .state import MOUNT_ERROR
 
 
@@ -129,6 +129,8 @@ def review(
     elif 1 in known:
         return result
     if show.kind == "av":
+        if upcoming(show.releaseDate):
+            return result
         # AV_PREVIEW alone may expose the input in a disposable environment.
         # It never authorizes sending identifiers to the opt-in public index.
         if preview and av.uses_index():

@@ -12,6 +12,7 @@ import httpx
 from ..video import av, library
 from ..video.av import sources
 from ..video.av.pages import Page
+from ..video.model import release_day
 
 _ID = r"[A-Za-z0-9_-]{1,64}"
 _REF = re.compile(rf"(javdb|javbus):({_ID})")
@@ -259,12 +260,13 @@ def search(kind, role, q):
     raise ValueError(_ERROR)
 
 
-def _codes(html, site, cards):
+def _codes(html, site, cards, links):
     # Reuse the number parser from individual subscriptions. Reject conflicting
-    # identifiers for the same detail URL and ignore dates in JavBus cards.
+    # identifiers for the same detail URL. Bind dates to that exact card only.
     bus = site == "javbus"
     page = Page(html, bus=bus)
     entries = {}
+    dates = {}
     pattern = rf"/({_ID})/?" if bus else rf"/v/({_ID})/?(?:[?#].*)?"
     for text, href in page.cards:
         if href not in cards:
@@ -278,11 +280,13 @@ def _codes(html, site, cards):
                 continue
         except ValueError:
             continue
+        if day := release_day(page.card_dates.get(href)):
+            dates[code] = day
         if entries.setdefault(match[1], code) != code:
             entries[match[1]] = ""
     if not bus:
-        sources.remember_details({code: key for key, code in entries.items() if code})
-    return [code for code in entries.values() if code]
+        links.update({code: key for key, code in entries.items() if code})
+    return {code: dates.get(code) for code in entries.values() if code}
 
 
 def _path(site, profile, page):
@@ -299,6 +303,7 @@ def credits(kind, role, ref):
     profile = _PREFIX[site] + key
     deadline = monotonic() + 32
     rows = {}
+    links = {}
     try:
         for number in range(1, _PAGES + 1):
             path = _path(site, profile, number)
@@ -315,11 +320,13 @@ def credits(kind, role, ref):
                 or not owners <= {profile, path.split("?")[0]}
             ):
                 raise sources.Unavailable
-            codes = _codes(html, site, page.cards)
+            codes = _codes(html, site, page.cards, links)
             if not codes:
                 raise sources.Unavailable
-            for code in codes:
+            for code, day in codes.items():
                 rows[code] = dict(kind="av", ref="av:" + code, title=code)
+                if day:
+                    rows[code]["releaseDate"] = day
             if not page.next_links or number == _PAGES or len(rows) >= _MAX_TITLES:
                 break
             target = _path(site, profile, number + 1)
@@ -339,4 +346,5 @@ def credits(kind, role, ref):
                 raise sources.Unavailable
     except _FAILURE:
         raise ValueError(_ERROR) from None
+    sources.remember_details(links)
     return list(rows.values())[:_MAX_TITLES]

@@ -61,6 +61,19 @@ def _overlap(left, right):
         return False
 
 
+def marked_root(path):
+    if hasattr(os, "getxattr"):
+        try:
+            if os.getxattr(path, "user.media-subscriptions-root", follow_symlinks=False) == b"1":
+                return True
+        except OSError:
+            pass
+    try:
+        return S_ISREG((path / MARKER).lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def root(kind):
     name = ENV[kind]
     if not configured(kind):
@@ -82,11 +95,7 @@ def root(kind):
             path = path.resolve()
         if _overlap(target, path):
             raise ValueError(f"{name} 与 {other} 必须相互独立")
-    try:
-        marked = S_ISREG((target / MARKER).lstat().st_mode)
-    except (FileNotFoundError, NotADirectoryError):
-        marked = False
-    if not marked:
+    if not marked_root(target):
         raise ValueError(f"{name} 挂载标记缺失")
     return target
 

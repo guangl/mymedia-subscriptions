@@ -6,7 +6,7 @@ from urllib.parse import unquote
 
 from .. import management
 from ..video import library
-from ..video.model import video_input
+from ..video.model import release_day, upcoming, video_input
 from . import _javdatabase, private, public, rules
 
 
@@ -61,6 +61,9 @@ class People:
         # Reuse a recently displayed credit list only for the initial baseline.
         # Never use this cache for an update or keep it in the persisted state.
         self.previews = {}
+        # Only the authenticated metadata worker can resolve these credits.
+        # A restart rebuilds the queue from the next verified profile refresh.
+        self.pending = {}
 
     @property
     def entries(self):
@@ -90,8 +93,14 @@ class People:
                     if len(self.previews) >= 64:
                         self.previews.pop(next(iter(self.previews)))
                     self.previews[who] = monotonic(), list(works), profile
+                for work in works.values():
+                    if day := work.get("releaseDate"):
+                        work["upcoming"] = upcoming(day)
                 return list(works.values())
-            self.follow(who, rules.person_name(body.get("name")))
+            mode = body.get("creditFilter") if who[0] == "av" else None
+            if mode not in (None, "solo", "all"):
+                raise ValueError("无效的作品筛选")
+            self.follow(who, rules.person_name(body.get("name")), mode)
         elif op in ("refresh", "toggle", "unfollow"):
             key = body.get("key")
             if not isinstance(key, str):
@@ -104,7 +113,7 @@ class People:
             raise ValueError("未知的人物订阅操作")
         return {"ok": True}
 
-    def follow(self, who, name):
+    def follow(self, who, name, mode=None):
         with self.engine.lock:
             at, baseline, profile = self.previews.pop(who, (0, None, None))
         preview_profile = profile
@@ -118,7 +127,9 @@ class People:
         with self.engine.operations, self.engine.lock:
             if who[0] == "av" and not library.private_enabled():
                 raise ValueError("请先配置私密媒体库")
-            rules.follow(self.entries, who, name, baseline, time(), profile=profile)
+            rules.follow(
+                self.entries, who, name, baseline, time(), profile=profile, mode=mode
+            )
             self.engine.save()
 
     def manage(self, key, op, enabled):
@@ -134,6 +145,7 @@ class People:
                 self.entries[key] = dict(rule, enabled=enabled)
             else:
                 raise ValueError("请指定是否启用人物订阅")
+            self.pending.pop(key, None)
             self.engine.save()
             self.engine.wake.set()
 
@@ -169,13 +181,81 @@ class People:
             if automatic and not engine.state["live"]:
                 return
             if works:
-                _append(engine, rule, works)
+                if rule.get("creditFilter") and rule["kind"] == "av":
+                    unseen = works.keys() - set(rule["seen"])
+                    queue = self.pending.setdefault(key, {})
+                    for marker in list(queue):
+                        if marker not in unseen:
+                            del queue[marker]
+                    for marker in unseen:
+                        queue.setdefault(marker, (works[marker], 0))
+                else:
+                    _append(engine, rule, works)
                 if profile:
                     rule["_profile"] = profile
             self.entries[key] = dict(rule, at=time(), error=error)
             engine.save()
             if not automatic:
                 engine.wake.set()
+
+    def candidates(self):
+        """Only return unhandled credits. The gateway never exposes this list."""
+        if not self.engine.state["live"] or not library.private_enabled():
+            return []
+        now = monotonic()
+        return [
+            dict(rule=key, ref=work["ref"], kind="av")
+            for key, queue in self.pending.items()
+            if (rule := self.entries.get(key)) and rule["enabled"]
+            for marker, (work, due) in queue.items()
+            if due <= now and marker not in rule["seen"]
+        ][:2]
+
+    def resolve(self, body):
+        engine = self.engine
+        key, ref = body.get("rule"), body.get("ref")
+        with engine.operations, engine.lock:
+            if key is None:
+                uid = body.get("key")
+                show = engine.state["shows"].get(uid)
+                day = release_day(body.get("date"))
+                if (
+                    engine.state["live"]
+                    and library.private_enabled()
+                    and show
+                    and show["kind"] == "av"
+                    and show["ref"] == ref
+                    and show["enabled"]
+                    and upcoming(day)
+                    and show.get("releaseDate") != day
+                    and not engine.busy(uid)
+                ):
+                    show["releaseDate"] = day
+                    engine.state["status"].setdefault(uid, {}).update(at=0, errors=[])
+                    engine.save()
+                return
+            rule = self.entries.get(key)
+            if not engine.state["live"] or not _active(rule) or not rule["enabled"]:
+                return
+            queue = self.pending.get(key, {})
+            if not isinstance(ref, str) or not ref.startswith("av:"):
+                return
+            marker = rules.marker({"ref": ref})
+            if marker not in queue or marker in rule["seen"]:
+                return
+            work, _ = queue[marker]
+            day = release_day(body.get("date")) or work.get("releaseDate")
+            solo = body.get("solo")
+            if rule["creditFilter"] == "solo" and solo is False:
+                rule["seen"].append(marker)
+            elif not day or (rule["creditFilter"] == "solo" and solo is not True):
+                queue[marker] = work, monotonic() + 900
+                return
+            else:
+                _append(engine, rule, {marker: dict(work, releaseDate=day)})
+                engine.wake.set()
+            del queue[marker]
+            engine.save()
 
     def request_check(self):
         """Queue active rules alongside the work refresh, under the caller's lock."""

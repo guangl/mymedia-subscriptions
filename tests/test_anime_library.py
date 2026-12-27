@@ -60,7 +60,7 @@ def test_legacy_and_organized_episodes_finish_one_subscription_without_downloadi
     assert box.worker.scan("k", box.qb, 5) == 5
     info = box.worker.state["status"]["k"]
     assert info["finished"] and info["have"] == list(range(1, 13))
-    assert not info["gaps"] and not box.adds and io.directory(s) == original
+    assert not info["gaps"] and not box.adds and io.directory(s) == io.ROOT / "片名" / "Season 1"
 
 
 @pytest.mark.parametrize(
@@ -86,7 +86,7 @@ def test_width_normalization_only_changes_the_read_candidates(box, title):
     s = show(box, title=title)
     moved = video(io.ROOT / "片名!" / "Season 01" / "片名！ S01E12.mp4")
     assert local(s) == {12: [moved]}
-    assert io.directory(s) == io.ROOT / title / "Season 1"
+    assert io.directory(s) == io.ROOT / "片名！" / "Season 1"
 
 
 def test_automatic_and_imported_names_can_coexist_without_mixing_bangumi_ids(box):
@@ -141,7 +141,7 @@ def test_aliases_require_one_exact_named_episode(box, relative):
 def test_inventory_does_not_accept_symlinks_or_empty_files(box, link):
     s = show(box)
     external = video(box.folder / "outside" / "Season 01" / organized().name)
-    video(io.directory(s) / "片名 S01E01.mkv", b"")
+    video(io.ROOT / TITLE / "Season 1" / "片名 S01E01.mkv", b"")
     if link == "title":
         (io.ROOT / "片名").symlink_to(external.parent.parent, target_is_directory=True)
     elif link == "season":
@@ -151,7 +151,11 @@ def test_inventory_does_not_accept_symlinks_or_empty_files(box, link):
         path = io.directory(s) / organized().name if link == "legacy" else organized()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.symlink_to(external)
-    assert not local(s)
+    if link == "title":
+        with pytest.raises(ValueError):
+            local(s)
+    else:
+        assert not local(s)
 
 
 @pytest.mark.parametrize("name", ["．．／outside", "．private-video", "片名＼特别篇"])
@@ -246,7 +250,7 @@ def test_nonautomatic_write_path_does_not_follow_organized_episodes(box):
     video(organized())
     video(io.STAGE / "one" / "source.mkv", b"new episode")
     receipt = io.install(s, dict(tag="one", n=13, score=99, url="new"), None)
-    assert Path(receipt["path"]) == io.ROOT / TITLE / "Season 1" / "片名 S01E13.mkv"
+    assert Path(receipt["path"]) == io.ROOT / "片名" / "Season 1" / "片名 S01E13.mkv"
     assert set(local(s)) == {12, 13}
 
 

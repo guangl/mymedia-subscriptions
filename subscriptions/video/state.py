@@ -131,7 +131,7 @@ def hint(kind, info, status, *, preview=False):
     if status == "异常":
         errors = info.get("errors", [])
         if not errors:
-            return "请在下载任务中检查失败原因。"
+            return "请在运行记录中查看失败原因。"
         if kind == "av":
             return (
                 "、".join(e for e in dict.fromkeys(errors) if e in SOURCE_ERRORS)
@@ -143,7 +143,7 @@ def hint(kind, info, status, *, preview=False):
             return "无法访问资源索引，请检查来源配置或稍后重试。"
         return "请检查媒体库的挂载、标记文件和剩余空间。"
     if status == "下载中":
-        return "请在下载任务中查看进度。"
+        return "下载中，完成后自动入库。"
     if not info.get("at"):
         return "使用「模拟检查」查看匹配结果。" if preview else "等待调度检查。"
     if preview:

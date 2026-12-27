@@ -1,10 +1,14 @@
 """Read public result pages for one exact code, without credentials or redirects."""
 
+import json
 import os
 import re
 from array import array
 from contextlib import closing
+from hashlib import sha256
 from html.parser import HTMLParser
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlencode
@@ -22,6 +26,7 @@ _CSV = "https://torrents-csv.com"
 _BAY = "https://apibay.org"
 _INDEXES = (_CSV, _BAY)
 _links = {}
+_link_file = None
 _links_lock = Lock()
 _DEFAULT = "javdb-javbus"
 _LABELS = {
@@ -147,14 +152,50 @@ def mode():
     return _preference if configurable() else os.getenv("AV_SOURCE", _DEFAULT)
 
 
-def remember_details(links):
-    # Only retain validated opaque catalogue IDs, never release URLs or names.
+def load_details(path):
+    """Called under the service's single-writer lock. A damaged cache is disposable."""
+    global _link_file
     with _links_lock:
+        _link_file = path
+        _links.clear()
+        try:
+            if path.is_symlink() or path.stat().st_size > 160_000:
+                return
+            rows = json.loads(path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return
+        if isinstance(rows, dict):
+            for digest, key in list(rows.items())[-1024:]:
+                if (
+                    re.fullmatch("[a-f0-9]{64}", digest)
+                    and isinstance(key, str)
+                    and re.fullmatch("[a-zA-Z0-9_-]{1,64}", key)
+                ):
+                    _links[digest] = key
+
+
+def remember_details(links):
+    # Keep only hashed catalogue numbers and opaque IDs. Always recheck the detail.
+    with _links_lock:
+        changed = False
         for code, key in links.items():
             if code and re.fullmatch("[a-zA-Z0-9_-]{1,64}", key):
-                _links[code] = key
+                digest = sha256(code.encode()).hexdigest()
+                if _links.get(digest) != key:
+                    _links.pop(digest, None)
+                    _links[digest] = key
+                    changed = True
         while len(_links) > 1024:
             _links.pop(next(iter(_links)))
+        if changed and _link_file is not None:
+            with NamedTemporaryFile(dir=_link_file.parent, delete=False) as f:
+                try:
+                    f.write(json.dumps(_links).encode())
+                    f.flush()
+                    os.fsync(f.fileno())
+                    os.replace(f.name, _link_file)
+                finally:
+                    Path(f.name).unlink(missing_ok=True)
 
 
 def label():
@@ -299,7 +340,7 @@ def _db_search(query, deadline):
 
 def _javdb(code, deadline):
     with _links_lock:
-        key = _links.get(code)
+        key = _links.get(sha256(code.encode()).hexdigest())
     if key:
         detail = _read(_DB, "/v/" + key + "?locale=zh", deadline)
         if detail:

@@ -295,3 +295,13 @@ def test_marker_removal_blocks_even_a_cached_inventory(roots, movie):
     (roots["movie"] / library.MARKER).unlink()
     with pytest.raises(ValueError):
         library.inventory(movie, cache)
+
+
+def test_verified_directory_attribute_replaces_marker(roots, monkeypatch):
+    path = roots["av"]
+    (path / library.MARKER).unlink()
+    monkeypatch.setattr(os, "getxattr", lambda *a, **kw: b"1", raising=False)
+    assert library.root("av") == path
+    monkeypatch.setattr(os, "getxattr", lambda *a, **kw: b"0")
+    with pytest.raises(ValueError):
+        library.root("av")

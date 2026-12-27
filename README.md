@@ -6,11 +6,15 @@
 
 打开 [片屿订阅](http://127.0.0.1:18879/subscriptions)。如已停止，双击本目录的「打开验收版.command」。验收使用独立片屿进程和本机订阅副本，不连接生产数据库。仅允许管理副本和读取资源，调度线程、下载器和整理入口均关闭。其他依赖生产媒体库的片屿页面没有数据。模拟检查会请求真实 RSS，搜索优先请求 AniBT 公开接口，服务异常时回退到 Bangumi。目录清单是导入时的快照。
 
+## 缺集补齐
+
+启用调度后，番剧和电视剧的待补齐项每 15 分钟复查，常规检查同时到期时合并执行。通过片屿向 `POST /api/subscriptions/backfill` 提交 `{"key":"订阅编号"}` 或 `{"all":true}`，返回排队的作品数 `count`。手动请求持久化并优先处理，下载额度耗尽时等待下一轮。暂停、模拟、已完成、异常和已有进行中任务的作品不接受手动补齐。
+
 ## 番剧订阅
 
 在添加订阅中选择番剧，点新番日历或搜索结果中的海报、加号即可订阅。时间表按北京时间滚动展示七天，使用 AniBT 的放送时刻和集数，缺失时标为待公布。周历不可用时回退到 Bangumi。海报墙可查看上一季、当季、下一季的 TV 动画。切换季度时保留所选视图。上一季和下一季的时间表按星期展示，不显示本周日期和实时倒计时。点击海报或右上角加号订阅，已订阅时点击勾直接取消，保留已入库文件。优先显示简体中文，保留原名供检索。缺少中文名时可通过 MYMEDIA_TRANSLATION_URL 和 MYMEDIA_TRANSLATION_TOKEN 对接片屿翻译服务，翻译不可用时保留原名。少量作品使用本地暂译。
 
-新订阅优先选择简中高清单集，其次选择其他中文、外语字幕或无字幕版，支持 1080p 和 2160p。使用 ffprobe 确认实际视频高度。字幕标记只影响排序，随片外挂一并交付。旧订阅保留原始配置，独立的字幕语言与封装标签改为加分项，其他匹配规则照常生效。
+新订阅优先选择简中高清单集，其次选择其他中文、外语字幕或无字幕版，支持 1080p 和 2160p。使用 ffprobe 确认实际视频高度。字幕标记只影响排序，随片外挂一并交付。新旧订阅均不限制字幕组。自动移除旧 AniBT 条目 RSS 的字幕组筛选，保留作品编号与集数偏移。字幕组名单及组内编码、字幕标签只影响排序，分辨率要求对各组一致。
 
 片屿开启 MYMEDIA_AUTO_IMPORT 和 MYMEDIA_AUTO_CAPTION_REVIEW 后，监听到新视频时自动检查中文内封、外挂和硬字幕，按需从外语字幕翻译或从音轨转写翻译。在线字幕可配置 MYMEDIA_SUBTITLE_MIRROR 或 MYMEDIA_OPENSUBTITLES_API_KEY。刮削复用媒体库原有来源设置。
 
@@ -26,7 +30,7 @@
 | 电视剧 | 默认用 [TVmaze](https://www.tvmaze.com/api) 查询剧名、季和常规分集。仅补确认已播的单集，未确认全季集数时继续跟踪 |
 | 可选片库 | 配置 `TMDB_API_KEY` 后，新片名检索使用 [TMDB](https://developer.themoviedb.org/docs/search-and-query-for-details)。支持 v3 密钥和读取令牌。已有订阅保留原始来源编号 |
 | 电影和电视剧资源 | 默认查 [Torrents.csv](https://torrents-csv.com/)。同时配置 `PROWLARR_URL`、`PROWLARR_API_KEY` 可以改接 [Prowlarr](https://wiki.servarr.com/en/prowlarr/search) 中已启用的公开种子索引。只收取能验证种子哈希的结果。配置不全或访问失败时提示异常 |
-| 私密视频 | 搜索时仅在本服务规范化完整番号。默认 `AV_SOURCE=javdb-javbus`，调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。设置 `AV_SOURCE=torrents-csv` 仅使用该公开索引。设置 `AV_SOURCE=multi` 允许在片屿配置中切换来源，默认在两个站点无结果时按顺序向 Torrents.csv 和 APIBay 发送完整番号。已读取的 JavDB 人物片单可在进程内复用作品编号，下载前重新核对详情页。不同类型不共用关键词或候选缓存 |
+| 私密视频 | 搜索时仅在本服务规范化完整番号。默认 `AV_SOURCE=javdb-javbus`，调度和手动模拟检查依次尝试 JavDB、JavBus，跳过验证页面和身份不明确的结果。设置 `AV_SOURCE=torrents-csv` 仅使用该公开索引。设置 `AV_SOURCE=multi` 允许在片屿配置中切换来源，默认在两个站点无结果时按顺序向 Torrents.csv 和 APIBay 发送完整番号。正式服务将已核对的 JavDB 人物片单详情编号写入状态文件旁的 `state.details.json`，重启后复用，下载前重新核对番号。缓存最多 1024 项，仅含番号摘要和详情编号，文件权限为 0600。不同类型不共用关键词或候选缓存 |
 
 只订阅有权获取的内容。片名检索结果无法保证存在可用资源或做种者。新类型排除样片、冲突编号和不明确的合集。交付时会再次检查实际视频的名称、匹配结果、视频轨和音频轨，保留已有文件。已交付的文件被片屿改名或移动后，服务保留收据，防止重复下载。所有类型共用每 15 分钟最多 5 项新提交的额度。
 
@@ -95,6 +99,8 @@
 - 电影通过 Wikidata 核对导演和演职员声明。电视剧通过 TVmaze 确认单季主演或有明确季号的客串，不推测多季主演的出演范围。配置 `TMDB_API_KEY` 后使用 TMDB 检索新人物，按导演职位和演员表区分身份，按演出记录核实季号。已保存的人物固定使用原来的来源编号。
 - 私密人物可输入完整姓名。服务先向 JavDB 查询，必要时再查 JavBus，仅展示姓名精确匹配的候选。同名时需自行核对作品。公开页内隐藏的登录控件可与实际验证页区分。遇到登录、年龄验证、验证码或重定向时，服务不会代为验证或跟随跳转。
 - 也可在「AV 番号 → 女优」的搜索框粘贴 JavDatabase 的公开演员主页。使用 `www.javdatabase.com` 的 HTTPS 演员详情首页，去掉分页参数、分享参数和锚点。服务只向该站核对主页身份、姓名和片单中的作品编号。其他站点链接、作品页和搜索页不可用作此入口。
+- 开启片屿资料预取后，新增的女优订阅可保存 `creditFilter`。默认 `solo` 只接收单体，`all` 同时接收多人和合集。旧规则保留原范围。仅片屿后台通过带令牌的内部请求领取新作编号并回传核对结果。姓名、片名和图片地址不参与这一步。缺少日期或单体身份未确认时稍后重试。
+- 作品的 `releaseDate` 使用 YYYY-MM-DD。已知未来日期的作品显示「待发行」，在日本时间发行日到来前不检索下载资源。片单上的日期可作为资料源缺少日期时的备用。
 - 选定人物后仅检查原站对应的演员页，不跨站复用人物编号。人物来源用于获取片单，番号资源仍按 `AV_SOURCE` 配置检索。关闭私密库会停止检查和隐藏私密人物，保留服务器状态。私密姓名和订阅记录仅应在可信网络、受保护的状态文件中管理。
 - 每次返回最多 48 项。Wikidata 取最近创建的电影条目，TMDB 电影按上映日期筛选，电视剧最多核实最近 10 条演出记录或剧目，私密来源最多查 3 页。来源失败保留上次记录。调度按检查间隔每轮处理最早到期的一条。单个人物可随时手动检查，验收副本会新增作品订阅，但不会下载。
 - 多个角色、人物或已有订阅命中同一作品和季时不会重复创建。手动删除作品后，现有人物规则会记住这次取消。暂停或取消人物订阅不影响已添加的作品。Web 导出备份只包含作品，请另外备份 `STATE` 文件以保留人物规则和已检查记录。
@@ -115,7 +121,7 @@
 
 基本配置继续使用 `compose.yaml`。电影、电视剧可在宿主机配置 `MOVIE_LIBRARY` 和 `SERIES_LIBRARY`，叠加 `compose.video.yaml` 后分别挂载到 `/movies` 和 `/series`。此文件同时需要两个目录。只需要一种时可在自己的 Compose 中添加对应的挂载和变量。私密库采用独立的 `AV_LIBRARY` 和 `compose.private.yaml`，容器内路径是 `/private/.private-video`。直接运行 Python 时，私密目录名也需为 `.private-video`。
 
-所有库和暂存目录均应使用不同的绝对路径，互不嵌套。先核实真实挂载，再在各自根目录创建普通文件 `.media-subscriptions-root`。请让片屿监听同一份媒体目录。以下命令只校验配置，未启用的叠加文件可省略。
+所有库和暂存目录均应使用不同的绝对路径，互不嵌套。先核实真实挂载，在各自根目录设置扩展属性 `user.media-subscriptions-root` 为字符串 `1`，也兼容普通文件 `.media-subscriptions-root`。番剧交付目录只用片名，原订阅的年份和 TMDB 编号仍用于识别。请让片屿监听同一份媒体目录。以下命令只校验配置，未启用的叠加文件可省略。
 
 ```sh
 docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml config --quiet
@@ -151,13 +157,13 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 ## 上线前字幕验收
 
-片屿服务端接入订阅服务后，开启 MYMEDIA_AUTO_CAPTION_REVIEW=1，并在普通影视库根目录保留 .media-subscriptions-root 文件。新入库作品默认按库语言检查已有字幕，缺少时自动查询射手指纹和 Internet Archive。字幕镜像与 OpenSubtitles 密钥可按需补充。私密库沿用独立来源，不向这两个公共服务查询。
+片屿服务端接入订阅服务后，开启 MYMEDIA_AUTO_CAPTION_REVIEW=1，并确认普通影视库的挂载标记有效。新入库作品默认按库语言检查已有字幕，缺少时自动查询射手指纹和 Internet Archive。字幕镜像与 OpenSubtitles 密钥可按需补充。私密库沿用独立来源，不向这两个公共服务查询。
 
 上线前用授权样片核对真实下载、翻译、音轨转写和刮削。预览副本不会提交实际下载。本地镜像和翻译替身只能用于回归，完整验收还应检查真实 qB 任务、字幕和播放回执。
 
 ## 部署条件
 
-Python 3.12 以上，uv、ffprobe。AVI 尾包修复需要 ffmpeg，可选 DVD 识别还需要 ffmpeg、Tesseract 和 chi_sim 简体中文模型，容器镜像已包含。运行测试用 uv run python -m pytest。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查 .media-subscriptions-root 标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，默认按 JSON POST 发送 title、text、body。[通知模块](subscriptions/notifications.py)支持通过 WEBHOOK_AUTHORIZATION 传递完整的 Authorization 请求头。接入 Apprise 时设置 WEBHOOK_TAG 指定收件分组，此时发送 title、body、tag 和 type=info。鉴权字段只放在服务端的私密环境配置中。拒绝重定向，投递失败时保留队首重试。不要把该服务或未认证的片屿端口公开到公网。
+Python 3.12 以上，uv、ffprobe。AVI 尾包修复需要 ffmpeg，可选 DVD 识别还需要 ffmpeg、Tesseract 和 chi_sim 简体中文模型，容器镜像已包含。运行测试用 uv run python -m pytest。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查挂载标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，默认按 JSON POST 发送 title、text、body。[通知模块](subscriptions/notifications.py)支持通过 WEBHOOK_AUTHORIZATION 传递完整的 Authorization 请求头。接入 Apprise 时设置 WEBHOOK_TAG 指定收件分组，此时发送 title、body、tag 和 type=info。鉴权字段只放在服务端的私密环境配置中。拒绝重定向，投递失败时保留队首重试。不要把该服务或未认证的片屿端口公开到公网。
 
 片屿端设置 MYMEDIA_SUBSCRIPTIONS_URL 和 MYMEDIA_SUBSCRIPTIONS_TOKEN。未配置时订阅页显示连接提示。切换工具 cutover.py 只在 Docker 宿主使用，默认仅预检。切换前须先实测 qBittorrent 路径、通知和回滚，停用旧 Compose 自动启动项，避免两个调度器同时写入。验收副本不能直接用于生产。
 
@@ -171,7 +177,7 @@ Python 3.12 以上，uv、ffprobe。AVI 尾包修复需要 ffmpeg，可选 DVD �
 
 从日历和搜索创建的自动订阅同时查询 AniBT 和[蜜柑计划](https://mikanani.me/)。subscriptions/mikan.py 按标题定位候选并核验 Bangumi ID，无法确认时跳过。旧订阅沿用原来源和集数偏移。subscriptions/torrents.py 按 AniBT 发布编号批量读取[做种统计](https://wiki.anibt.net/docs/tracker)，同分候选优先做种较多的版本。统计不可用时照常匹配。仅对 AniBT 官方种子检查和补充站点 Tracker。
 
-Web 的「更多操作 → 下载任务」可填写 AniBT 番剧或其他类的发布网址、rel_ 或 orel_ 编号、磁力链接，保存 .torrent 文件。磁力转换只提交 xt 标识。此入口不向下载器添加任务。AniBT 的其他类资源不会作为番剧入库。影视自动订阅独立检索和匹配。
+Web 在「任务 → 运行记录」中展示订阅事件。订阅服务仍通过 qBittorrent 自动下载，独立的种子文件接口不再提供 Web 入口。
 
 ### 暂停番剧的入库核对
 

@@ -35,6 +35,7 @@ class Page(HTMLParser):
         super().__init__()
         self.bus = bus
         self.cards = []
+        self.card_dates = {}
         self._compact_cards = []
         self.empty = False
         self.has_detail_links = False
@@ -137,6 +138,8 @@ class Page(HTMLParser):
                 node.field_name = "card"
             elif parent.tag == "a" and not attrs.get("class"):
                 node.field_name = "compact_card"
+        if node.card and "meta" in classes and tag in {"div", "span"}:
+            node.field_name = "date"
         if {"movie-panel-info", "first-block"} <= scope:
             if identifier := attrs.get("data-clipboard-text"):
                 self.ids.add(identifier.strip())
@@ -162,6 +165,11 @@ class Page(HTMLParser):
 
     def _record(self, node):
         text = " ".join(" ".join(node.chunks).split())
+        if node.field_name == "date" or (self.bus and node.field_name == "card"):
+            if day := re.match(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:\s|$)", text):
+                if self.card_dates.setdefault(node.card, day[1]) != day[1]:
+                    self.card_dates[node.card] = ""
+                return
         if node.field_name == "card" and len(self.cards) < 250:
             self.cards.append((text, node.card))
         elif node.field_name == "compact_card" and len(self._compact_cards) < 250:

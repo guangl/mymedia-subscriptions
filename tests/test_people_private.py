@@ -319,6 +319,7 @@ def test_fallback_stays_on_private_sources_and_never_crosses_ids(network):
     assert person["ref"] == "javbus:demo"
     rows = private.credits("av", "actress", person["ref"])
     assert [r["title"] for r in rows] == ["ZZZ-005", "ZZZ-004"]
+    assert [r["releaseDate"] for r in rows] == ["2026-01-01", "2026-01-01"]
     assert calls == [DB_SEARCH, BUS_SEARCH, BUS_PROFILE, BUS_PROFILE + "/2"]
 
 
@@ -470,3 +471,16 @@ def test_catalogue_controls_never_mask_active_challenges(network, wall):
     with pytest.raises(ValueError, match="暂不可用"):
         private.credits("av", "actress", "javdb:demo")
     assert calls == [DB_PROFILE]
+
+
+def test_future_dates_belong_to_verified_profile_cards(network):
+    _, responses = network
+    responses[DB_PROFILE] = profile(
+        card().replace("</a>", '<div class="meta">2099-01-26 / 120分</div></a>'),
+        card("other", "ZZZ-006").replace(
+            "</a>", '<div class="meta">2099-02-30</div></a>'
+        ),
+    )
+    first, second = private.credits("av", "actress", "javdb:demo")
+    assert first["releaseDate"] == "2099-01-26"
+    assert "releaseDate" not in second

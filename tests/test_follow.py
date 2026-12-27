@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import subprocess
 import time
@@ -6,10 +7,11 @@ import time
 import httpx
 import pytest
 
-from subscriptions import app, io
+from subscriptions import anibt, app, engine, io
 from subscriptions.engine import Engine
 from subscriptions.localization import localize
 from subscriptions.model import Show, inventory, migrate, parse, select
+from subscriptions.summary import progress
 
 URL = "https://example.org/feed"
 XML = b'<rss><channel><item><title>[Team] Test - 28v2 [1080P]</title><enclosure url="https://example.org/28.torrent" /></item></channel></rss>'
@@ -420,3 +422,86 @@ def test_automatic_intake_identity_and_legacy_folder(tmp_path, monkeypatch):
     assert io.directory(s) == legacy
     canonical.mkdir(parents=True)
     assert io.directory(s) == canonical
+
+
+def test_all_groups_on_import_restart_and_selection(env):
+    base = "https://anibt.net/rss/anime.xml?bgmId=123"
+    restricted = base + "&groupSlug=Only"
+    entry = Show(
+        title="Test",
+        bgm=123,
+        groups=["Only"],
+        feeds=[dict(url=restricted), dict(url=base + "4&groupSlug=Other", offset=-27)],
+        include=["{{Only}}:1080[Pp]", "{{Only}}:HEVC", "{{Only}}:简"],
+        exclude=["{{Team}}:Team"],
+    )
+    assert [f.url for f in entry.feeds] == [base, base + "4"]
+    saved = entry.model_dump()
+    saved["feeds"][0]["url"] = restricted
+    env.state["shows"]["x"] = saved
+    env.save()
+    restored = Engine(env.file).state["shows"]["x"]
+    assert restored == entry.model_dump()
+    rows = list(parse(XML))
+    _, picks = select(entry, [[], rows], {}, set(), {}, {})
+    assert list(picks) == [1]
+    rows[0]["title"] = "Test - 28 [480p]"
+    assert not select(entry, [[], rows], {}, set(), {}, {})[1]
+
+
+@pytest.mark.parametrize(
+    "offset,first,declared,catalogue,expected",
+    [
+        (0, 1, 0, 12, 12),
+        (-27, 40, 12, 0, 24),
+        (-27, 1, 12, 12, 0),
+        (0, 1, 0, 13, 0),
+        (0, 1, 0, 0, 0),
+    ],
+)
+def test_missing_anime_total_is_display_only(
+    env, monkeypatch, offset, first, declared, catalogue, expected
+):
+    s = show(bgm=42)
+    s.feeds[0].offset = offset
+    env.state["shows"]["x"] = s.model_dump()
+    subject = {"eps": declared, "total_episodes": 13}
+    episodes = {"total": 12, "data": [{"sort": n} for n in range(first, first + 12)]}
+    monkeypatch.setattr(
+        engine,
+        "fetch",
+        lambda url, **kw: json.dumps(episodes if "episodes?" in url else subject),
+    )
+    monkeypatch.setattr(
+        anibt,
+        "catalogue",
+        lambda **kw: [{"bgm": 99, "total": 12}, {"bgm": 42, "total": catalogue}],
+    )
+    env.metadata("x", s)
+    info = env.state["status"]["x"]
+    assert info.get("displayTotal", 0) == expected
+    assert not s.total and not env.state["shows"]["x"]["total"]
+    info["have"] = [1, 2]
+    assert progress("anime", s.model_dump(), info) == (
+        f"2 / {expected} 集" if expected else "已入库 2 集"
+    )
+    info["gaps"] = [25]
+    assert progress("anime", s.model_dump(), info) == "已入库 2 集"
+
+
+def test_incomplete_or_inconsistent_episode_list_has_no_inferred_total():
+    s = show(bgm=42)
+    for numbers in ([40, 42], [40, 40], [40, 41.5], [40]):
+        episodes = {"total": 2, "data": [{"sort": n} for n in numbers]}
+        assert engine._display_total(s, {"eps": 2}, episodes) == 0
+
+
+def test_targeted_refresh_rechecks_unknown_anime_total_only(env):
+    state = env.state
+    state["status"]["x"] = {"metadata": 123}
+    state["shows"]["other"] = show(total=12).model_dump()
+    state["status"]["other"] = {"metadata": 456}
+    app.command("refresh", {"key": "x"})
+    assert "metadata" not in state["status"]["x"]
+    app.command("refresh", {"key": "other"})
+    assert state["status"]["other"]["metadata"] == 456

@@ -1,6 +1,7 @@
 """Exercise the shared client contract without an external indexer or downloader."""
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -356,3 +357,20 @@ def test_compact_state_preserves_management_and_backup_but_drops_release_history
         assert key.encode() not in compact
     assert app.command("state", {"compact": 1}).body == full
     assert app.command("state", {}).body == full
+
+
+def test_future_work_survives_restart_without_index_requests(isolated, monkeypatch):
+    today = datetime.now(timezone(timedelta(hours=9))).date().isoformat()
+    key = save(dict(PRIVATE, releaseDate="2099-01-26"))
+    assert Engine(isolated.file).state["shows"][key]["releaseDate"] == "2099-01-26"
+    assert isolated.check_due(key, None, 5, service.Scan()) == 5
+    app.command("refresh", {"key": key})
+    (item,) = snapshot()["items"]
+    assert item["status"] == "待发行" and "2099-01-26" in item["progress"]
+    calls = []
+    monkeypatch.setattr(av, "releases", lambda code: (calls.append(code) or [], []))
+    app.st["shows"][key]["releaseDate"] = today
+    app.command("refresh", {"key": key})
+    assert calls == [PRIVATE["title"]]
+    assert snapshot()["items"][0]["status"] == "订阅中"
+    assert not Video(**PRIVATE, releaseDate="2027-02-30").releaseDate

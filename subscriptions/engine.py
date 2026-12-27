@@ -21,16 +21,58 @@ from . import (
     transfers,
 )
 from .io import QB, REMOTE, PendingStage, directory, fetch, guard, install
-from .model import SECONDARY, Show, inventory, parse, select
+from .model import SECONDARY, Show, all_groups, inventory, parse, select
 from .people.service import People
 from .providers import BGM, feed
 from .video import library
 from .video import service as video
 from .video.archive import handoff, preparation
-from .video.model import Video, parse_show
+from .video.model import Video, parse_show, upcoming
 from .video.state import DELIVERY_ERROR, MOUNT_ERROR, SUBMIT_ERROR
 
+BACKFILL_SECONDS = 15 * 60
 STAGE_WAIT_SECONDS = 30 * 60
+
+
+def _count(value):
+    return value if type(value) is int and 0 < value <= 5000 else 0
+
+
+def _catalogue_row(bgm):
+    try:
+        return next(
+            (row for row in anibt.catalogue(bgmId=bgm) if row.get("bgm") == bgm), None
+        )
+    except (ValueError, OSError, httpx.HTTPError, KeyError, TypeError):
+        return None
+
+
+def _display_total(show, subject, episodes):
+    """Check a complete regular-episode list without changing download limits."""
+    rows = episodes["data"]
+    if not rows or len(rows) != episodes.get("total") or show.corrections:
+        return 0
+    if len({feed.offset for feed in show.feeds}) != 1:
+        return 0
+    offset = show.feeds[0].offset
+    numbers = [row.get("sort") for row in rows]
+    if not all(
+        type(n) in (int, float) and 0 < n <= 5000 and int(n) == n for n in numbers
+    ):
+        return 0
+    first = int(min(numbers))
+    if sorted(numbers) != list(range(first, first + len(rows))):
+        return 0
+    if (not offset and first != 1) or offset > 0:
+        return 0
+    total = first + len(rows) - 1 + offset
+    if first + offset < 1 or not _count(total):
+        return 0
+    count = _count(subject.get("eps"))
+    if not count:
+        row = _catalogue_row(show.bgm)
+        count = _count(row.get("total")) if row else 0
+    return total if count == len(rows) else 0
 
 
 def error(e):
@@ -77,6 +119,11 @@ class Engine:
         self.state = (
             json.loads(self.file.read_text()) if self.file.exists() else initial()
         )
+        # Normalize persisted feeds before optimistic comparisons with Show.
+        for entry in self.state["shows"].values():
+            if entry.get("kind") == "anime":
+                for source in entry["feeds"]:
+                    source["url"] = all_groups(source["url"])
         self.personal = personal.Personal(self)
         self.people = People(self)
         self.cache = {}
@@ -233,21 +280,27 @@ class Engine:
             return
         if s.automatic and not s.renew:
             if not s.total or not s.image:
-                rows = anibt.catalogue(bgmId=s.bgm)
-                if not rows:
-                    return
-                row = rows[0]
-                with self.lock:
-                    if st["shows"].get(key) != s.model_dump():
-                        return
-                    if not s.total and 0 < row["total"] <= 5000:
-                        st["shows"][key]["total"] = s.total = row["total"]
-                    if not s.image and row["image"]:
-                        st["shows"][key]["image"] = s.image = row["image"]
-                    st["status"].setdefault(key, {})["metadata"] = time.time()
-            return
+                row = _catalogue_row(s.bgm)
+                if row:
+                    with self.lock:
+                        if st["shows"].get(key) != s.model_dump():
+                            return
+                        if (
+                            not s.total
+                            and not s.feeds[0].offset
+                            and _count(row["total"])
+                        ):
+                            st["shows"][key]["total"] = s.total = row["total"]
+                        if not s.image and row["image"]:
+                            st["shows"][key]["image"] = s.image = row["image"]
+                        if s.total:
+                            st["status"].setdefault(key, {})["metadata"] = time.time()
+            if s.total:
+                return
         data = json.loads(fetch(f"{BGM}v0/subjects/{s.bgm}"))
-        eps = json.loads(fetch(f"{BGM}v0/episodes?subject_id={s.bgm}&type=0&limit=100"))
+        eps = json.loads(
+            fetch(f"{BGM}v0/episodes?subject_id={s.bgm}&type=0&limit=100", timeout=35)
+        )
         aired = [
             int(x["sort"])
             for x in eps["data"]
@@ -255,6 +308,8 @@ class Engine:
             and x["airdate"] <= date.today().isoformat()
             and int(x["sort"]) == x["sort"]
         ]
+        declared = _count(data.get("eps")) if not s.feeds[0].offset else 0
+        inferred = 0 if s.total or declared else _display_total(s, data, eps)
         related = (
             json.loads(fetch(f"{BGM}v0/subjects/{s.bgm}/subjects")) if s.renew else []
         )
@@ -263,8 +318,12 @@ class Engine:
                 return
             info = st["status"].setdefault(key, {})
             info.update(metadata=time.time(), aired=aired)
-            if not s.total and not s.feeds[0].offset and 0 < data.get("eps", 0) <= 5000:
-                st["shows"][key]["total"] = s.total = data["eps"]
+            if not s.total and declared:
+                st["shows"][key]["total"] = s.total = declared
+            if inferred:
+                info["displayTotal"] = inferred
+            else:
+                info.pop("displayTotal", None)
             for x in related:
                 if (
                     x["relation"] != "续集"
@@ -349,11 +408,15 @@ class Engine:
                 if not result.picks:
                     result.errors.append(release["reason"])
 
-    def scan_video(self, key, show, qb, remaining, scan):
+    def scan_video(self, key, show, qb, remaining, scan, targets=None):
         st = self.state
         try:
             guard(show)
-            result = self.review_video(key, show, scan)
+            result = self.review_video(key, show, scan, refresh=targets is not None)
+            if targets is not None:
+                result.picks = {
+                    n: row for n, row in result.picks.items() if n in targets
+                }
             have = {}
             if not result.errors and result.picks and remaining:
                 # Check the mount again after network I/O, before taking the
@@ -378,6 +441,9 @@ class Engine:
             entry["total"] = show.total = result.total
             busy = self.busy(key)
             info = result.status(show, busy)
+            previous = st["status"].get(key, {})
+            if previous.get("backfillPending"):
+                info["backfillPending"] = True
             st["status"][key] = info
             if video.finish(entry, info, busy):
                 self.log(key, "已入库", True)
@@ -386,20 +452,26 @@ class Engine:
                 return remaining
         return self.submit(key, show, qb, remaining, result.picks, have)
 
-    def scan(self, key, qb, remaining, scan=None):
+    def scan(self, key, qb, remaining, scan=None, *, targets=None):
         st = self.state
         with self.lock:
             if key not in st["shows"]:
                 return remaining
             s = parse_show(st["shows"][key])
         if isinstance(s, Video):
-            return self.scan_video(key, s, qb, remaining, scan or video.Scan())
+            return self.scan_video(key, s, qb, remaining, scan or video.Scan(), targets)
         try:
             self.metadata(key, s)
         except Exception as e:
             with self.lock:
                 self.log(key, "元数据更新失败 " + error(e))
-        rows, picks, errors, have, seen = self.evaluate(key, s)
+        rows, picks, errors, have, seen = self.evaluate(
+            key, s, refresh=targets is not None
+        )
+        if targets is not None:
+            picks = {
+                n: row for n, row in picks.items() if n in targets and n not in have
+            }
         with self.lock:
             if (
                 st["shows"].get(key) != s.model_dump()
@@ -424,7 +496,8 @@ class Engine:
             if time.time() - info["changed"] > 14 * 86400:
                 self.log(key, "14 天无新集", True)
             aired = set(info.get("aired", [])) if not s.feeds[0].offset else set()
-            expected = aired | set(range(1, latest + 1))
+            # A rolling RSS window can lose older releases between checks.
+            expected = aired | set(info.get("gaps", [])) | set(range(1, latest + 1))
             gaps = sorted(
                 n
                 for n in expected
@@ -648,6 +721,62 @@ class Engine:
                 ),
             )
 
+    def backfill_targets(self, key):
+        show = self.state["shows"].get(key, {})
+        info = self.state["status"].get(key, {})
+        if (
+            not show.get("enabled")
+            or show["kind"] not in ("anime", "series")
+            or info.get("finished")
+            or info.get("errors")
+            or not info.get("gaps")
+            or self.busy(key)
+        ):
+            return set()
+        return set(info["gaps"]) - set(show.get("skip", []))
+
+    def check_due(self, key, qb, remaining, scan):
+        with self.lock:
+            info = self.state["status"].get(key, {})
+            now = time.time()
+            last = info.get("at", 0)
+            show = self.state["shows"].get(key, {})
+            if show.get("kind") == "av" and upcoming(show.get("releaseDate")):
+                return remaining
+            regular = now - last >= self.state["interval"] * 60
+            manual = info.get("backfillPending", False)
+            due = now - max(last, info.get("backfillAt", 0)) >= BACKFILL_SECONDS
+            targets = self.backfill_targets(key) if manual or due or regular else set()
+            if not targets:
+                info.pop("backfillPending", None)
+            if manual and targets and not remaining:
+                return remaining
+            # A regular scan already covers all gaps. Extra passes must not
+            # postpone the normal schedule or upgrade existing episodes.
+            extra = bool(targets and (manual or (due and not regular and remaining)))
+            if not extra and not regular:
+                return remaining
+            if targets:
+                info["backfillAt"] = now
+                self.log(
+                    key,
+                    ("手动补齐" if manual else "定时补齐")
+                    + " "
+                    + str(sorted(targets)[:20]),
+                )
+        try:
+            if not extra:
+                return self.scan(key, qb, remaining, scan)
+            return self.scan(key, qb, remaining, scan, targets=targets)
+        finally:
+            with self.lock:
+                current = self.state["status"].get(key)
+                if extra and current is not None:
+                    if manual:
+                        current.pop("backfillPending", None)
+                    current.update(at=last, backfillAt=now)
+                self.save()
+
     def cycle(self):
         st = self.state
         with self.operations:
@@ -675,24 +804,22 @@ class Engine:
             self.people.check_due()
             remaining = recovery.capacity(st)
             scan = video.Scan()
-            for key in list(st["shows"]):
+            with self.lock:
+                keys = sorted(
+                    st["shows"],
+                    key=lambda k: not st["status"].get(k, {}).get("backfillPending"),
+                )
+            for key in keys:
                 if not st["live"]:
                     break
                 try:
                     if not st["shows"].get(key, {}).get("enabled"):
                         self.check_paused(key)
                         continue
-                    if (
-                        time.time() - st["status"].get(key, {}).get("at", 0)
-                        < st["interval"] * 60
-                    ):
-                        continue
-                    remaining = self.scan(key, qb, remaining, scan)
+                    remaining = self.check_due(key, qb, remaining, scan)
                 except Exception as e:
                     with self.lock:
                         self.log(key, error(e), True)
-                with self.lock:
-                    self.save()
         finally:
             qb.client.close()
 

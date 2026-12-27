@@ -62,6 +62,7 @@ async def life(app):
     with engine.file.with_suffix(".lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not PREVIEW:
+            private_sources.load_details(engine.file.with_suffix(".details.json"))
             Thread(target=engine.run, daemon=True).start()
         yield
 
@@ -112,6 +113,9 @@ def command(action, b):
         "refresh",
     ):
         raise ValueError("验收副本禁止调度和下载")
+    if action == "credit":
+        engine.people.resolve(b)
+        return {"ok": True}
     if action == "people":
         return engine.people.command(b)
     if action == "torrent":
@@ -197,6 +201,8 @@ def command(action, b):
                 st, compact=compact, readiness=b.get("_readiness") is True
             )
             items = summaries(snapshot, preview=PREVIEW)
+            if not PREVIEW and b.get("_credits") is True:
+                snapshot["_credits"] = engine.people.candidates()
             if compact:
                 del snapshot["status"]
             return JSONResponse(
@@ -256,6 +262,19 @@ def command(action, b):
                 st["avSource"] = private_sources.mode()
             else:
                 st["interval"] = max(1, min(1440, int(b["minutes"])))
+        elif action == "backfill":
+            if not st["live"]:
+                raise ValueError("请先恢复自动调度")
+            if not key and b.get("all") is not True:
+                raise ValueError("请选择待补齐的订阅")
+            keys = [i for i in ([key] if key else shows) if engine.backfill_targets(i)]
+            if not keys:
+                raise ValueError("当前没有可补齐的订阅")
+            for i in keys:
+                st["status"][i]["backfillPending"] = True
+            engine.save()
+            engine.wake.set()
+            return {"ok": True, "count": len(keys)}
         elif action == "refresh":
             if not key:
                 engine.people.request_check()
@@ -265,7 +284,9 @@ def command(action, b):
                 info = st["status"].setdefault(i, {})
                 info["at"] = 0
                 info.pop("localCheck", None)
-                if shows[i]["kind"] == "series":
+                if shows[i]["kind"] == "series" or (
+                    key and shows[i]["kind"] == "anime" and not shows[i].get("total")
+                ):
                     info.pop("metadata", None)
             engine.cache.clear()
         elif action == "pause":
@@ -280,6 +301,7 @@ def command(action, b):
                 shows[i]["enabled"] = bool(b["enabled"])
                 recovery.reset(engine, i)
                 info = st["status"].get(i, {})
+                info.pop("backfillPending", None)
                 info.pop("finished", None)
                 info.pop("localCheck", None)
         elif action == "rollback":

@@ -4,7 +4,7 @@ from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
 import regex as re
@@ -24,6 +24,20 @@ SUBTITLE_LABELS = frozenset(
 )
 
 
+def all_groups(url):
+    """Keep the subject and other feed options, including standby subjects."""
+    parts = urlsplit(url)
+    if parts.hostname != "anibt.net" or parts.path != "/rss/anime.xml":
+        return url
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if not any(k == "bgmId" and v.isdecimal() for k, v in query):
+        return url
+    kept = [(k, v) for k, v in query if k.casefold() not in {"groupslug", "groupid"}]
+    if len(kept) == len(query):
+        return url
+    return parts._replace(query=urlencode(kept)).geturl()
+
+
 class Source(BaseModel):
     url: str
     offset: int = 0
@@ -34,7 +48,7 @@ class Source(BaseModel):
         u = urlsplit(v)
         if u.scheme != "https" or not u.hostname or u.username or u.password:
             raise ValueError("请填写 HTTPS RSS 地址")
-        return v
+        return all_groups(v)
 
 
 class MediaKind(StrEnum):
@@ -260,12 +274,14 @@ def decide(show, r, index, have, busy, old):
     for rules, want in [(show.exclude, False), (show.include, True)]:
         for rule in rules:
             group, p = pattern(rule)
-            if (
-                group
-                and group.casefold() != r["group"].casefold()
-                and group.casefold() not in title.casefold()
-            ):
-                continue
+            if group:
+                # Imported group-specific codecs and subtitle labels are hints.
+                # Apply resolution requirements equally to every release.
+                if p in ("1080[Pp]", "1080[Pp]|1920x1080", "1920x1080"):
+                    p = r"(?i)1080p|1920x1080"
+                else:
+                    subtitle_bonus += 1000 * int(match(p) == want)
+                    continue
             # Preserve imported rules on disk. Only standalone subtitle labels
             # become preferences, never reinterpret arbitrary release regexes.
             if want and SUBTITLE_LABELS.issuperset(p.casefold().split("|")):
@@ -282,8 +298,6 @@ def decide(show, r, index, have, busy, old):
         ),
         0,
     )
-    if show.groups and not rank:
-        return "不在指定字幕组"
     if n in have and old and show.ceiling and old["score"] // 1000000 >= show.ceiling:
         return "已达目标质量"
     v = re.search(r"(?i)v(\d+)\b", r["version"] or title)

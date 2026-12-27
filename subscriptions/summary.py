@@ -2,6 +2,7 @@
 
 import re
 
+from .video.model import upcoming
 from .video.state import hint
 
 TYPES = {
@@ -24,6 +25,10 @@ def progress(kind, sub, info):
         return "等待检查" if kind == "series" else "—"
     count = len(info["have"])
     total = sub.get("total")
+    if kind == "anime" and not total:
+        estimate = info.get("displayTotal", 0)
+        if estimate >= max(info["have"] + info.get("gaps", []), default=0):
+            total = estimate
     unit = {
         "anime": "集",
         "series": "集",
@@ -55,7 +60,15 @@ def summaries(state, *, preview=False):
         info = state["status"].get(key, {})
         errors = info.get("errors", [])
         jobs = active.get(key, [])
-        if errors or any(j["state"] == "异常" for j in jobs):
+        if (
+            kind == "av"
+            and sub["enabled"]
+            and not jobs
+            and not info.get("finished")
+            and upcoming(sub.get("releaseDate"))
+        ):
+            status = "待发行"
+        elif errors or any(j["state"] == "异常" for j in jobs):
             status = "异常"
         elif jobs:
             status = "下载中"
@@ -64,7 +77,7 @@ def summaries(state, *, preview=False):
         elif not sub["enabled"]:
             status = "已暂停"
         elif info.get("gaps"):
-            status = "待补齐"
+            status = "补齐排队中" if info.get("backfillPending") else "待补齐"
         else:
             status = "订阅中"
         rows.append(
@@ -80,6 +93,17 @@ def summaries(state, *, preview=False):
                 enabled=sub["enabled"],
             )
         )
+        if kind == "anime" and info.get("gaps") and status in ("待补齐", "补齐排队中"):
+            gaps = info["gaps"]
+            rows[-1]["hint"] = (
+                "缺少第 "
+                + "、".join(map(str, gaps[:8]))
+                + (" 等" if len(gaps) > 8 else "")
+                + " 集"
+            )
         if kind in ("movie", "series", "av"):
             rows[-1]["hint"] = hint(kind, info, status, preview=preview)
+            if status == "待发行":
+                rows[-1]["progress"] = sub["releaseDate"] + " 发行"
+                rows[-1]["hint"] = "发行日起自动检索资源。"
     return sorted(rows, key=lambda x: (not x["enabled"], -x["updated"], x["title"]))
