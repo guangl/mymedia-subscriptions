@@ -23,7 +23,7 @@ from . import (
 from .io import QB, REMOTE, PendingStage, directory, fetch, guard, install
 from .model import SECONDARY, Show, all_groups, inventory, parse, select
 from .people.service import People
-from .providers import BGM, feed
+from .providers import bangumi_episodes, bangumi_related, bangumi_subject, feed
 from .video import library
 from .video import service as video
 from .video.archive import handoff, preparation
@@ -297,10 +297,8 @@ class Engine:
                             st["status"].setdefault(key, {})["metadata"] = time.time()
             if s.total:
                 return
-        data = json.loads(fetch(f"{BGM}v0/subjects/{s.bgm}"))
-        eps = json.loads(
-            fetch(f"{BGM}v0/episodes?subject_id={s.bgm}&type=0&limit=100", timeout=35)
-        )
+        data = bangumi_subject(s.bgm)
+        eps = bangumi_episodes(s.bgm)
         aired = [
             int(x["sort"])
             for x in eps["data"]
@@ -310,9 +308,7 @@ class Engine:
         ]
         declared = _count(data.get("eps")) if not s.feeds[0].offset else 0
         inferred = 0 if s.total or declared else _display_total(s, data, eps)
-        related = (
-            json.loads(fetch(f"{BGM}v0/subjects/{s.bgm}/subjects")) if s.renew else []
-        )
+        related = bangumi_related(s.bgm) if s.renew else []
         with self.lock:
             if st["shows"].get(key) != s.model_dump():
                 return
@@ -331,7 +327,7 @@ class Engine:
                     or any(v["bgm"] == x["id"] for v in st["shows"].values())
                 ):
                     continue
-                nxt = json.loads(fetch(f"{BGM}v0/subjects/{int(x['id'])}"))
+                nxt = bangumi_subject(int(x["id"]))
                 if nxt["platform"] != "TV":
                     continue
                 new = Show(

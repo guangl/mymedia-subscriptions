@@ -143,14 +143,23 @@ def _episodes(rows, season, closed, expected, now, series_id, *, tmdb=False):
 
 def _tmdb(series_id, season, now):
     path = f"season/{season}"
-    show = get("tmdb", f"/tv/{series_id}", append_to_response=path)
+    show = get(
+        "tmdb",
+        f"/tv/{series_id}",
+        operation=dict(op="tmdb_season", id=series_id, season=season, detail=False),
+        append_to_response=path,
+    )
     if type(show["id"]) is not int or show["id"] != series_id:
         raise ValueError("TMDB 剧集编号不匹配")
     seasons = _seasons(show["seasons"], "season_number")
     if season not in seasons:
         return 0, [], {}
     # Some responses omit the appended object, request just that season then.
-    detail = show.get(path) or get("tmdb", f"/tv/{series_id}/{path}")
+    detail = show.get(path) or get(
+        "tmdb",
+        f"/tv/{series_id}/{path}",
+        operation=dict(op="tmdb_season", id=series_id, season=season, detail=True),
+    )
     if type(detail["season_number"]) is not int or detail["season_number"] != season:
         raise ValueError("TMDB 季号不匹配")
     if "id" in seasons[season] and (
@@ -172,7 +181,12 @@ def _tmdb(series_id, season, now):
 
 
 def _tvmaze(series_id, season, now):
-    show = get("tvmaze", f"/shows/{series_id}", embed="seasons")
+    show = get(
+        "tvmaze",
+        f"/shows/{series_id}",
+        operation=dict(op="maze_show", id=series_id, seasons=True),
+        embed="seasons",
+    )
     if type(show["id"]) is not int or show["id"] != series_id:
         raise ValueError("TVmaze 剧集编号不匹配")
     seasons = _seasons(show["_embedded"]["seasons"], "number")
@@ -182,7 +196,11 @@ def _tvmaze(series_id, season, now):
     season_id = item["id"]
     if type(season_id) is not int or season_id <= 0:
         raise ValueError("TVmaze 季编号无效")
-    episodes = get("tvmaze", f"/seasons/{season_id}/episodes")
+    episodes = get(
+        "tvmaze",
+        f"/seasons/{season_id}/episodes",
+        operation=dict(op="maze_episodes", id=season_id),
+    )
     # A renewed show can have a completed season long before its successor airs.
     # TVmaze's endDate alone can be just the latest episode currently listed.
     ordered = item.get("episodeOrder")

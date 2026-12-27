@@ -327,8 +327,10 @@ def credits(kind, role, ref):
                 rows[code] = dict(kind="av", ref="av:" + code, title=code)
                 if day:
                     rows[code]["releaseDate"] = day
-            if not page.next_links or number == _PAGES or len(rows) >= _MAX_TITLES:
+            if not page.next_links or len(rows) >= _MAX_TITLES:
                 break
+            if number == _PAGES:
+                continue
             target = _path(site, profile, number + 1)
             # Reconstruct the URL, never request any href from the page.
             allowed = {target}

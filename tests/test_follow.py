@@ -7,7 +7,7 @@ import time
 import httpx
 import pytest
 
-from subscriptions import anibt, app, engine, io
+from subscriptions import anibt, app, engine, io, providers
 from subscriptions.engine import Engine
 from subscriptions.localization import localize
 from subscriptions.model import Show, inventory, migrate, parse, select
@@ -468,7 +468,7 @@ def test_missing_anime_total_is_display_only(
     subject = {"eps": declared, "total_episodes": 13}
     episodes = {"total": 12, "data": [{"sort": n} for n in range(first, first + 12)]}
     monkeypatch.setattr(
-        engine,
+        providers,
         "fetch",
         lambda url, **kw: json.dumps(episodes if "episodes?" in url else subject),
     )

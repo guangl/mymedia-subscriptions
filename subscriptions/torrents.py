@@ -95,13 +95,14 @@ def convert(magnet):
     ):
         raise ValueError("无效磁力链接")
     body = {"magnet": "magnet:?" + urlencode({"xt": ids}, doseq=True, safe=":")}
-    for attempt in range(2):
+    retried = False
+    while True:
         with httpx.stream(
             "POST", BASE + "magnet-to-torrent", headers=HEADERS, json=body, timeout=10
         ) as r:
             if r.status_code == 202:
                 delay = r.headers.get("Retry-After", "")
-                if attempt or not delay.isdigit() or not 1 <= int(delay) <= 5:
+                if retried or not delay.isdigit() or not 1 <= int(delay) <= 5:
                     raise ValueError("磁力解析排队中，请稍后重试")
             elif r.status_code == 200:
                 buf = bytearray()
@@ -114,4 +115,5 @@ def convert(magnet):
                 return bytes(buf)
             else:
                 raise ValueError("暂时无法转换磁力链接")
+        retried = True
         time.sleep(int(delay))

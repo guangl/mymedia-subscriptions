@@ -60,7 +60,11 @@ def test_legacy_and_organized_episodes_finish_one_subscription_without_downloadi
     assert box.worker.scan("k", box.qb, 5) == 5
     info = box.worker.state["status"]["k"]
     assert info["finished"] and info["have"] == list(range(1, 13))
-    assert not info["gaps"] and not box.adds and io.directory(s) == io.ROOT / "片名" / "Season 1"
+    assert (
+        not info["gaps"]
+        and not box.adds
+        and io.directory(s) == io.ROOT / "片名" / "Season 1"
+    )
 
 
 @pytest.mark.parametrize(

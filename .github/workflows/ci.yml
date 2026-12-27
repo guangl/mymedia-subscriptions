@@ -1,0 +1,27 @@
+name: Verify
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  subscriptions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/mymedia-metadata
+          path: .metadata
+      - uses: astral-sh/setup-uv@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          uv run --frozen ruff check subscriptions tests ci
+          uv run --frozen ruff format --check subscriptions tests ci
+          cargo build --locked --manifest-path .metadata/Cargo.toml
+          export MYMEDIA_TEST_METADATA_BIN="$PWD/.metadata/target/debug/mymedia-metadata"
+          bash ci/coverage.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage
+          path: coverage/

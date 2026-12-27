@@ -45,20 +45,39 @@ def _identifier(item, prop, pattern):
 
 
 def _by_name(query):
-    return [hit["show"] for hit in get("tvmaze", "/search/shows", q=query)[:20]]
+    return [
+        hit["show"]
+        for hit in get(
+            "tvmaze",
+            "/search/shows",
+            operation=dict(op="maze_shows", query=query),
+            q=query,
+        )[:20]
+    ]
 
 
 def _lookup(method, value):
     if method == "name":
         return _by_name(value)
     if method == "imdb":
-        resolved = get("tvmaze", "/lookup/shows", optional=True, imdb=value)
+        resolved = get(
+            "tvmaze",
+            "/lookup/shows",
+            optional=True,
+            operation=dict(op="maze_lookup", imdb=value),
+            imdb=value,
+        )
         if not resolved:
             return []
         value = resolved.get("id")
         if type(value) is not int or not 1 <= value < 10**12:
             return []
-    show = get("tvmaze", f"/shows/{value}", optional=True)
+    show = get(
+        "tvmaze",
+        f"/shows/{value}",
+        optional=True,
+        operation=dict(op="maze_show", id=int(value), seasons=False),
+    )
     return [show] if show and show.get("id") == int(value) else []
 
 
@@ -81,7 +100,7 @@ def _matches(show, maze, imdb, english, year):
     return bool(premiered) and name.casefold() == english.casefold()
 
 
-def _localized(query):
+def localized(query):
     text = converter.convert(_text(query))
     looked_up = {}
     for item in entities(text, _FILTER, aliases=True):
@@ -121,7 +140,7 @@ def _chinese(query, window):
     direct = _by_name(query)
     if direct:
         return [(show, "", 0) for show in direct]
-    return list(_localized(query))
+    return list(localized(query))
 
 
 def shows(query):

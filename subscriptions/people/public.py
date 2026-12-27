@@ -4,7 +4,7 @@ import re
 from time import monotonic
 
 from ..video.catalogue import clean_text
-from ..video.catalogue.request import get, tmdb_key
+from ..video.catalogue.request import get, use_tmdb
 from ..video.model import SOURCES, video_input
 from . import _tmdb, _tvmaze, _wikidata
 from .rules import REFS, identity, person_name, scope
@@ -29,7 +29,7 @@ def _reader(source):
 def search(kind, role, q):
     scope(dict(kind=kind, role=role), private_enabled=False)
     query = person_name(q)
-    source = "tmdb" if tmdb_key() else _DEFAULT[kind]
+    source = "tmdb" if use_tmdb() else _DEFAULT[kind]
     people = {}
     try:
         for number, name, hint in _PROVIDERS[source].search(_reader(source), query):

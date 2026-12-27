@@ -6,10 +6,11 @@ from itertools import batched
 from ..video.catalogue.wikidata import FILM_FILTER, LANGUAGES, claims, film_metadata
 
 
-def _items(read, query, limit, **options):
+def _items(read, query, limit, operation, **options):
     hits = read(
         "/w/api.php",
         format="json",
+        operation=operation,
         action="query",
         list="search",
         srsearch=query,
@@ -28,6 +29,7 @@ def _items(read, query, limit, **options):
         entries = read(
             "/w/api.php",
             format="json",
+            operation=dict(op="wiki_entities", ids=list(batch), aliases=False),
             action="wbgetentities",
             ids="|".join(batch),
             props="labels|claims|descriptions",
@@ -52,7 +54,12 @@ def search(read, query):
     text = query.replace('"', " ").replace("\\", " ").strip()
     if not text:
         return
-    for item in _items(read, f'inlabel:"{text}" haswbstatement:P31=Q5', 12):
+    for item in _items(
+        read,
+        f'inlabel:"{text}" haswbstatement:P31=Q5',
+        12,
+        dict(op="wiki_people", query=text),
+    ):
         if any(value.get("id") == "Q5" for value in claims(item, "P31")):
             yield (
                 item["id"],
@@ -64,7 +71,13 @@ def search(read, query):
 def credits(read, kind, role, number):
     prop = "P57" if role == "director" else "P161"
     query = f"haswbstatement:{prop}={number} haswbstatement:{FILM_FILTER}"
-    for item in _items(read, query, 48, srsort="create_timestamp_desc"):
+    for item in _items(
+        read,
+        query,
+        48,
+        dict(op="wiki_credits", id=number, director=role == "director"),
+        srsort="create_timestamp_desc",
+    ):
         if any(value.get("id") == number for value in claims(item, prop)):
             if film := film_metadata(item):
                 yield dict(ref=f"wikidata:{item['id']}", **film)

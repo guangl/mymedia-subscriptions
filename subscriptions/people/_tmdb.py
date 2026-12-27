@@ -10,7 +10,12 @@ def _id(value):
 
 
 def search(read, query):
-    people = read("/search/person", query=query, include_adult="false")["results"]
+    people = read(
+        "/search/person",
+        operation=dict(op="tmdb_people", query=query),
+        query=query,
+        include_adult="false",
+    )["results"]
     for row in people[:20]:
         if not _id(row.get("id")) or row.get("adult"):
             continue
@@ -26,7 +31,9 @@ def search(read, query):
 def _seasons(read, person_id, show_id, credit_id):
     # The person endpoint only gives an episode count. The individual credit
     # identifies regular seasons and/or the episodes of guest appearances.
-    detail = read(f"/credit/{credit_id}")
+    detail = read(
+        f"/credit/{credit_id}", operation=dict(op="tmdb_credit", id=credit_id)
+    )
     person, media = detail["person"], detail["media"]
     if (
         detail["id"] != credit_id
@@ -69,7 +76,11 @@ def _actor(row):
 def credits(read, kind, role, number):
     movie = kind == "movie"
     path = "movie_credits" if movie else "tv_credits"
-    person = read(f"/person/{number}", append_to_response=path)
+    person = read(
+        f"/person/{number}",
+        operation=dict(op="tmdb_credits", id=int(number), movie=movie),
+        append_to_response=path,
+    )
     if not _id(person["id"]) or person["id"] != int(number) or person.get("adult"):
         raise ValueError("TMDB 人物资料不匹配")
     entries = person[path]

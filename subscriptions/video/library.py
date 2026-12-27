@@ -64,7 +64,12 @@ def _overlap(left, right):
 def marked_root(path):
     if hasattr(os, "getxattr"):
         try:
-            if os.getxattr(path, "user.media-subscriptions-root", follow_symlinks=False) == b"1":
+            if (
+                os.getxattr(
+                    path, "user.media-subscriptions-root", follow_symlinks=False
+                )
+                == b"1"
+            ):
                 return True
         except OSError:
             pass

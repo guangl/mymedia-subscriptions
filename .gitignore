@@ -8,3 +8,6 @@ demo/
 .DS_Store
 .build/
 *.anibt
+
+/coverage/
+/.coverage*

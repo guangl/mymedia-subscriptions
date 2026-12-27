@@ -7,6 +7,7 @@ from contextlib import closing
 from email.utils import parsedate_to_datetime
 from threading import BoundedSemaphore
 from time import monotonic, time
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -27,6 +28,45 @@ _transport = httpx.HTTPTransport(trust_env=False)
 
 def tmdb_key() -> str:
     return os.getenv("TMDB_API_KEY", "").strip()
+
+
+def metadata_url():
+    return os.getenv("MYMEDIA_METADATA_URL", "").strip()
+
+
+def use_tmdb():
+    return bool(tmdb_key()) or (
+        bool(metadata_url()) and os.getenv("MYMEDIA_METADATA_TMDB") == "1"
+    )
+
+
+def remote(action, body, *, optional=False):
+    url = metadata_url()
+    token = os.getenv("MYMEDIA_METADATA_TOKEN", "")
+    try:
+        parts = urlsplit(url)
+        valid = (
+            parts.scheme in ("http", "https")
+            and parts.hostname
+            and parts.username is None
+            and parts.path in ("", "/")
+            and parts.port != 0
+            and not parts.query
+            and not parts.fragment
+            and not re.search(r"[\s\\]", url)
+        )
+    except ValueError:
+        valid = False
+    if not valid or not re.fullmatch(r"[!-~]+", token):
+        raise ValueError("请检查元数据服务地址和令牌")
+    request = httpx.Request(
+        "POST",
+        url.rstrip("/") + "/v1/" + action,
+        json=body,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        extensions={"timeout": httpx.Timeout(12, connect=4).as_dict()},
+    )
+    return _send(request, "metadata", optional)
 
 
 def _authenticate(headers: dict, params: dict):
@@ -52,7 +92,7 @@ def _backoff(value: str) -> float:
 
 
 def _read(source: str, response: httpx.Response, start: float):
-    label = SOURCES[source]
+    label = SOURCES.get(source, "元数据服务")
     if response.status_code == 429:
         retry = response.headers.get("Retry-After", "")
         _retry_at[source] = monotonic() + _backoff(retry)
@@ -77,7 +117,11 @@ def _read(source: str, response: httpx.Response, start: float):
         raise ValueError(f"{label} 返回的资料格式无效") from None
 
 
-def get(source: str, path: str, *, optional=False, **params):
+def get(source: str, path: str, *, optional=False, operation=None, **params):
+    if metadata_url():
+        if not operation:
+            raise ValueError("不支持的元数据查询")
+        return remote("subscriptions", operation, optional=optional)
     if source not in _BASE or not re.fullmatch(r"/[a-z0-9]+(?:[./][a-z0-9]+)*", path):
         raise ValueError("无效的影视资料来源")
     headers = {
@@ -86,23 +130,28 @@ def get(source: str, path: str, *, optional=False, **params):
     }
     if source == "tmdb":
         _authenticate(headers, params)
+    request = httpx.Request(
+        "GET",
+        _BASE[source] + path,
+        params=params,
+        headers=headers,
+        extensions={"timeout": httpx.Timeout(8, connect=4).as_dict()},
+    )
+    return _send(request, source, optional)
+
+
+def _send(request, source, optional):
+    label = SOURCES.get(source, "元数据服务")
     if not _slots.acquire(timeout=3):
         raise ValueError("影视资料来源繁忙，请稍后再试")
     try:
         start = monotonic()
         if start < _retry_at.get(source, 0):
-            raise ValueError(f"{SOURCES[source]} 请求过于频繁，请稍后再试")
-        request = httpx.Request(
-            "GET",
-            _BASE[source] + path,
-            params=params,
-            headers=headers,
-            extensions={"timeout": httpx.Timeout(8, connect=4).as_dict()},
-        )
+            raise ValueError(f"{label} 请求过于频繁，请稍后再试")
         with closing(_transport.handle_request(request)) as response:
             if optional and response.status_code == 404:
                 return None
-            if source == "tvmaze" and path == "/lookup/shows":
+            if source == "tvmaze" and request.url.path == "/lookup/shows":
                 # TVmaze resolves IMDb IDs with a 301. Only read the numeric ID,
                 # never request a provider-supplied URL or pass on its headers.
                 if response.status_code == 301:
@@ -115,6 +164,6 @@ def get(source: str, path: str, *, optional=False, **params):
                     return {"id": int(match[1])}
             return _read(source, response, start)
     except (httpx.HTTPError, OSError, UnicodeError):
-        raise ValueError(f"{SOURCES[source]} 暂时无法获取影视资料") from None
+        raise ValueError(f"{label} 暂时无法获取影视资料") from None
     finally:
         _slots.release()

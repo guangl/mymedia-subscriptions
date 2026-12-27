@@ -170,6 +170,8 @@ def refresh_preview(engine, key):
 
 def control_task(engine, action, tag, downloader):
     """Serialize user controls with delivery but allow state reads during the request."""
+    if action not in ("retry", "stop", "startTask", "deleteTask"):
+        raise ValueError("未知任务操作")
     with engine.operations:
         with engine.lock:
             job = engine.state["jobs"].get(tag)
@@ -218,7 +220,7 @@ def control_task(engine, action, tag, downloader):
                 ):
                     job.pop(flag, None)
                 job.update(state="等待下载器", error="")
-            elif action == "deleteTask":
+            else:
                 job["state"] = "取消"
                 engine.state["shows"][job["key"]]["skip"].append(job["n"])
             if job.get("kind") != "av":

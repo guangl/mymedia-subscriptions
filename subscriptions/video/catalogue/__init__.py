@@ -2,10 +2,11 @@
 
 import re
 
+from ...localization import chinese
 from ..model import IMAGE, SOURCES
-from .request import get, tmdb_key
+from .request import get, metadata_url, remote, use_tmdb
 from .seasons import check_season, episode_names, season_info
-from .series import shows
+from .series import localized, shows
 from .wikidata import movies
 
 __all__ = [
@@ -21,7 +22,7 @@ __all__ = [
 def _source(kind: str) -> str:
     if kind not in ("movie", "series"):
         raise ValueError("仅支持电影和电视剧检索")
-    if tmdb_key():
+    if use_tmdb():
         return "tmdb"
     return "wikidata" if kind == "movie" else "tvmaze"
 
@@ -51,8 +52,30 @@ def _tmdb(kind, q):
         )
 
 
-def _tvmaze(q):
-    for show, title, year in shows(q):
+def _remote_search(kind, q, source):
+    data = remote("search", dict(kind=kind, query=q, provider=source, language="zh-CN"))
+    rows = data["candidates"]
+    if not isinstance(rows, list) or (not rows and data["notes"]):
+        raise ValueError(f"{SOURCES[source]} 暂时无法获取影视资料")
+    if not rows and source == "tvmaze" and chinese(q):
+        yield from _tvmaze(localized(q))
+        return
+    pattern = r"Q[1-9][0-9]{0,11}" if source == "wikidata" else r"[1-9][0-9]{0,11}"
+    for row in rows[:20]:
+        if row["provider"] != source or not re.fullmatch(pattern, row["id"]):
+            raise ValueError("元数据服务返回的作品来源或编号不匹配")
+        year = row.get("year")
+        yield dict(
+            ref=f"{source}:{row['id']}",
+            title=row["title"],
+            originalTitle=row.get("original_title"),
+            image=row.get("cover_url"),
+            year=year if type(year) is int and 1870 <= year <= 2199 else 0,
+        )
+
+
+def _tvmaze(rows):
+    for show, title, year in rows:
         if type(show.get("id")) is not int:
             continue
         yield dict(
@@ -82,10 +105,12 @@ def search(kind: str, q: str, season: int = 1) -> list[dict]:
     if not q:
         return []
     try:
-        if source == "tmdb":
+        if metadata_url():
+            candidates = _remote_search(kind, q, source)
+        elif source == "tmdb":
             candidates = _tmdb(kind, q)
         elif source == "tvmaze":
-            candidates = _tvmaze(q)
+            candidates = _tvmaze(shows(q))
         else:
             candidates = movies(q)
         result = {}

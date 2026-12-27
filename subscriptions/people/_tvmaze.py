@@ -6,7 +6,9 @@ from ..video.catalogue import clean_text, release_year
 
 
 def search(read, query):
-    for result in read("/search/people", q=query)[:20]:
+    for result in read(
+        "/search/people", operation=dict(op="maze_people", query=query), q=query
+    )[:20]:
         person = result["person"]
         if type(person.get("id")) is not int:
             continue
@@ -33,7 +35,11 @@ def _regular(item):
 
 def credits(read, kind, role, number):
     cast = {}
-    for row in read(f"/people/{number}/castcredits", embed="show"):
+    for row in read(
+        f"/people/{number}/castcredits",
+        operation=dict(op="maze_credits", id=int(number), guest=False),
+        embed="show",
+    ):
         if row.get("self"):
             continue
         show = row["_embedded"]["show"]
@@ -43,7 +49,11 @@ def credits(read, kind, role, number):
 
     guests = {}
     recent = cast.copy()
-    for row in read(f"/people/{number}/guestcastcredits", embed="episode"):
+    for row in read(
+        f"/people/{number}/guestcastcredits",
+        operation=dict(op="maze_credits", id=int(number), guest=True),
+        embed="episode",
+    ):
         if row.get("self"):
             continue
         episode = row["_embedded"]["episode"]
@@ -54,7 +64,11 @@ def credits(read, kind, role, number):
             recent[uid] = max(recent.get(uid, ""), clean_text(episode.get("airdate")))
 
     for uid in sorted(recent, key=lambda i: (recent[i], i), reverse=True)[:10]:
-        show = read(f"/shows/{uid}", embed="seasons")
+        show = read(
+            f"/shows/{uid}",
+            operation=dict(op="maze_show", id=uid, seasons=True),
+            embed="seasons",
+        )
         if type(show["id"]) is not int or show["id"] != uid:
             raise ValueError("TVmaze 剧集编号不匹配")
         if show.get("type") not in ("Scripted", "Animation"):

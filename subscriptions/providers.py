@@ -10,6 +10,7 @@ from .io import fetch
 from .localization import localize
 from .model import MediaKind
 from .video import service as video
+from .video.catalogue.request import metadata_url, remote
 from .video.model import KINDS
 
 BGM = "https://api.bgm.tv/"
@@ -32,13 +33,51 @@ def poster_url(row, entry):
     return match[1] + ".jpg" if match else row.get("poster") or src
 
 
-def bangumi(q):
-    data = json.loads(
-        fetch(
-            BGM
-            + ("search/subject/" + quote(q, safe="") + "?type=2" if q else "calendar")
+def bangumi_subject(uid):
+    if metadata_url():
+        return remote(
+            "work/document",
+            dict(
+                provider="bangumi",
+                movie=False,
+                language="zh-CN",
+                operation={"work": dict(id=str(uid), basic=True)},
+            ),
         )
+    return json.loads(fetch(f"{BGM}v0/subjects/{uid}"))
+
+
+def bangumi_episodes(uid):
+    if metadata_url():
+        return remote("subscriptions", dict(op="bangumi_episodes", id=uid))
+    return json.loads(
+        fetch(f"{BGM}v0/episodes?subject_id={uid}&type=0&limit=100", timeout=35)
     )
+
+
+def bangumi_related(uid):
+    if metadata_url():
+        return remote("subscriptions", dict(op="bangumi_related", id=uid))
+    return json.loads(fetch(f"{BGM}v0/subjects/{uid}/subjects"))
+
+
+def bangumi(q):
+    if metadata_url():
+        operation = (
+            dict(op="bangumi_search", query=q) if q else dict(op="bangumi_calendar")
+        )
+        data = remote("subscriptions", operation)
+    else:
+        data = json.loads(
+            fetch(
+                BGM
+                + (
+                    "search/subject/" + quote(q, safe="") + "?type=2"
+                    if q
+                    else "calendar"
+                )
+            )
+        )
     rows = data.get("list", []) if q else [x for day in data for x in day["items"]]
     return [
         dict(
