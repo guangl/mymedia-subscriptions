@@ -187,6 +187,8 @@ def new_job(key, show, release):
     job = dict(**release, key=key, tag=tag, state="提交中", at=time.time(), progress=0)
     if isinstance(show, Video):
         job["kind"] = show.kind
+        if show._english:
+            job["_movieLabel"] = [show.ref, show.year, show._english]
     return job
 
 

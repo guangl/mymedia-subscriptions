@@ -225,6 +225,11 @@ def _revision(show, job, previous, current, dest, height, probe):
 def publish(show, job, previous, src, files, dest, probe, directory, *, extras=()):
     n = job["n"]
     anime = show.kind == "anime"
+    # Recheck the actual file even after a restart, without a live catalogue call.
+    if show.kind == "movie" and "_movieLabel" in job:
+        ref, year, label = job["_movieLabel"]
+        if (ref, year) == (show.ref, show.year):
+            show._english = label
     if not anime and matching.match(show, src.stem) != n:
         raise ValueError("视频文件与订阅不匹配，请人工确认")
     try:

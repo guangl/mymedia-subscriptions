@@ -954,3 +954,44 @@ def test_slow_transfers_allow_reads_but_serialize_conflicting_writes(
     assert not snapshot()["live"]
     assert sandbox.actions == ["torrents/add"]
     assert (sandbox.path / DESTINATIONS["movie"]).exists() == (action == "install")
+
+
+@pytest.mark.parametrize(
+    "scenario", ["restart", "wrong_year", "changed_ref", "already_present"]
+)
+def test_english_movie_match_survives_restart_and_rechecks_file(
+    sandbox, monkeypatch, scenario
+):
+    movie = dict(MOVIE, ref="wikidata:Q701", originalTitle="灯台")
+    monkeypatch.setattr(resources, "english_film_title", lambda show: "Demo Beacon")
+    indexer = sandbox.indexer
+
+    def source(request):
+        if request.url.params.get("query") in ("灯塔", "灯台"):
+            return httpx.Response(200, json=[])
+        return indexer(request)
+
+    monkeypatch.setattr(sandbox, "indexer", source)
+    if scenario == "already_present":
+        shutil.copyfile(sandbox.sample, sandbox.path / "movie/Demo.Beacon.2026.mkv")
+    app.command("save", {"show": movie})
+    app.command("start", {"stopped": True})
+    app.engine.cycle()
+    if scenario == "already_present":
+        assert not sandbox.tasks and snapshot()["items"][0]["status"] == "已完成"
+        return
+    [tag] = sandbox.tasks
+    assert "_movieLabel" not in snapshot()["jobs"][tag]
+    sandbox.restart(monkeypatch)
+    if scenario == "changed_ref":
+        app.st["jobs"][tag]["_movieLabel"][0] = "wikidata:Q702"
+    src = sandbox.stage(
+        tag, "Demo.Beacon.2024" if scenario == "wrong_year" else STEMS["movie"]
+    )
+    dest = sandbox.path / "movie/灯塔 (2026)/灯塔 (2026).mkv"
+    app.engine.cycle()
+    if scenario in ("wrong_year", "changed_ref"):
+        assert app.st["jobs"][tag]["state"] == "异常" and not dest.exists()
+        return
+    assert app.st["jobs"][tag]["state"] == "完成"
+    assert dest.read_bytes() == src.read_bytes()

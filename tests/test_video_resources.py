@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from subscriptions.video import resources
+from subscriptions.video.catalogue import wikidata
 from subscriptions.video.matching import select
 from subscriptions.video.model import Video
 
@@ -372,3 +373,82 @@ def test_no_public_indexer_is_cached_and_never_means_all(configured, film, drama
         rows, errors = resources.releases(show, {})
         assert not rows and "公开" in errors[0]
     assert len(requests) == 1 and requests[0].url.path.endswith("/indexer")
+
+
+@pytest.mark.parametrize(
+    "wrong", ["", "id", "year", "title", "type", "unsafe", "missing"]
+)
+def test_fallback_uses_only_an_english_label_for_the_same_film(
+    network, monkeypatch, wrong
+):
+    pending, requests = network
+    show = Video(
+        kind="movie",
+        title="超辉夜姬！",
+        originalTitle="超かぐや姫!",
+        year=2026,
+        ref="wikidata:Q136708889",
+    )
+    before = show.model_dump()
+    qid = "Q136708889"
+
+    def claim(value):
+        return [{"mainsnak": {"datavalue": {"value": value}}}]
+
+    entity = dict(
+        id="Q99" if wrong == "id" else qid,
+        labels={
+            "zh-cn": {"value": "其他" if wrong == "title" else show.title},
+            "en": {
+                "value": "https://invalid.example/"
+                if wrong == "unsafe"
+                else "Cosmic Princess Kaguya!"
+            },
+        },
+        claims={
+            "P31": claim({"id": "Q5" if wrong == "type" else "Q11424"}),
+            "P577": claim(
+                {
+                    "time": "+2025-01-01" if wrong == "year" else "+2026-01-22",
+                    "precision": 11,
+                }
+            ),
+            "P1476": claim(
+                {"text": "其他" if wrong == "title" else show.originalTitle}
+            ),
+        },
+    )
+
+    def metadata(source, path, **params):
+        assert source == "wikidata" and params["ids"] == qid
+        assert params["operation"] == {
+            "op": "wiki_entities",
+            "ids": [qid],
+            "aliases": False,
+        }
+        return {"entities": {} if wrong == "missing" else {qid: entity}}
+
+    wikidata._film_labels.cache_clear()
+    monkeypatch.setattr(wikidata, "get", metadata)
+    pending.extend([[], [dict(FILM, title="超辉夜姬 超时空辉夜姬 [Movie].mp4")]])
+    if not wrong:
+        pending.append(
+            [
+                dict(FILM, title=title)
+                for title in (
+                    "Cosmic Princess Kaguya! (2025)",
+                    "Cosmic Princess Kaguya! (2026) [wikidata:Q123]",
+                    "Cosmic Princess Kaguya! (2026) OST",
+                    "[Group][Cosmic Princess Kaguya][2026][HEVC-10bit 1080p AAC][CHS_JP][MKV]",
+                )
+            ]
+        )
+    rows, errors = resources.releases(show, {})
+    wikidata._film_labels.cache_clear()
+    assert not errors and show.model_dump() == before
+    if wrong:
+        assert not rows and len(requests) == 2 and not show._english
+    else:
+        assert len(rows) == 1 and "CHS_JP" in rows[0]["title"]
+        assert parse_qs(urlsplit(requests[-1]).query)["q"] == ["Cosmic Princess Kaguya"]
+        assert select(show, rows, set(), set())[1][1]["url"] == MAGNET

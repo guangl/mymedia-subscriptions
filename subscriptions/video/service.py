@@ -152,6 +152,9 @@ def review(
             retained = consumed_discs(history)
     else:
         releases, errors = resources.releases(show, scan.releases)
+    if show._english and not preview:
+        # A copy organized under the English title also satisfies this subscription.
+        result.have.update(library.inventory(show, scan.libraries))
     if retained:
         releases = [
             r

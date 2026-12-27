@@ -77,6 +77,8 @@ def work_names(show):
             (show.originalTitle, show.title),
         ):
             names.add(canonical(f"{a} {b}"))
+    if show.kind == "movie" and show._english:
+        names.add(canonical(show._english))
     return names
 
 

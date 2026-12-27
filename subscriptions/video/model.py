@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from unicodedata import normalize
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from ..model import Show, Subscription
 from . import av
@@ -51,6 +51,8 @@ def upcoming(value):
 
 
 class Video(Subscription):
+    # Never set from client input or serialized as a subscription edit.
+    _english: str = PrivateAttr(default="")
     kind: Literal["movie", "series", "av"]
     ref: str = Field(max_length=90)
     releaseDate: str = Field(default="", exclude_if=lambda value: not value)

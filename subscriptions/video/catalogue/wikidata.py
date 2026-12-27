@@ -12,6 +12,7 @@ __all__ = [
     "claim_values",
     "claims",
     "entities",
+    "english_film_title",
     "film_metadata",
     "first_year",
     "movies",
@@ -67,7 +68,7 @@ def film_metadata(item: dict) -> dict | None:
         None,
     )
     title = next((name for name in names if name), original)
-    # The release matcher has two title slots. Preserve a distinct original
+    # The subscription stores two titles. Preserve a distinct original
     # title, but use the English label when both slots would be identical.
     english = labels.get("en", {}).get("value")
     if (
@@ -81,6 +82,46 @@ def film_metadata(item: dict) -> dict | None:
     return dict(
         title=title, originalTitle=original or title, year=first_year(item, "P577")
     )
+
+
+@lru_cache(maxsize=128)
+def _film_labels(qid, window):
+    item = get(
+        "wikidata",
+        "/w/api.php",
+        format="json",
+        operation=dict(op="wiki_entities", ids=[qid], aliases=False),
+        action="wbgetentities",
+        ids=qid,
+        props="labels|claims",
+        languages="|".join(LANGUAGES),
+    )["entities"][qid]
+    if item.get("id") != qid:
+        return None, ""
+    return film_metadata(item), item["labels"]["en"]["value"]
+
+
+def english_film_title(show):
+    """An extra lookup must never turn a namesake into a trusted alias."""
+    if show.kind != "movie" or not show.year or not show.ref.startswith("wikidata:Q"):
+        return ""
+    try:
+        info, label = _film_labels(show.ref.split(":")[1], int(monotonic() // 3600))
+        if (
+            info
+            and show.year == info["year"]
+            and (
+                show.title == info["title"]
+                or show.originalTitle == info["originalTitle"]
+            )
+            and isinstance(label, str)
+            and label.isprintable()
+            and 0 < len(label.strip()) <= 300
+        ):
+            return label.strip()
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        pass
+    return ""
 
 
 def entities(query: str, classes: str, *, aliases=False):

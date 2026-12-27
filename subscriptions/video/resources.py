@@ -15,7 +15,8 @@ import httpx
 
 from ..io import fetch
 from . import archive
-from .matching import TMDB, match
+from .catalogue.wikidata import english_film_title
+from .matching import TMDB, canonical, match
 
 PUBLIC = "https://torrents-csv.com/service/search"
 HASH = re.compile(r"[a-fA-F0-9]{40}")
@@ -460,7 +461,8 @@ def _indexed(show, cache):
 
     number = cache.get("replacement")
     scanned = []
-    for alias in aliases:
+
+    def lookup(alias):
         key = (scope, ids, show.kind, alias)
         result = cache.get(key)
         if result is None or (result.error and monotonic() >= result.retry_at):
@@ -468,20 +470,31 @@ def _indexed(show, cache):
             # results while starting no further network requests in this scan.
             if blocked := _blocked(cache, scope):
                 errors.append(blocked)
-                continue
+                return
             result = cache[key] = _lookup(
                 alias, show.kind, connection, ids, cache, scope
             )
         scanned.extend(result.rows)
         if result.error:
             errors.append(result.error)
-        if number is None and len(aliases) > 1 and alias == aliases[0]:
-            # Healthy regular scans stop on the first active alias. Recovery
-            # also needs hashes available only under the localized title.
-            rows = _verified(show, scanned)
-            if any(row.get("seeders") != 0 for row in rows):
+
+    for alias in aliases:
+        lookup(alias)
+        rows = _verified(show, scanned, number)
+        if number is None and any(row.get("seeders") != 0 for row in rows):
+            return rows, []
+
+    # Recovery also needs alternatives to a stalled but apparently seeded hash.
+    if not errors and show.kind == "movie":
+        english = english_film_title(show)
+        if canonical(english) not in {"", *(canonical(name) for name in aliases)}:
+            try:
+                _validate_query(english, show.kind)
+            except ValueError:
                 return rows, []
-    rows = _verified(show, scanned, number)
+            show._english = english
+            lookup(english)
+            rows = _verified(show, scanned, number)
     if any(row.get("seeders") != 0 for row in rows):
         return rows, []
     return rows, list(dict.fromkeys(errors))
