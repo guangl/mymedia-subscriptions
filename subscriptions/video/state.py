@@ -1,5 +1,7 @@
 """Keep private delivery data and internal indexer details off the wire."""
 
+import re
+
 from ..people.rules import visible
 from . import av
 from .av.sources import (
@@ -148,6 +150,21 @@ def hint(kind, info, status, *, preview=False):
             )
         if "无法核实该季已播集数，稍后再试" in errors:
             return "暂时无法核实已播集数，已暂停本次匹配。"
+        for error in errors:
+            # Only show known labels and status codes, never raw upstream text.
+            if match := re.fullmatch(
+                r"(Prowlarr|Torrents\.csv) 索引请求失败（HTTP ([1-5][0-9]{2})）", error
+            ):
+                return f"{match[1]} 资源索引请求失败（HTTP {match[2]}）。"
+            if re.fullmatch(
+                r"(Prowlarr|Torrents\.csv) (索引请求超时|无法连接索引服务)", error
+            ):
+                return error + "。"
+            if error in (
+                "请检查 Prowlarr 地址与 API Key",
+                "请在 Prowlarr 启用公开 BT 索引站",
+            ):
+                return error + "。"
         if any("Prowlarr" in e or "Torrents.csv" in e for e in errors):
             return "无法访问资源索引，请检查来源配置或稍后重试。"
         return "请检查媒体库的挂载、标记文件和剩余空间。"

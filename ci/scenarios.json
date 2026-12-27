@@ -541,6 +541,7 @@
   "tests.test_video_resources.test_prowlarr_filters_public_ids_and_removes_tracker_and_credentials",
   "tests.test_video_resources.test_prowlarr_local_categories_can_accompany_a_standard_one",
   "tests.test_video_resources.test_prowlarr_source_cache_expires_on_key_change_or_timeout",
+  "tests.test_video_resources.test_public_index_drops_dangling_negation_without_changing_identity",
   "tests.test_video_resources.test_public_search_requires_confirmed_movie_and_reuses_rows",
   "tests.test_video_resources.test_release_alias_fallback_and_cache",
   "tests.test_video_subscriptions.test_compact_state_preserves_management_and_backup_but_drops_release_history",

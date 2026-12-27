@@ -271,7 +271,12 @@ def _search(title, kind, connection=None, indexers=None, deadline=None):
     if connection:
         rows = _prowlarr(title, kind, connection, indexers, deadline)
     else:
-        url = PUBLIC + "?" + urlencode({"q": title, "size": 100})
+        # A trailing ! can be parsed as an incomplete NOT by the public index.
+        # Keep both original names intact for release and file verification.
+        query = title.rstrip("!！").rstrip()
+        if not query:
+            raise _Unavailable("Torrents.csv 缺少有效的检索词")
+        url = PUBLIC + "?" + urlencode({"q": query, "size": 100})
         rows = json.loads(fetch(url))["torrents"]
     if not isinstance(rows, list):
         raise ValueError("无效的索引响应")

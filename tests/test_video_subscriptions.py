@@ -288,6 +288,19 @@ def test_status_explains_gaps_without_repeating_private_release_details(
     assert "secret-name" not in json.dumps(snapshot())
     isolated.state["status"][movie] = dict(at=5, errors=["Prowlarr HTTP 500"])
     assert "资源索引" in item(movie)["hint"]
+    for error in (
+        "Torrents.csv 索引请求失败（HTTP 500）",
+        "Torrents.csv 索引请求超时",
+        "Prowlarr 无法连接索引服务",
+        "请在 Prowlarr 启用公开 BT 索引站",
+    ):
+        isolated.state["status"][movie]["errors"] = [error]
+        assert (
+            item(movie)["hint"]
+            == error.replace(" 索引请求失败", " 资源索引请求失败") + "。"
+        )
+        isolated.state["status"][movie]["errors"] = [error + " secret"]
+        assert "secret" not in item(movie)["hint"]
     monkeypatch.setattr(app, "PREVIEW", False)
     isolated.state["status"][movie] = dict(at=5, selected=True)
     assert "等待提交下载" in item(movie)["hint"]

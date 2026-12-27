@@ -92,6 +92,28 @@ def test_public_search_requires_confirmed_movie_and_reuses_rows(network, film):
     assert parse_qs(urlsplit(url).query) == dict(q=["Sintel"], size=["100"])
 
 
+def test_public_index_drops_dangling_negation_without_changing_identity(network, film):
+    pending, requests = network
+    film.originalTitle = "超かぐや姫!"
+    film.title = "超辉夜姬！"
+    film.year = 2026
+    pending.extend(
+        [
+            [dict(FILM, title="超かぐや姫！ (2025)")],
+            [dict(FILM, title="超辉夜姬！ (2026)")],
+        ]
+    )
+    rows, errors = resources.releases(film, {})
+    assert not errors and [r["title"] for r in rows] == ["超辉夜姬！ (2026)"]
+    assert [parse_qs(urlsplit(url).query)["q"][0] for url in requests] == [
+        "超かぐや姫",
+        "超辉夜姬",
+    ]
+    assert (film.originalTitle, film.title) == ("超かぐや姫!", "超辉夜姬！")
+    with pytest.raises(ValueError):
+        list(resources._search("!！", "movie"))
+
+
 @pytest.mark.parametrize("first", [[], [dict(FILM, seeders=0)]])
 def test_release_alias_fallback_and_cache(network, film, first):
     pending, requests = network
