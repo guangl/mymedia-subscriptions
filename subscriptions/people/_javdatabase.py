@@ -207,27 +207,26 @@ def credits(kind, role, ref, *, with_identity=False):
     slug = ref.removeprefix(_PREFIX)
     if not ref.startswith(_PREFIX) or not re.fullmatch(SLUG, slug):
         raise ValueError(private._ERROR)
-    deadline = monotonic() + 25
+    visited = set()
     codes = {}
     owner = None
     try:
-        for n in range(1, private._PAGES + 1):
+        deadline = monotonic() + private._CATALOGUE_TIMEOUT
+        n = 0
+        while True:
+            n += 1
             data = _read(slug, n, deadline)
             if owner and owner != (data.names, data.native):
                 raise sources.Unavailable
             owner = (data.names, data.native)
             codes.update(data.codes)
             target = _path(slug, n + 1)
-            if len(codes) >= private._MAX_TITLES or not data.links.intersection(
-                {target, sources._JAVDATABASE + target}
-            ):
+            if not data.links.intersection({target, sources._JAVDATABASE + target}):
                 break
+            private._check_progress(visited, data.codes)
     except private._FAILURE:
         raise ValueError(private._ERROR) from None
-    works = [
-        dict(kind="av", ref="av:" + code, title=code)
-        for code in list(codes)[: private._MAX_TITLES]
-    ]
+    works = [dict(kind="av", ref="av:" + code, title=code) for code in codes]
     if with_identity:
         names, native = owner
         return works, sorted({_alias(name) for name in names | native})

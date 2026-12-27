@@ -3,7 +3,11 @@
 import base64
 import json
 import re
+from html import unescape
 from urllib.parse import parse_qsl
+from xml.etree.ElementTree import ParseError
+
+from defusedxml.ElementTree import fromstring
 
 from .identity import matches
 
@@ -81,6 +85,55 @@ def from_bay(body, code):
         if not re.fullmatch("5[0-9]{2}", str(item.get("category"))):
             continue
         entries.append(dict(item, infohash=item.get("info_hash"), seeders=int(seeds)))
+    return _rank(entries, code)
+
+
+def from_knaben(body, code):
+    data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("hits"), list):
+        raise ValueError("无效的索引响应")
+    entries = []
+    for item in data["hits"][:100]:
+        if (
+            not isinstance(item, dict)
+            or item.get("category") != "XXX"
+            or item.get("unsafe")
+            or item.get("banned")
+        ):
+            continue
+        # Ignore upstream URLs, descriptions and tracker parameters.
+        entries.append(
+            dict(
+                item,
+                name=item.get("title"),
+                infohash=item.get("hash"),
+                seeders=item.get("liveSeeders", item.get("seeders")),
+            )
+        )
+    return _rank(entries, code)
+
+
+def from_tokyo(body, code):
+    try:
+        root = fromstring(body, forbid_dtd=True)
+    except ParseError as exc:
+        raise ValueError("无效的订阅源") from exc
+    if root.tag != "rss" or root.find("channel") is None:
+        raise ValueError("无效的订阅源")
+    entries = []
+    for item in root.findall("./channel/item")[:150]:
+        if item.findtext("category") != "JAV":
+            continue
+        description = item.findtext("description", "")
+        links = re.findall(r'<a href="(magnet:\?[^"<>]+)"', description)
+        if len(links) != 1 or not (magnet := _magnet(unescape(links[0]))):
+            continue
+        url, name = magnet
+        if name and not matches(name, code):
+            continue
+        entries.append(
+            dict(name=item.findtext("title"), infohash=url.rsplit(":", 1)[1])
+        )
     return _rank(entries, code)
 
 

@@ -20,8 +20,8 @@ _ORIGIN = {"javdb": "https://javdb.com", "javbus": "https://www.javbus.com"}
 _PREFIX = {"javdb": "/actors/", "javbus": "/star/"}
 _ERROR = "私密人物来源暂不可用或需验证"
 _FAILURE = (sources.Unavailable, httpx.HTTPError, OSError, ValueError)
-_PAGES = 3
-_MAX_TITLES = 48
+# Leave time for the gateway to return a complete response within 180 seconds.
+_CATALOGUE_TIMEOUT = 165
 _VOID = set(
     "area base br col embed hr img input link meta param source track wbr".split()
 )
@@ -295,17 +295,28 @@ def _path(site, profile, page):
     return profile + ("?locale=zh" if page == 1 else f"?page={page}&locale=zh")
 
 
+def _check_progress(visited, codes):
+    # Some sources repeat a page even though the next URL keeps advancing.
+    signature = frozenset(codes)
+    if signature in visited:
+        raise sources.Unavailable
+    visited.add(signature)
+
+
 def credits(kind, role, ref):
     _guard(kind, role)
     if not isinstance(ref, str) or not (match := _REF.fullmatch(ref)):
         raise ValueError("无效的私密人物编号")
     site, key = match.groups()
     profile = _PREFIX[site] + key
-    deadline = monotonic() + 32
+    visited = set()
     rows = {}
     links = {}
     try:
-        for number in range(1, _PAGES + 1):
+        deadline = monotonic() + _CATALOGUE_TIMEOUT
+        number = 0
+        while True:
+            number += 1
             path = _path(site, profile, number)
             page, html = _read(site, path, deadline)
             # No redirects are allowed. An actor catalogue must identify itself
@@ -324,13 +335,14 @@ def credits(kind, role, ref):
             if not codes:
                 raise sources.Unavailable
             for code, day in codes.items():
-                rows[code] = dict(kind="av", ref="av:" + code, title=code)
+                row = rows.setdefault(
+                    code, dict(kind="av", ref="av:" + code, title=code)
+                )
                 if day:
-                    rows[code]["releaseDate"] = day
-            if not page.next_links or len(rows) >= _MAX_TITLES:
+                    row.setdefault("releaseDate", day)
+            if not page.next_links:
                 break
-            if number == _PAGES:
-                continue
+            _check_progress(visited, codes)
             target = _path(site, profile, number + 1)
             # Reconstruct the URL, never request any href from the page.
             allowed = {target}
@@ -349,4 +361,4 @@ def credits(kind, role, ref):
     except _FAILURE:
         raise ValueError(_ERROR) from None
     sources.remember_details(links)
-    return list(rows.values())[:_MAX_TITLES]
+    return list(rows.values())

@@ -323,7 +323,7 @@ def test_fallback_stays_on_private_sources_and_never_crosses_ids(network):
     assert calls == [DB_SEARCH, BUS_SEARCH, BUS_PROFILE, BUS_PROFILE + "/2"]
 
 
-def test_page_limit_and_ordered_canonical_codes_without_mixed_cards(network):
+def test_all_pages_keep_ordered_canonical_codes_without_mixed_cards(network):
     calls, responses = network
     responses[DB_PROFILE] = profile(
         card("first", "zzz005"),
@@ -334,16 +334,21 @@ def test_page_limit_and_ordered_canonical_codes_without_mixed_cards(network):
         '<div class="related">' + card("suggestion", "ZZZ-888") + "</div>",
         next_page="?locale=zh&amp;page=2",
     )
-    for page in [2, 3]:
-        responses[DB + f"/actors/demo?page={page}&locale=zh"] = profile(
-            card("older", f"ZZZ-{6 - page:03}"),
-            next_page=f"/actors/demo?page={page + 1}&amp;locale=zh",
+    for page in [2, 3, 4]:
+        responses[DB + f"/actors/demo?page={page}&locale=zh"] = (
+            profile(
+                card(f"older{page}", f"ZZZ-{6 - page:03}"),
+                next_page=f"/actors/demo?page={page + 1}&amp;locale=zh"
+                if page < 4
+                else "",
+            )
+            + HIDDEN_AUTH
         )
     assert private.credits("av", "actress", "javdb:demo") == [
         dict(kind="av", title=code, ref="av:" + code)
-        for code in ("ZZZ-005", "ZZZ-004", "ZZZ-003")
+        for code in ("ZZZ-005", "ZZZ-004", "ZZZ-003", "ZZZ-002")
     ]
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 @pytest.mark.parametrize(
@@ -413,16 +418,52 @@ def test_search_empty_and_limits_do_not_expand_to_unverified_names(network):
     assert len(private.search("av", "actress", NAME)) == 30
 
 
-def test_titles_bounded_and_later_pages_ignored_after_limit(network):
+def test_collects_every_credit_before_returning_and_saves_last_detail(network):
     calls, responses = network
-    responses[DB_PROFILE] = profile(
-        *(card(str(i), f"ZZZ-{i}") for i in range(150, 100, -1)),
-        next_page="/actors/demo?page=2",
-    )
+    for page in range(1, 6):
+        path = DB_PROFILE if page == 1 else DB + f"/actors/demo?page={page}&locale=zh"
+        start = 100 + (page - 1) * 30
+        responses[path] = profile(
+            *(card(str(i), f"ZZZ-{i}") for i in range(start, start + 31)),
+            next_page=f"?page={page + 1}" if page < 5 else "",
+        )
     rows = private.credits("av", "actress", "javdb:demo")
-    assert len(rows) == 48
-    assert rows[0]["title"] == "ZZZ-150" and rows[-1]["title"] == "ZZZ-103"
-    assert calls == [DB_PROFILE]
+    assert [row["title"] for row in rows] == [f"ZZZ-{i}" for i in range(100, 251)]
+    assert len(calls) == 5 and "250" in sources._links.values()
+
+
+def test_repeated_pages_and_timeout_do_not_commit_partial_results(network, monkeypatch):
+    calls, responses = network
+    responses[DB_PROFILE] = profile(card(), next_page="?page=2")
+    responses[DB + "/actors/demo?page=2&locale=zh"] = profile(
+        card(), next_page="?page=3"
+    )
+    with pytest.raises(ValueError, match="暂不可用"):
+        private.credits("av", "actress", "javdb:demo")
+    assert len(calls) == 2 and not sources._links
+    monkeypatch.setattr(private, "_CATALOGUE_TIMEOUT", 0)
+    with pytest.raises(ValueError, match="暂不可用"):
+        private.credits("av", "actress", "javdb:demo")
+    assert len(calls) == 2
+
+
+def test_bus_continues_after_third_page(network):
+    calls, responses = network
+    for page in range(1, 5):
+        url = BUS_PROFILE + (f"/{page}" if page > 1 else "")
+        responses[url] = (
+            f'<meta property="og:url" content="{url}">'
+            + '<div id="waterfall">'
+            + bus_card(f"ZZZ-{page:03}")
+            + "</div>"
+            + (
+                f'<a id="next" href="/star/demo/{page + 1}">next</a>'
+                if page < 4
+                else ""
+            )
+        )
+    rows = private.credits("av", "actress", "javbus:demo")
+    assert len(calls) == len(rows) == 4 and rows[-1]["title"] == "ZZZ-004"
 
 
 def test_private_name_lookup_cannot_use_the_optional_number_index(network, monkeypatch):

@@ -265,7 +265,7 @@ def test_solo_rule_waits_for_metadata_and_rechecks_cancellations(service):
     key = state()["people"][0]["key"]
     app.st["live"] = True
     third = dict(NEXT, title="DEMO-105", ref="av:DEMO-105")
-    service.works["av"] += [NEXT, third]
+    service.works["av"] += [dict(NEXT, releaseDate="2099-01-05"), third]
     people("refresh", key=key)
     pending = service.engine.people.candidates()
     assert len(pending) == 2 and not state()["shows"]
@@ -277,6 +277,9 @@ def test_solo_rule_waits_for_metadata_and_rechecks_cancellations(service):
         )
     assert [s["title"] for s in state()["shows"].values()] == [NEXT["title"]]
     assert state()["items"][0]["status"] == "待发行"
+    uid = next(iter(state()["shows"]))
+    service.engine.people.resolve(dict(key=uid, ref=NEXT["ref"], date="2099-01-01"))
+    assert state()["shows"][uid]["releaseDate"] == "2099-01-05"
     app.command("delete", {"key": next(iter(state()["shows"]))})
     people("refresh", key=key)
     assert not service.engine.people.candidates() and not state()["shows"]
@@ -297,3 +300,60 @@ def test_all_credits_rule_includes_compilations_but_ignores_paused_results(servi
     people("refresh", key=key)
     service.engine.people.resolve(result)
     assert state()["people"][0]["added"] == 1
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_expand_old_profile_without_subscribing_to_history(service, overlap):
+    key = follow(ACTRESS)
+    rule = app.st["people"][key]
+    rule.pop("_fullCredits")
+    history = [dict(CODE, title=f"ZZZ-{i}", ref=f"av:ZZZ-{i}") for i in range(100, 207)]
+    service.works["av"] = ([NEXT, CODE] if overlap else []) + history
+    people("refresh", key=key)
+    assert [s["title"] for s in state()["shows"].values()] == (
+        [NEXT["title"]] if overlap else []
+    )
+    assert "_fullCredits" not in state()["people"][0]
+    assert len(people("works", **ACTRESS)) == len(service.works["av"])
+    service.works["av"].append(dict(CODE, title="ZZZ-207", ref="av:ZZZ-207"))
+    people("refresh", key=key)
+    assert state()["people"][0]["added"] == 1 + int(overlap)
+
+
+@pytest.mark.parametrize("flag", [None, False, "true", 1, True])
+def test_fc2_preview_and_automatic_credits_need_explicit_opt_in(service, flag):
+    old = dict(CODE, title="FC2-PPV-1234567", ref="av:FC2-PPV-1234567")
+    new = dict(CODE, title="FC2-PPV-1234568", ref="av:FC2-PPV-1234568")
+    service.works["av"].append(old)
+    option = {} if flag is None else {"includeFC2": flag}
+    rows = people("works", **ACTRESS, **option)
+    assert [x["ref"] for x in rows] == [CODE["ref"]] + (
+        [old["ref"]] if flag is True else []
+    )
+    people("works", **ACTRESS, includeFC2=flag is not True)
+    people("follow", **ACTRESS, creditFilter="all", **option)
+    rule = state()["people"][0]
+    key = rule["key"]
+    assert rule["includeFC2"] is (flag is True)
+    assert Engine(service.engine.file).state["people"][key]["includeFC2"] is (
+        flag is True
+    )
+    app.st["live"] = True
+    service.works["av"].extend([NEXT, new])
+    people("refresh", key=key)
+    pending = service.engine.people.candidates()
+    for work in pending:
+        service.engine.people.resolve(dict(work, solo=False, date="2099-01-01"))
+    expected = {NEXT["ref"], new["ref"]} if flag is True else {NEXT["ref"]}
+    assert {s["ref"] for s in state()["shows"].values()} == expected
+
+
+def test_existing_person_rule_excludes_fc2_without_changing_individual_saves(service):
+    key = follow(ACTRESS)
+    app.st["people"][key].pop("includeFC2")
+    fc2 = dict(CODE, title="FC2-PPV-1234567", ref="av:FC2-PPV-1234567")
+    service.works["av"] += [fc2, NEXT]
+    people("refresh", key=key)
+    assert [x["ref"] for x in state()["shows"].values()] == [NEXT["ref"]]
+    app.command("save", {"show": fc2})
+    assert len(state()["shows"]) == 2

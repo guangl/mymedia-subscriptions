@@ -30,6 +30,18 @@ def _credits(who):
     return result, profile
 
 
+def _selected(works, include_fc2):
+    # Private IDs have already been canonicalized by the source and video_input.
+    # A directory association alone does not establish an FC2 performer credit.
+    if include_fc2 is True:
+        return works
+    return {
+        marker: work
+        for marker, work in works.items()
+        if not work["ref"].startswith("av:FC2-")
+    }
+
+
 def _active(rule):
     return rule is not None and (rule["kind"] != "av" or library.private_enabled())
 
@@ -85,6 +97,7 @@ class People:
             return _provider(kind).search(kind, role, query)
         if op in ("works", "follow"):
             who = rules.identity(body, allowed)
+            include_fc2 = who[0] == "av" and body.get("includeFC2") is True
             if op == "works":
                 works, profile = _credits(who)
                 if profile and "name" in body:
@@ -93,6 +106,9 @@ class People:
                     if len(self.previews) >= 64:
                         self.previews.pop(next(iter(self.previews)))
                     self.previews[who] = monotonic(), list(works), profile
+                # The full baseline prevents a different preview filter from
+                # making historical titles look like new arrivals on follow.
+                works = _selected(works, include_fc2)
                 for work in works.values():
                     if day := work.get("releaseDate"):
                         work["upcoming"] = upcoming(day)
@@ -100,7 +116,7 @@ class People:
             mode = body.get("creditFilter") if who[0] == "av" else None
             if mode not in (None, "solo", "all"):
                 raise ValueError("无效的作品筛选")
-            self.follow(who, rules.person_name(body.get("name")), mode)
+            self.follow(who, rules.person_name(body.get("name")), mode, include_fc2)
         elif op in ("refresh", "toggle", "unfollow"):
             key = body.get("key")
             if not isinstance(key, str):
@@ -113,7 +129,7 @@ class People:
             raise ValueError("未知的人物订阅操作")
         return {"ok": True}
 
-    def follow(self, who, name, mode=None):
+    def follow(self, who, name, mode=None, include_fc2=False):
         with self.engine.lock:
             at, baseline, profile = self.previews.pop(who, (0, None, None))
         preview_profile = profile
@@ -128,7 +144,14 @@ class People:
             if who[0] == "av" and not library.private_enabled():
                 raise ValueError("请先配置私密媒体库")
             rules.follow(
-                self.entries, who, name, baseline, time(), profile=profile, mode=mode
+                self.entries,
+                who,
+                name,
+                baseline,
+                time(),
+                profile=profile,
+                mode=mode,
+                include_fc2=include_fc2,
             )
             self.engine.save()
 
@@ -181,6 +204,19 @@ class People:
             if automatic and not engine.state["live"]:
                 return
             if works:
+                if rule["kind"] == "av" and not rule.get("_fullCredits"):
+                    # Older rules knew only a prefix of the newest-first list.
+                    # Treat the newly visible history as baseline, retaining
+                    # new arrivals ahead of the first previously seen title.
+                    known = set(rule["seen"])
+                    ordered = iter(works)
+                    if any(marker in known for marker in ordered):
+                        known.update(ordered)
+                    else:
+                        known.update(works)
+                    rule["seen"] = sorted(known)
+                    rule["_fullCredits"] = True
+                works = _selected(works, rule.get("includeFC2"))
                 if rule.get("creditFilter") and rule["kind"] == "av":
                     unseen = works.keys() - set(rule["seen"])
                     queue = self.pending.setdefault(key, {})
@@ -227,7 +263,7 @@ class People:
                     and show["ref"] == ref
                     and show["enabled"]
                     and upcoming(day)
-                    and show.get("releaseDate") != day
+                    and release_day(show.get("releaseDate")) < day
                     and not engine.busy(uid)
                 ):
                     show["releaseDate"] = day
@@ -244,7 +280,10 @@ class People:
             if marker not in queue or marker in rule["seen"]:
                 return
             work, _ = queue[marker]
-            day = release_day(body.get("date")) or work.get("releaseDate")
+            day = release_day(body.get("date"))
+            card = release_day(work.get("releaseDate"))
+            if card and (not upcoming(day) or card > day):
+                day = card
             solo = body.get("solo")
             if rule["creditFilter"] == "solo" and solo is False:
                 rule["seen"].append(marker)

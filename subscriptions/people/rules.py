@@ -47,7 +47,7 @@ def visible(rules, private_enabled):
             key=key,
             **{
                 field: rule[field]
-                for field in (*FIELDS, "creditFilter")
+                for field in (*FIELDS, "creditFilter", "includeFC2")
                 if field in rule
             },
         )
@@ -64,7 +64,9 @@ def marker(work):
     return f"{work['ref']}:{work['season']}"
 
 
-def follow(rules, who, name, baseline, now, *, profile=None, mode=None):
+def follow(
+    rules, who, name, baseline, now, *, profile=None, mode=None, include_fc2=False
+):
     kind, role, ref = who
     for rule in rules.values():
         if (rule["kind"], rule["role"], rule["ref"]) == who:
@@ -79,6 +81,7 @@ def follow(rules, who, name, baseline, now, *, profile=None, mode=None):
         added=0,
         error="",
         seen=sorted(baseline),
+        **({"_fullCredits": True, "includeFC2": include_fc2} if kind == "av" else {}),
         **({"creditFilter": mode} if mode else {}),
         **({"_profile": profile} if profile else {}),
     )

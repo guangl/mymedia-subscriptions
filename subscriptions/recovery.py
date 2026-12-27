@@ -171,6 +171,10 @@ def candidate(engine, job, show, tasks, *, indexes=None):
         scan = service.Scan(libraries=indexes if indexes is not None else {})
         if show.kind in ("movie", "series"):
             scan.releases = resources.recovery_cache(number)
+        else:  # Private video uses exact catalogue numbers and public BT hashes.
+            scan.excluded_hashes = (
+                tasks.hashes | set(job.get("_tried", [])) | {transfers.identity(job)}
+            )
         result = engine.review_video(key, show, scan, replacing=number)
         if result.errors:
             return None

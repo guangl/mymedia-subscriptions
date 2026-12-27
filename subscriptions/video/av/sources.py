@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ... import torrent_identity
 from . import candidates
 from .identity import normalize
 from .pages import Page
@@ -24,7 +25,9 @@ _BUS = "https://www.javbus.com"
 _JAVDATABASE = "https://www.javdatabase.com"
 _CSV = "https://torrents-csv.com"
 _BAY = "https://apibay.org"
-_INDEXES = (_CSV, _BAY)
+_KNABEN = "https://api.knaben.org"
+_TOKYO = "https://www.tokyotosho.info"
+_INDEXES = (_CSV, _BAY, _KNABEN, _TOKYO)
 _links = {}
 _link_file = None
 _links_lock = Lock()
@@ -32,9 +35,11 @@ _DEFAULT = "javdb-javbus"
 _LABELS = {
     _DEFAULT: "JavDB / JavBus",
     "torrents-csv": "Torrents.csv",
-    "multi": "JavDB / JavBus / Torrents.csv / APIBay",
+    "multi": "JavDB / JavBus / Torrents.csv / APIBay / Knaben / Tokyo Toshokan",
 }
 BAY_ERROR = "APIBay 暂不可用"
+KNABEN_ERROR = "Knaben 暂不可用"
+TOKYO_ERROR = "Tokyo Toshokan 暂不可用"
 _preference = "multi"
 CONFIG_ERROR = "私密订阅来源配置无效，请检查 AV_SOURCE"
 INDEX_ERROR = "私密订阅的 Torrents.csv 暂不可用"
@@ -48,7 +53,7 @@ _retry_at: dict[str, float] = {}
 _DB_DETAIL = re.compile(r"(?:https://javdb\.com)?(/v/[a-zA-Z0-9_-]{1,64})/?(?:[?#].*)?")
 _BUS_DETAIL = re.compile(r"(?:https://www\.javbus\.com)?/([a-zA-Z0-9_-]{1,64})/?")
 _DB_ACTORS = re.compile(
-    r"/(?:search\?q=[^&?#]+&f=actor&locale=zh|actors/[A-Za-z0-9_-]{1,64}\?(?:page=[23]&)?locale=zh)"
+    r"/(?:search\?q=[^&?#]+&f=actor&locale=zh|actors/[A-Za-z0-9_-]{1,64}\?(?:page=[1-9][0-9]*&)?locale=zh)"
 )
 _GATE = re.compile(
     r"<title>\s*(?:Just a moment|Sign in|Log ?in|登录|登入|Rate limit)|"
@@ -230,6 +235,8 @@ def _fetch(origin, path, deadline, referer=None):
         "Accept": "application/json" if origin in _INDEXES else "text/html",
         "Accept-Encoding": "identity",
     }
+    if origin == _TOKYO:
+        headers["Accept"] = "application/rss+xml"
     if referer:
         headers["Referer"] = referer
     timeout = httpx.Timeout(min(8, deadline - now), connect=min(4, deadline - now))
@@ -261,7 +268,7 @@ def _fetch(origin, path, deadline, referer=None):
             raise Unavailable
         if origin in _INDEXES and (
             response.headers.get("content-type", "").split(";")[0].strip().lower()
-            != "application/json"
+            != ("application/rss+xml" if origin == _TOKYO else "application/json")
             or response.headers.get("content-encoding", "identity").lower()
             != "identity"
         ):
@@ -304,6 +311,16 @@ def read_html(origin, path, deadline, referer=None):
         return None
     try:
         if origin == _DB:
+            if _DB_DETAIL.fullmatch(path):
+                # A public detail may offer a separate, sign-in-only vote.
+                # Leave every other notice and the link's visible text intact.
+                html = re.sub(
+                    r'<a href="/login"\s+class="button crack-request-btn"\s+'
+                    r'data-auth-open="signin"\s+data-auth-notice="'
+                    r'(?:請先登入後再投票想看破解版|请先登录后再投票想看破解版)">',
+                    '<a href="/login">',
+                    html,
+                )
             html = _catalogue_html(html, bool(_DB_ACTORS.fullmatch(path)))
         if _BLOCKED.search(html):
             raise AccessRequired
@@ -401,7 +418,12 @@ def _javbus(code, deadline):
     return candidates.from_page(table, code)
 
 
-def releases(code: str) -> tuple[list[dict], list[str]]:
+def releases(code: str, excluded=()) -> tuple[list[dict], list[str]]:
+    def unused(rows):
+        # A stalled job must be able to advance past a source that only
+        # returns copies of its current or previously tried torrents.
+        return [r for r in rows if torrent_identity.magnet(r["url"]) not in excluded]
+
     try:
         code = normalize(code)
     except ValueError:
@@ -415,7 +437,7 @@ def releases(code: str) -> tuple[list[dict], list[str]]:
     if source != "torrents-csv":
         for name, lookup in (("JavDB", _javdb), ("JavBus", _javbus)):
             try:
-                if rows := lookup(code, monotonic() + 18):
+                if rows := unused(lookup(code, monotonic() + 18)):
                     return rows, []
             except AccessRequired:
                 errors.append(ACCESS_ERRORS[name])
@@ -432,11 +454,23 @@ def releases(code: str) -> tuple[list[dict], list[str]]:
             INDEX_ERROR,
         ),
         (_BAY, "/q.php?" + urlencode(dict(q=code)), candidates.from_bay, BAY_ERROR),
+        (
+            _KNABEN,
+            "/v2/search?" + urlencode(dict(q=code, o="seeders", s=100)) + "&xxx",
+            candidates.from_knaben,
+            KNABEN_ERROR,
+        ),
+        (
+            _TOKYO,
+            "/rss.php?" + urlencode(dict(terms=code, filter=15)),
+            candidates.from_tokyo,
+            TOKYO_ERROR,
+        ),
     ):
-        if origin == _BAY and source != "multi":
+        if origin != _CSV and source != "multi":
             break
         try:
-            rows = parse(_fetch(origin, path, monotonic() + 10), code)
+            rows = unused(parse(_fetch(origin, path, monotonic() + 10), code))
             if any(r.get("seeders") != 0 for r in rows):
                 return rows, []
             cold.extend(rows)

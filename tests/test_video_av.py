@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from subscriptions.video import av
-from subscriptions.video.av import sources
+from subscriptions.video.av import candidates, sources
 
 CODE = "ZZZ-005"
 DB = "https://javdb.com"
@@ -202,6 +202,40 @@ def bus_detail(extra="", identifier=CODE):
         '<div class="col-md-3 info"><p><span class="header">識別碼:</span>'
         f"<span>{identifier}</span></p></div>{extra}"
     )
+
+
+@pytest.mark.parametrize(
+    ("notice", "extra", "blocked"),
+    [
+        ("請先登入後再投票想看破解版", "", False),
+        ("请先登录后再投票想看破解版", "", False),
+        ("請先登入後再投票想看破解版", "<p>請先登入</p>", True),
+        ("請先登入後再投票想看破解版", '<input type="password">', True),
+        ("請先登入後再投票想看破解版", "验证码", True),
+        ("請先登入後查看內容", "", True),
+    ],
+)
+def test_javdb_login_for_voting_is_separate_from_detail_access(
+    network, notice, extra, blocked
+):
+    vote = (
+        '<a href="/login"\n  class="button crack-request-btn"\n'
+        f'  data-auth-open="signin"\n  data-auth-notice="{notice}">投票</a>'
+    )
+    network(
+        {
+            SEARCH: search(card()),
+            DETAIL: vote + db_detail(link()) + extra,
+            BUS_DETAIL: bus_detail(),
+        }
+    )
+    rows, errors = av.releases(CODE)
+    if blocked:
+        assert not rows and errors == ["JavDB 要求登录或验证"]
+        assert network.calls == [SEARCH, DETAIL, BUS_DETAIL]
+    else:
+        assert not errors and [row["url"] for row in rows] == [MAGNET]
+        assert network.calls == [SEARCH, DETAIL]
 
 
 def test_javdb_checks_both_pages_deduplicates_and_strips_magnet_metadata(network):
@@ -662,8 +696,99 @@ def test_multi_uses_only_exact_public_index_candidates_after_access_denied(
         and rows[0]["url"] == MAGNET
     )
     assert network.calls == [SEARCH, BUS_DETAIL, csv, bay]
-    network({bay: httpx.Response(200, json=[])})
+    network(
+        {
+            bay: httpx.Response(200, json=[]),
+            KNABEN: httpx.Response(200, json={"hits": []}),
+            TOKYO: rss(""),
+        }
+    )
     assert av.releases(CODE) == ([], ["JavDB 要求登录或验证", "JavBus 要求登录或验证"])
+    assert network.calls[-2:] == [KNABEN, TOKYO]
+
+
+KNABEN = "https://api.knaben.org/v2/search?q=ZZZ-005&o=seeders&s=100&xxx"
+TOKYO = "https://www.tokyotosho.info/rss.php?terms=ZZZ-005&filter=15"
+
+
+def rss(content):
+    return httpx.Response(
+        200,
+        headers={"Content-Type": "application/rss+xml; charset=UTF-8"},
+        text=f"<rss><channel>{content}</channel></rss>",
+    )
+
+
+def test_multi_recovery_skips_tried_hashes_until_a_fresh_public_match(
+    network, monkeypatch
+):
+    monkeypatch.setenv("AV_SOURCE", "multi")
+    monkeypatch.setenv("AV_LIBRARY", "/private")
+    item = dict(title=CODE, category="XXX", hash="b" * 40, seeders=3, liveSeeders=7)
+    fresh = MAGNET.replace(HASH, "c" * 40)
+
+    def entry(url, title=CODE, category="JAV"):
+        return (
+            f"<item><category>{category}</category><title>{title}</title>"
+            f'<description><![CDATA[<a href="{url}">Magnet Link</a>]]></description></item>'
+        )
+
+    network(
+        {
+            SEARCH: search(card()),
+            DETAIL: db_detail(link()),
+            BUS_DETAIL: bus_detail(),
+            "https://torrents-csv.com/service/search?q=ZZZ-005&size=100": httpx.Response(
+                200, json={"torrents": [dict(name=CODE, infohash=HASH)]}
+            ),
+            "https://apibay.org/q.php?q=ZZZ-005": httpx.Response(200, json=[]),
+            KNABEN: httpx.Response(
+                200,
+                json={
+                    "hits": [
+                        None,
+                        dict(item, category="Other"),
+                        dict(item, unsafe=True),
+                        dict(item, banned=True),
+                        dict(item, private=True),
+                        dict(item, title=CODE + "1"),
+                        item,
+                    ]
+                },
+            ),
+            TOKYO: rss(
+                entry(MAGNET, category="Batch")
+                + entry(MAGNET, title=CODE + "1")
+                + entry(MAGNET + "&dn=ZZZ-123")
+                + entry("https://invalid.example")
+                + entry(fresh + "&amp;tr=https://invalid.example")
+            ),
+        }
+    )
+    rows, errors = av.releases(CODE, {HASH})
+    assert not errors and len(rows) == 1 and rows[0]["seeders"] == 7
+    assert network.calls[-1] == KNABEN
+    rows, errors = av.releases(CODE, {HASH, "b" * 40})
+    assert not errors and [row["url"] for row in rows] == [fresh]
+    assert network.calls[-2:] == [KNABEN, TOKYO]
+    network(
+        {
+            KNABEN: httpx.Response(200, json={}),
+            TOKYO: httpx.Response(200, text="sign in"),
+        }
+    )
+    assert av.releases(CODE, {HASH}) == (
+        [],
+        ["Knaben 暂不可用", "Tokyo Toshokan 暂不可用"],
+    )
+
+
+@pytest.mark.parametrize(
+    "body", ["<rss>", "<html/>", "<rss/>", "<!DOCTYPE rss><rss><channel/></rss>"]
+)
+def test_tokyo_rejects_untrusted_or_malformed_feeds(body):
+    with pytest.raises(ValueError):
+        candidates.from_tokyo(body, CODE)
 
 
 def test_restart_keeps_opaque_ids_only_and_revalidates_details(

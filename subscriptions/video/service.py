@@ -47,6 +47,7 @@ def discover(kind, query, season=None):
 class Scan:
     libraries: dict = field(default_factory=dict)
     releases: dict = field(default_factory=dict)
+    excluded_hashes: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -141,7 +142,10 @@ def review(
                     MOUNT_ERROR if library.configured("av") else "未启用私密媒体库"
                 )
                 return result
-        releases, errors = av.releases(show.title)
+        if scan.excluded_hashes:
+            releases, errors = av.releases(show.title, scan.excluded_hashes)
+        else:
+            releases, errors = av.releases(show.title)
     elif show.kind == "series" and archive.enabled():
         releases, errors = resources.releases(show, scan.releases, missing=missing)
         if retained is None:

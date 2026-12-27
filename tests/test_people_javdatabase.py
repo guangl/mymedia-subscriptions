@@ -268,7 +268,7 @@ def test_only_filmography_cards_count_and_hidden_pagination_cannot_trigger_a_get
     assert calls == [URL, URL]
 
 
-def test_pagination_rebuilds_exact_urls_deduplicates_and_stops_at_page_limit(network):
+def test_pagination_rebuilds_exact_urls_and_deduplicates_until_the_last_page(network):
     calls, pages = network
     second, third = URL + "?ipage=2", URL + "?ipage=3"
     pages[URL] = profile(card(), tail=link(PATH + "?ipage=2"))
@@ -278,20 +278,24 @@ def test_pagination_rebuilds_exact_urls_deduplicates_and_stops_at_page_limit(net
     pages[third] = profile(
         card("ZZZ-007", "/movies/zzz-007/"), owner=third, tail=link(URL + "?ipage=4")
     )
+    fourth = URL + "?ipage=4"
+    pages[fourth] = profile(card("ZZZ-008", "/movies/zzz-008/"), owner=fourth)
     rows = source.credits("av", "actress", PERSON["ref"])
-    assert [r["title"] for r in rows] == ["ZZZ-005", "ZZZ-006", "ZZZ-007"]
-    assert calls == [URL, second, third]
+    assert [r["title"] for r in rows] == ["ZZZ-005", "ZZZ-006", "ZZZ-007", "ZZZ-008"]
+    assert calls == [URL, second, third, fourth]
 
 
-def test_credit_limit_stops_before_requesting_another_page(network):
+def test_complete_profile_includes_older_credits_and_rejects_loops(network):
     calls, pages = network
-    cards = "".join(
-        card(f"ZZZ-{n:03}", f"/movies/zzz-{n:03}/")
-        for n in range(1, private._MAX_TITLES + 2)
-    )
+    cards = "".join(card(f"ZZZ-{n:03}", f"/movies/zzz-{n:03}/") for n in range(1, 61))
+    second = URL + "?ipage=2"
     pages[URL] = profile(cards, tail=link(PATH + "?ipage=2"))
+    pages[second] = profile(card("ZZZ-061", "/movies/zzz-061/"), owner=second)
     rows = source.credits("av", "actress", PERSON["ref"])
-    assert len(rows) == private._MAX_TITLES and calls == [URL]
+    assert len(rows) == 61 and calls == [URL, second]
+    pages[second] = profile(cards, owner=second, tail=link(PATH + "?ipage=3"))
+    with pytest.raises(ValueError, match="暂不可用"):
+        source.credits("av", "actress", PERSON["ref"])
 
 
 @pytest.mark.parametrize(
