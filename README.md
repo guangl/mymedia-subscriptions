@@ -59,7 +59,7 @@
 | 主片 | 有可识别的视频轨和音轨，至少 512 MiB，时长至少 40 分钟 |
 | 附带短片 | 可探测到视频，时长大于 0 且不超过 30 秒，体积大于 0 且同时不超过 4 MiB 和主片的 0.1%。文件名不含番号、分卷、合集或其他画质版本等歧义标记 |
 
-- 同目录有 2 至 4 个附片时，必须逐个匹配广告、直播、宣传等标记，排除其他番号、分段、合集和画质版本。每个附片必须可探测且不超过 90 秒、32 MiB，合计不超过正片大小的 1%。仍要求唯一匹配的 MP4 正片满足上述时长、大小和音轨条件，保留下载原件。
+- 同目录有 2 至 4 个附片时，必须逐个匹配广告、直播、宣传等标记，排除其他番号、分段、合集和画质版本。每个附片必须可探测且时长小于 91 秒、体积不超过 32 MiB，合计不超过正片大小的 1%。仍要求唯一匹配的 MP4 正片满足上述时长、大小和音轨条件，保留下载原件。
 - 订阅状态“完成”表示已交付。片屿处理后续整理、刮削、字幕、校对和播放判定。片屿网关调用 `/api/state` 时可附带 `_readiness: true`，由此取得仅供内部核对的 `_deliveries`。它只取同一任务与收据对应的设备号、inode、大小和修改时间，网关移除该字段后向客户端提供就绪进度。未配置网关、旧收据或无法核实文件时，不猜测播放状态。
 - 公共 tracker 策略见 [trackers.py](subscriptions/video/trackers.py)，交付过滤见 [delivery.py](subscriptions/video/delivery.py)，私密候选选择见 [candidates.py](subscriptions/video/av/candidates.py)，收据过滤见 [state.py](subscriptions/video/state.py)。相关测试包括[交付](tests/test_video_delivery.py)、[私密索引](tests/test_video_av_index.py)和[状态隔离](tests/test_video_readiness.py)。
 

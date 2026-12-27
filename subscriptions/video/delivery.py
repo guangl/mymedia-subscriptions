@@ -170,7 +170,8 @@ def _inspect_bundle(main, extras, probe):
     detailed = partial(probe, with_duration=True)
     for path, _ in clips:
         _, (_, seconds) = inspect_media(path, detailed, require_audio=False)
-        if not 0 < seconds <= (90 if multiple else 30):
+        # A 90-second promo can include fractional trailing audio frames.
+        if seconds <= 0 or (seconds >= 91 if multiple else seconds > 30):
             raise ValueError("需人工确认多文件或空任务")
     _, (height, duration) = inspect_media(main, detailed, require_audio=True)
     if duration < 40 * 60:

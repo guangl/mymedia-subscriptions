@@ -20,6 +20,8 @@ MIB = 1024**2
 def generate(path, duration, *, audio=True):
     # A few solid frames are enough to produce a long, probeable MP4.
     rate = "1/600" if duration >= 600 else "1"
+    if isinstance(duration, float):
+        rate = "25"
     command = [
         "ffmpeg",
         "-nostdin",
@@ -230,13 +232,13 @@ def assert_blocked(release):
 @pytest.mark.parametrize("fault", ["", "long", "number", "part", "large"])
 def test_multiple_short_promos_never_replace_the_feature(release, fault):
     other = release.folder / "社 區 最 新 情 報.mp4"
-    shutil.copyfile(release.clip, other)
+    generate(other, 90.605)
     pad(release.main, 7 * 1024 * MIB)
     pad(release.clip, 14 * MIB)
     pad(other, 15 * MIB)
     if fault == "long":
         other.unlink()
-        generate(other, 95)
+        generate(other, 91)
     elif fault == "number":
         other.rename(other.with_name("直播 ZZZ-006.mp4"))
     elif fault == "part":
