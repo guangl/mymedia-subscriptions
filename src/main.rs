@@ -8,6 +8,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
+    env,
+    ffi::OsString,
     fs::{self, File},
     io::Write,
     path::{Path as FilePath, PathBuf},
@@ -40,6 +42,7 @@ mod model;
 mod network;
 mod people;
 mod playback;
+mod preview;
 mod quality;
 mod recovery;
 mod releases;
@@ -264,8 +267,23 @@ fn router(service: Arc<Service>) -> Router {
         .with_state(service)
 }
 
+type Startup = std::result::Result<(), Box<dyn std::error::Error>>;
+
+fn main() -> Startup {
+    start(&env::args_os().skip(1).collect::<Vec<_>>())
+}
+
+fn start(args: &[OsString]) -> Startup {
+    if let [command, rest @ ..] = args
+        && command == "preview"
+    {
+        return preview::build(rest, &mut std::io::stdin().lock());
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Startup {
     let path = config("STATE").unwrap_or("data/state.json".into());
     let preview = var("PREVIEW") == "1";
     let private = !var("AV_LIBRARY").is_empty() || preview && var("AV_PREVIEW") == "1";

@@ -236,32 +236,107 @@ fn caches_downloader_status_and_checks_responses() {
     })
 }
 
+fn archived_anime_task() -> Value {
+    json!({
+        "category":"ani-rss","save_path":"/media/番剧/示例/Season 1","state":"missingFiles",
+        "added_on":100,"completion_on":200,"downloaded":11000,"size":10000,
+        "progress":0,"completed":0,"dlspeed":0,"upspeed":0
+    })
+}
+
+fn check_anime_start(st: &Value, task: &Value) -> Result<()> {
+    let response = json!([task]);
+    with_http(
+        move |r| {
+            assert_eq!(r.method(), "GET");
+            assert_eq!(r.url().path(), "/api/v2/torrents/info");
+            reply(response.clone())
+        },
+        || guard_start(st),
+    )
+}
+
 #[test]
 fn protects_external_anime_tasks_unless_archival_evidence_is_complete() {
     mounted(|service, _| {
-        let mut st = service.read();
-        st["jobs"]["owned"] = json!({});
-        let archived = json!({"save_path":"/data/番剧","category":"ani-rss","state":"missingFiles","progress":0,"added_on":1,"completion_on":2,"downloaded":10,"size":10,"completed":0,"dlspeed":0,"upspeed":0});
-        let safe = json!([archived,{"save_path":"/data/番剧","tags":"owned"},{"save_path":"/data/番剧","progress":1},{"save_path":"/other"}]);
-        with_http(move |_| reply(safe.clone()), || guard_start(&st).unwrap());
+        let st = service.read();
+        let archived = archived_anime_task();
+        for progress in [json!(0), json!(0.0)] {
+            let mut task = archived.clone();
+            task["progress"] = progress;
+            assert_eq!(check_anime_start(&st, &task), Ok(()));
+        }
+        assert_eq!(archived, archived_anime_task());
+        let blocked = Err("番剧目录仍有外部未完成任务");
         for (key, bad) in [
-            ("category", json!("other")),
+            ("state", json!("downloading")),
+            ("state", json!("stalledDL")),
             ("state", json!("pausedDL")),
-            ("progress", json!(0.2)),
+            ("state", json!("stoppedDL")),
+            ("state", json!("checkingDL")),
+            ("state", json!("queuedDL")),
+            ("category", json!("unrelated")),
             ("added_on", json!(0)),
-            ("completion_on", json!(0)),
-            ("downloaded", json!(9)),
+            ("completion_on", json!(99)),
+            ("completion_on", json!(1_000_000_000_000_000_i64)),
+            ("downloaded", json!(9999)),
             ("size", json!(0)),
+            ("dlspeed", json!(1)),
             ("upspeed", json!(1)),
+            ("completed", json!(1)),
+            ("progress", json!(0.3)),
+            ("progress", json!(true)),
+            ("progress", json!(-1)),
+            // JSON has no NaN. Also check a non-finite literal on the wire below.
+            ("progress", json!(f64::NAN)),
         ] {
             let mut row = archived.clone();
             row[key] = bad;
-            with_http(
-                move |_| reply(json!([row])),
-                || assert_eq!(guard_start(&st), Err("番剧目录仍有外部未完成任务"), "{key}"),
-            );
+            assert_eq!(check_anime_start(&st, &row), blocked, "{key} in {row}");
         }
-    })
+        for key in archived
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| *k != "save_path")
+        {
+            let mut row = archived.clone();
+            row.as_object_mut().unwrap().remove(key);
+            assert_eq!(check_anime_start(&st, &row), blocked, "missing {key}");
+        }
+        let invalid = json!([archived])
+            .to_string()
+            .replace(r#""progress":0"#, r#""progress":NaN"#);
+        with_http(
+            move |_| raw(invalid.clone()),
+            || assert!(guard_start(&st).is_err()),
+        );
+    });
+}
+
+#[test]
+fn respects_exact_owned_tags_and_anime_directory_boundaries() {
+    mounted(|_, _| {
+        let mut row = archived_anime_task();
+        row["state"] = json!("downloading");
+        row["tags"] = json!("other, owned");
+        let blocked = Err("番剧目录仍有外部未完成任务");
+        assert_eq!(
+            check_anime_start(&json!({"jobs":{"own":{}}}), &row),
+            blocked
+        );
+        assert_eq!(
+            check_anime_start(&json!({"jobs":{"owned":{}}}), &row),
+            Ok(())
+        );
+        row["progress"] = json!(1.0);
+        assert_eq!(check_anime_start(&json!({}), &row), Ok(()));
+        row["progress"] = json!(0);
+        row["save_path"] = json!("/media/番剧2");
+        assert_eq!(check_anime_start(&json!({}), &row), Ok(()));
+        row["save_path"] = json!("/media/番剧");
+        assert_eq!(check_anime_start(&json!({}), &row), blocked);
+    });
 }
 
 #[test]

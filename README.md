@@ -21,7 +21,7 @@ PREVIEW=1 STATE=data/preview.json \
   MYMEDIA_BIND=127.0.0.1:8879 target/release/mymedia-subscriptions
 ```
 
-[服务入口](src/main.rs)提供 `POST /api/{action}`，使用 Bearer 令牌和 JSON。[命令处理](src/commands.rs)与[状态投影](src/snapshot.rs)保留片屿网关的调用方式。正式服务默认读取 `data/state.json`，容器读取 `/data/state.json`。写入时先同步临时文件再原子替换。容器和本机服务都不启动 Python。镜像使用 [subscriptions-healthcheck](healthcheck.sh) 在容器内带令牌调用精简状态接口。原有 Compose 若覆盖了健康检查，请将命令改为 `["CMD", "subscriptions-healthcheck"]`。
+[服务入口](src/main.rs)提供 `POST /api/{action}`，使用 Bearer 令牌和 JSON。[命令处理](src/commands.rs)与[状态投影](src/snapshot.rs)保留片屿网关的调用方式。正式服务默认读取 `data/state.json`，容器读取 `/data/state.json`。写入时先同步临时文件再原子替换。镜像使用 [subscriptions-healthcheck](healthcheck.sh) 在容器内带令牌调用精简状态接口。原有 Compose 若覆盖了健康检查，请将命令改为 `["CMD", "subscriptions-healthcheck"]`。
 
 ## 迅雷 NAS
 
@@ -31,21 +31,26 @@ PREVIEW=1 STATE=data/preview.json \
 
 ## 回归与覆盖率
 
+本地安装 Rust 和 FFmpeg 后运行以下命令。
+
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo build --locked
-python3 tests/runtime.py target/debug/mymedia-subscriptions
+cargo test --locked --all-targets
 ```
 
-[黑盒测试](tests/runtime.py)只用 Python 标准库和 FFmpeg。它启动真实二进制与本机模拟来源，覆盖鉴权、下载、换源、重启、字幕与交付。`bash ci/rust.sh` 还使用 nightly-2026-12-20、llvm-tools-preview 和 cargo-llvm-cov 0.8.7 生成 `coverage/subscriptions.lcov` 和 JSON 报告。脚本依赖 uv 和 jq。覆盖率测试在同一个带插桩的 Rust 测试程序中运行单元测试和回环 HTTP 验收，另以普通二进制复验接口。
+[运行时测试](tests/runtime.rs)启动真实服务和本机模拟来源，验证鉴权、下载、换源、重启、字幕与交付。[兼容性测试](tests/compatibility.rs)将服务响应和持久化状态与[旧版合成快照](tests/fixtures)对比。[元数据联调](tests/metadata.rs)使用真实的元数据调试程序与本机模拟上游。
 
-[覆盖率检查](ci/check_rust.py)逐一核对 `src/` 下所有生产 Rust 文件和两份报告，要求行、函数、分支结果和 [Rust 测试场景](ci/rust_scenarios.json) 各为 100%。只排除独立的 `tests.rs` 测试文件。增加或更名测试时同步更新场景清单。
+运行完整检查需要 jq、nightly-2026-12-20 的 llvm-tools-preview 和 cargo-llvm-cov 0.8.7。先构建相邻的元数据服务，或设置 `MYMEDIA_TEST_METADATA_BIN` 指向已有的调试程序。
 
-安装 Docker 后可运行 `bash ci/image.sh`，检查镜像入口、媒体工具和验收模式下的 HTTP 响应。
+```sh
+cargo build --locked --manifest-path ../metadata/Cargo.toml
+bash ci/coverage.sh
+```
 
-迁移期间 `subscriptions/` 保留旧实现供[兼容性测试](tests/compatibility.py)生成基准状态。完整的 `bash ci/coverage.sh` 另需 uv 和指向元数据调试程序的 `MYMEDIA_TEST_METADATA_BIN`。它独立核对旧实现的语句、分支与[场景](ci/scenarios.json)，这部分计数不计入 Rust 覆盖率。
+[覆盖率检查](tests/coverage.rs)逐个核对 `src/` 和 `examples/` 下的生产 Rust 文件与 `coverage/subscriptions.json`、`coverage/subscriptions.lcov` 两份报告。仅排除独立的 `tests.rs` 测试文件。行、函数、分支和[登记场景](ci/scenarios.json)均须达到 100%。运行时测试分别验证普通二进制和插桩服务。增加或更名测试时同步更新场景清单。
+
+另用 `bash ci/image.sh` 构建 Docker 镜像，运行[容器测试](tests/image.rs)，检查入口、健康检查、媒体工具、中文 OCR 和 HTTP 鉴权。
 
 ## 缺集补齐
 
@@ -55,7 +60,7 @@ python3 tests/runtime.py target/debug/mymedia-subscriptions
 
 独立直连 TVmaze 的订阅服务可设置 `VIDEO_SEASON_PACKS=1`。默认关闭。订阅全部季时，服务以来源编号核对当前季列表，按季保存，跳过特别季和已有记录。每一季都独立检查下载条件。
 
-当该季 2 至 100 集已全部播出、没有库存、跳过集、已有任务或可用单集时，[整季检索](src/season_packs/mod.rs)核对 TVmaze 编号、首播年份和剧名，向旋风动漫和 Anime Garden 查询日文别名。两站 BTIH 一致后，[文件清单核验](src/season_packs/manifest.rs)逐一核对原名或别名、季号、集号和同名字幕，只接受单层目录中不重不漏的正片。每季只占一个下载名额，下载完成后逐集校验音视频、交付对应字幕并保存回执。缺少部分集数时仍用单集补齐。整季下载持续停滞后，[备用索引](src/season_packs/backup.rs)按英文别名查询 Knaben，再从 iTorrents 读取种子并复核全部文件。没有同季、相同集数的有效候选时保留原任务。备用版的字幕语言可能不同。详见[测试](src/season_packs/tests.rs)和[重启交付验收](tests/runtime.py)。
+当该季 2 至 100 集已全部播出、没有库存、跳过集、已有任务或可用单集时，[整季检索](src/season_packs/mod.rs)核对 TVmaze 编号、首播年份和剧名，向旋风动漫和 Anime Garden 查询日文别名。两站 BTIH 一致后，[文件清单核验](src/season_packs/manifest.rs)逐一核对原名或别名、季号、集号和同名字幕，只接受单层目录中不重不漏的正片。每季只占一个下载名额，下载完成后逐集校验音视频、交付对应字幕并保存回执。缺少部分集数时仍用单集补齐。整季下载持续停滞后，[备用索引](src/season_packs/backup.rs)按英文别名查询 Knaben，再从 iTorrents 读取种子并复核全部文件。没有同季、相同集数的有效候选时保留原任务。备用版的字幕语言可能不同。详见[测试](src/season_packs/tests.rs)和[重启交付验收](tests/runtime.rs)。
 
 ## 番剧订阅
 
@@ -95,14 +100,14 @@ python3 tests/runtime.py target/debug/mymedia-subscriptions
 
 ### 画质升级
 
-[升级任务](src/quality.rs)使用片屿网关核验的媒体条目、相对路径和文件指纹。每月队列及单独请求由片屿发起，订阅服务保存进度，调度暂停时不提交。普通电影和剧集使用已配置的索引，动画电影和番剧可查询蜜柑和 AniBT，私密影片沿用番号来源。新版在独立下载目录核验，原路径保留，旧文件以隐藏硬链接备份。升级前确认媒体卷支持硬链接且有足够空间。查看 [单元及文件交付测试](tests/test_quality.py) 和 [片名检索规则](src/catalog.rs)。
+[升级任务](src/quality.rs)使用片屿网关核验的媒体条目、相对路径和文件指纹。每月队列及单独请求由片屿发起，订阅服务保存进度，调度暂停时不提交。普通电影和剧集使用已配置的索引，动画电影和番剧可查询蜜柑和 AniBT，私密影片沿用番号来源。新版在独立下载目录核验，原路径保留，旧文件以隐藏硬链接备份。升级前确认媒体卷支持硬链接且有足够空间。查看 [单元及文件交付测试](src/quality/tests.rs) 和 [片名检索规则](src/catalog.rs)。
 
 ### 下载与播放验收
 
 下载完成后若 qB 重启，已在等待入库的任务会从回执首次缺失开始计时。超过三分钟显示异常，此后继续被动核对。原标签、哈希、路径及完成状态全部匹配后恢复交付，不会凭一次空列表重复提交。同一标签出现冲突或用户取消任务时停止自动接回。
 
 - qBittorrent 登录兼容返回 `Ok.` 的旧版本和携带有效会话 Cookie 的 HTTP 204。普通电影、剧集可选 `VIDEO_PUBLIC_TRACKERS`，用空白分开最多 8 个公开的 UDP 或 HTTPS announce 地址。仅在提交公开裸磁链时附加，原链接不改，不发给番剧或私密任务。公开 tracker 可以看到网络地址和种子标识，请勿在共用 qB 实例设置全局追加。
-- 使用 Wikidata 的电影在原名和本地名无可用结果、或需要换源时，会按作品编号查询英文名。必须是同一部电影，年份相同，且本地名或原名一致。已核验的英文名仅保存在内部任务记录，重启后仍按年份、编号与实际视频文件名复核，不改写订阅名称。见[资源检索测试](tests/test_video_resources.py)和[交付测试](tests/test_video_delivery.py)。
+- 使用 Wikidata 的电影在原名和本地名无可用结果、或需要换源时，会按作品编号查询英文名。必须是同一部电影，年份相同，且本地名或原名一致。已核验的英文名仅保存在内部任务记录，重启后仍按年份、编号与实际视频文件名复核，不改写订阅名称。见[资源检索测试](src/releases/tests.rs)和[交付测试](src/delivery/tests.rs)。
 - 电影和剧集允许附带一个样片。样片必须与正片同扩展名、同发行名，位于相邻的 `Sample/` 目录，体积最多为正片的 5% 且不超过 64 MiB。交付时排除样片及其字幕，仍有多个正片时停止交付。
 - AV 只交付一部匹配订阅番号的主片。单视频沿用原有的番号、视频轨、音轨和时长检查。若任务恰有两个视频，只有满足下表全部条件才会排除附带的极小短片。此时仅交付主片和能按主片文件名、番号确认归属的字幕，保留暂存中的原件。
 
@@ -114,7 +119,7 @@ python3 tests/runtime.py target/debug/mymedia-subscriptions
 
 - 同目录有 2 至 4 个附片时，必须逐个匹配广告、直播、宣传等标记，排除其他番号、分段、合集和画质版本。每个附片必须可探测且时长小于 91 秒、体积不超过 32 MiB，合计不超过正片大小的 1%。仍要求唯一匹配的 MP4 正片满足上述时长、大小和音轨条件，保留下载原件。
 - 订阅状态“完成”表示已交付。片屿处理后续整理、刮削、字幕、校对和播放判定。片屿网关调用 `/api/state` 时可附带 `_readiness: true`，由此取得仅供内部核对的 `_deliveries`。它只取同一任务与收据对应的设备号、inode、大小和修改时间，网关移除该字段后向客户端提供就绪进度。未配置网关、旧收据或无法核实文件时，不猜测播放状态。
-- 公共 tracker 策略见 [下载器](src/downloads.rs)，交付过滤见 [交付规则](src/delivery.rs)，私密候选选择见 [候选筛选](src/releases.rs)，收据过滤见 [state.py](subscriptions/video/state.py)。相关测试包括[交付](tests/test_video_delivery.py)、[私密索引](tests/test_video_av_index.py)和[状态隔离](tests/test_video_readiness.py)。
+- 公共 tracker 策略见 [下载器](src/downloads.rs)，交付过滤见 [交付规则](src/delivery.rs)，私密候选选择见 [候选筛选](src/releases.rs)，收据过滤见 [状态投影](src/snapshot.rs)。相关测试包括[交付](src/delivery/tests.rs)、[私密索引](src/releases/tests.rs)和[状态隔离](src/snapshot/tests.rs)。
 
 ### qBittorrent 跨设备交付
 
@@ -179,9 +184,11 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 ### 隔离验收
 
+用[预览导入](src/preview.rs)生成独立的验收副本。运行 `cargo run --locked -- preview ani.v2.json /path/to/library` 按媒体目录读取库存，或运行 `cargo run --locked -- preview pair.json` 读取包含订阅数组与库存对象的二元数组。省略文件名时从标准输入读取同样的数据。默认写入 `demo/acceptance.json`，可用 `STATE` 指定新文件，已有文件不会被覆盖。
+
 `PREVIEW=1` 关闭调度和下载。若需在没有私密挂载的验收副本上显示番号入口，另设 `AV_PREVIEW=1`。常规验收的手动检查仍会请求外部站点。不要使用生产状态文件。无网络和下载器的测试请使用 `cargo test --locked`，或在片屿项目内用 `tests/subscriptions_stack.py` 调用本仓库的 [Rust 网关测试进程](src/tests.rs)，后者使用临时令牌和合成来源。
 
-片屿的 `tests/subscriptions_intake.py` 调用本仓库的 [二进制验收脚本](tests/runtime.py)，通过模拟下载器交付三类合成样片。片屿再通过真实目录监听检查入库、播放和字幕。
+片屿的 `tests/subscriptions_intake.py` 调用本仓库的 [Rust 运行时测试](tests/runtime.rs)，通过模拟下载器交付三类合成样片。片屿再通过真实目录监听检查入库、播放和字幕。
 
 ## 模块
 
@@ -200,9 +207,9 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 本机运行需要 Rust 编译出的可执行文件和 ffprobe。Docker 构建使用 compose.yaml，服务用户必须可写 data、媒体库及独立下载暂存目录。LIBRARY 和 STAGE 两个不同挂载点都检查挂载标记。QB_STAGE 指向 qBittorrent 看到的暂存目录。跨设备同步要求见[跨设备交付](#qbittorrent-跨设备交付)。QB_URL、QB_USER、QB_PASSWORD 由环境提供。TOKEN 最少 16 字符。WEBHOOK 可选，默认按 JSON POST 发送 title、text、body。[通知模块](src/network.rs)支持通过 WEBHOOK_AUTHORIZATION 传递完整的 Authorization 请求头。接入 Apprise 时设置 WEBHOOK_TAG 指定收件分组，此时发送 title、body、tag 和 type=info。鉴权字段只放在服务端的私密环境配置中。拒绝重定向，投递失败时保留队首重试。不要把该服务或未认证的片屿端口公开到公网。
 
-片屿端设置 MYMEDIA_SUBSCRIPTIONS_URL 和 MYMEDIA_SUBSCRIPTIONS_TOKEN。未配置时订阅页显示连接提示。切换工具 cutover.py 只在 Docker 宿主使用，默认仅预检。切换前须先实测 qBittorrent 路径、通知和回滚，停用旧 Compose 自动启动项，避免两个调度器同时写入。验收副本不能直接用于生产。
+片屿端设置 MYMEDIA_SUBSCRIPTIONS_URL 和 MYMEDIA_SUBSCRIPTIONS_TOKEN。未配置时订阅页显示连接提示。在 Docker 宿主运行[切换工具](examples/cutover.rs) `cargo run --locked --example cutover -- PATH`，默认只预检备份。确认切换时再追加 `--apply`。回滚行为见[切换测试](examples/cutover/tests.rs)。切换前须先实测 qBittorrent 路径、通知和回滚，停用旧 Compose 自动启动项，避免两个调度器同时写入。验收副本不能直接用于生产。
 
-迁移时先检查 qB 中指向番剧目录的外部任务。对于 `ani-rss` 分类下的 `missingFiles` 任务，仅在下载器保留完整下载量、有效完成时间，且当前进度、完成字节和上下行速度均为零时，才允许切换。旧任务保持原样，库存只按媒体文件判定。其他未完成的外部任务仍会阻止切换。见[切换检查](tests/test_cutover.py)和[通知配置测试](tests/test_notifications.py)。
+迁移时先检查 qB 中指向番剧目录的外部任务。对于 `ani-rss` 分类下的 `missingFiles` 任务，仅在下载器保留完整下载量、有效完成时间，且当前进度、完成字节和上下行速度均为零时，才允许切换。旧任务保持原样，库存只按媒体文件判定。其他未完成的外部任务仍会阻止切换。见[切换检查](src/downloads/tests.rs)和[通知配置测试](src/network/tests.rs)。
 
 ## AniBT 与蜜柑
 
@@ -210,7 +217,7 @@ docker-compose -f compose.yaml -f compose.video.yaml -f compose.private.yaml con
 
 个人 RSS 仅返回最近匹配的发布，默认 50 条，可使用链接的 limit 参数指定 1 到 200 条。连接时读取一次，开启调度后按检查间隔同步。验收版可手动同步，不启动下载。[个人订阅](src/feeds.rs) 按 Bangumi ID 导入带作品编号和标题的番剧，已订阅的作品保留原来源，片屿取消的作品不会被后续同步重新添加。个人订阅仅使用匹配的发布，不回写 AniBT 账号。需要改为公开源时，可在片屿取消后从日历重新订阅。
 
-从日历和搜索创建的自动订阅同时查询 AniBT 和[蜜柑计划](https://mikanani.me/)。[蜜柑来源](src/feeds.rs) 按标题定位候选并核验 Bangumi ID，无法确认时跳过。旧订阅沿用原来源和集数偏移。subscriptions/torrents.py 按 AniBT 发布编号批量读取[做种统计](https://wiki.anibt.net/docs/tracker)，同分候选优先做种较多的版本。统计不可用时照常匹配。仅对 AniBT 官方种子检查和补充站点 Tracker。
+从日历和搜索创建的自动订阅同时查询 AniBT 和[蜜柑计划](https://mikanani.me/)。[蜜柑来源](src/feeds.rs) 按标题定位候选并核验 Bangumi ID，无法确认时跳过。旧订阅沿用原来源和集数偏移。[来源模块](src/feeds.rs) 按 AniBT 发布编号批量读取[做种统计](https://wiki.anibt.net/docs/tracker)，同分候选优先做种较多的版本。统计不可用时照常匹配。仅对 AniBT 官方种子检查和补充站点 Tracker。
 
 Web 在「任务 → 运行记录」中展示订阅事件。订阅服务仍通过 qBittorrent 自动下载，独立的种子文件接口不再提供 Web 入口。
 

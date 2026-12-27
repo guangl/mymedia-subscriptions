@@ -366,11 +366,26 @@ fn videos(kind: &str, q: &str, season: i64) -> Result<Vec<Value>> {
         {
             return Err("暂时无法获取影视资料");
         }
+        let valid_id = Regex::new(if provider == "wikidata" {
+            r"^Q[1-9][0-9]{0,11}$"
+        } else {
+            r"^[1-9][0-9]{0,11}$"
+        })
+        .unwrap();
         for v in rows(&d["candidates"]).iter().take(20) {
-            if v["provider"] != provider {
+            let id = s(&v["id"]);
+            if v["provider"] != provider || !valid_id.is_match(id) {
                 return Err("元数据服务返回的作品来源或编号不匹配");
             }
-            list.push(json!({"kind":kind,"ref":format!("{provider}:{}",s(&v["id"])),"title":v["title"],"originalTitle":first(&[&v["original_title"],&v["title"]]),"season":season,"year":num(&v["year"]),"image":s(&v["cover_url"])}));
+            let year = v["year"]
+                .as_i64()
+                .filter(|n| (1870..=2199).contains(n))
+                .unwrap_or(0);
+            list.push(json!({
+                "kind":kind, "ref":format!("{provider}:{id}"), "title":v["title"],
+                "originalTitle":first(&[&v["original_title"],&v["title"]]),
+                "season":season, "year":year, "image":s(&v["cover_url"])
+            }));
         }
     } else if provider == "wikidata" {
         list = wiki(q, json!({"op":"wiki_movies","query":q}))?

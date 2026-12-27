@@ -307,6 +307,7 @@ fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicates() 
             json!({}),
             json!({"notes":["offline"],"candidates":[]}),
             json!({"candidates":[{"provider":"tmdb"}]}),
+            json!({"candidates":[null]}),
         ] {
             responding(invalid, || assert!(videos("movie", "film", 1).is_err()));
         }
@@ -314,17 +315,57 @@ fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicates() 
             assert!(videos("movie", "film", 1).unwrap().is_empty())
         });
         let row = json!({"provider":"wikidata","id":"Q123","title":"影片","year":2008,"original_title":"Title"});
-        responding(
-            json!({"candidates":[row,row,{"provider":"wikidata","id":"bad"}]}),
-            || {
-                let rows = videos("movie", "film", 1).unwrap();
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0]["ref"], "wikidata:Q123");
-                assert_eq!(rows[0]["originalTitle"], "Title");
-            },
-        );
+        responding(json!({"candidates":[row,row]}), || {
+            let rows = videos("movie", "film", 1).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["ref"], "wikidata:Q123");
+            assert_eq!(rows[0]["originalTitle"], "Title");
+        });
     });
 }
+#[test]
+fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years() {
+    with_env(REMOTE, || {
+        for (kind, provider, bad_id) in [
+            ("movie", "wikidata", json!("8")),
+            ("movie", "wikidata", json!("Q0001")),
+            ("movie", "wikidata", json!("Q1234567890123")),
+            ("series", "tvmaze", json!("Q1")),
+            ("series", "tvmaze", json!(1)),
+        ] {
+            responding(
+                json!({"candidates":[{"provider":provider,"id":bad_id,"title":"Orbit"}]}),
+                || {
+                    assert_eq!(
+                        videos(kind, "Orbit", 1),
+                        Err("元数据服务返回的作品来源或编号不匹配")
+                    );
+                },
+            );
+        }
+        for year in [
+            json!(1800),
+            json!(2200),
+            json!(2008.5),
+            json!("2008"),
+            Value::Null,
+        ] {
+            responding(
+                json!({"candidates":[{
+                    "provider":"wikidata","id":"Q12","title":"星","original_title":"Orbit",
+                    "year":year,"cover_url":"https://unknown"
+                }]}),
+                || {
+                    let rows = videos("movie", "Orbit", 1).unwrap();
+                    assert_eq!(rows[0]["year"], 0);
+                    assert_eq!(rows[0]["originalTitle"], "Orbit");
+                    assert_eq!(rows[0]["image"], "");
+                },
+            );
+        }
+    });
+}
+
 #[test]
 fn direct_search_maps_tvmaze_wikidata_and_tmdb_excluding_adult_titles() {
     with_http(

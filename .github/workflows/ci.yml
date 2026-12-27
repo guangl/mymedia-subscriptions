@@ -12,14 +12,11 @@ jobs:
           repository: ${{ github.repository_owner }}/mymedia-metadata
           path: .metadata
       - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v7
       - run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg jq
           rustup toolchain install nightly-2026-12-20 --profile minimal --component llvm-tools-preview
           cargo install cargo-llvm-cov --locked --version 0.8.7
-          uv run --frozen ruff check subscriptions tests ci
-          uv run --frozen ruff format --check subscriptions tests ci
           cargo build --locked --manifest-path .metadata/Cargo.toml
           export MYMEDIA_TEST_METADATA_BIN="$PWD/.metadata/target/debug/mymedia-metadata"
           bash ci/coverage.sh

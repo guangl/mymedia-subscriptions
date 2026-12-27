@@ -1,9 +1,10 @@
 use super::{BLOCK, Disc, Extent, catalogue, directory, pack, parse, record, ticks};
+use crate::playback::tests::iso::{clip, fixture, with_first};
 use std::{
     collections::BTreeSet,
-    env,
     fs::{self, File},
     io::Write,
+    os::unix::fs::symlink,
 };
 use tempfile::{TempDir, tempfile};
 
@@ -20,9 +21,6 @@ const POS: usize = PG + 310;
 const ADDR: usize = 29 * BLOCK;
 const NAV: usize = 30 * BLOCK;
 
-fn fixture() -> Option<Vec<u8>> {
-    Some(fs::read(env::var_os("MYMEDIA_TEST_DVD")?).unwrap())
-}
 fn file(data: &[u8]) -> File {
     let mut f = tempfile().unwrap();
     f.write_all(data).unwrap();
@@ -44,7 +42,7 @@ fn set_extent(row: &mut [u8], offset: usize, value: u32) {
 }
 #[test]
 fn iso_records_require_consistent_lengths_and_bounds() {
-    let Some(raw) = fixture() else { return };
+    let raw = fixture();
     let row = &raw[PVD + 156..PVD + 190];
     assert!(record(&row[..32], 42, 1).is_none());
     assert!(record(row, 20, 1).is_none());
@@ -94,7 +92,7 @@ fn iso_records_require_consistent_lengths_and_bounds() {
 }
 #[test]
 fn catalogue_validates_descriptors_directories_and_backups() {
-    let Some(mut raw) = fixture() else { return };
+    let mut raw = fixture();
     assert!(catalogue(&file(&[])).is_none());
     assert!(catalogue(&file(&raw[1..])).is_none());
     corrupt(
@@ -146,7 +144,7 @@ fn catalogue_validates_descriptors_directories_and_backups() {
 }
 #[test]
 fn title_tables_must_describe_one_linear_program() {
-    let Some(raw) = fixture() else { return };
+    let raw = fixture();
     corrupt(
         &raw,
         &[
@@ -196,7 +194,7 @@ fn title_tables_must_describe_one_linear_program() {
 }
 #[test]
 fn command_table_must_be_bounded_and_have_no_cell_commands() {
-    let Some(mut raw) = fixture() else { return };
+    let mut raw = fixture();
     raw.copy_within(PG + 236..PGCI + 338, PG + 244);
     raw[PGCI + 7] += 8;
     for relative in [231, 233, 235] {
@@ -213,7 +211,7 @@ fn command_table_must_be_bounded_and_have_no_cell_commands() {
 }
 #[test]
 fn cell_identity_address_navigation_and_time_must_agree() {
-    let Some(mut raw) = fixture() else { return };
+    let mut raw = fixture();
     corrupt(
         &raw,
         &[
@@ -264,7 +262,7 @@ fn dvd_times_use_bcd_and_frame_rate_specific_bounds() {
 }
 #[test]
 fn pack_enforces_mpeg_headers_and_stream_types() {
-    let Some(raw) = fixture() else { return };
+    let raw = fixture();
     let nav = &raw[32 * BLOCK..33 * BLOCK];
     let video = &raw[33 * BLOCK..34 * BLOCK];
     assert!(pack(&[], false).is_none());
@@ -312,7 +310,7 @@ fn pack_enforces_mpeg_headers_and_stream_types() {
 }
 #[test]
 fn long_chapter_opening_stops_on_navigation_boundary() {
-    let Some(raw) = fixture() else { return };
+    let raw = fixture();
     let f = file(&raw);
     let dir = TempDir::new().unwrap();
     let disc = Disc {
@@ -335,11 +333,119 @@ fn long_chapter_opening_stops_on_navigation_boundary() {
 
 #[test]
 fn oversized_ifo_is_rejected_even_inside_the_volume() {
-    let Some(mut raw) = fixture() else { return };
+    let mut raw = fixture();
     let start = (raw.len() / BLOCK) as u32;
     raw.resize((start as usize + 1025) * BLOCK, 0);
     set_extent(&mut raw, PVD + 80, start + 1025);
     set_extent(&mut raw, FILES + 70, start);
     set_extent(&mut raw, FILES + 78, 1025 * BLOCK as u32);
     assert!(catalogue(&file(&raw)).is_none());
+}
+
+#[test]
+fn ntsc_chapters_accumulate_ticks_before_converting_to_seconds() {
+    let mut raw = fixture();
+    for i in 0..3 {
+        raw[CELL + i * 24 + 7] = 0xc1;
+    }
+    raw[PG + 7] = 0xc3;
+    let disc = parse(&file(&raw)).unwrap();
+    assert_eq!(disc.chapters[0].2, 183003.0 / 90000.0);
+    assert_eq!(disc.chapters[1].2, 366006.0 / 90000.0);
+}
+
+#[test]
+fn duplicate_missing_and_additional_title_sets_are_rejected() {
+    let mut raw = fixture();
+    let pos = FILES + 68 + 3 * 48 + 33;
+    for name in [b"VTS_01_1.VOB;1", b"VTS_01_3.VOB;1", b"VTS_02_1.VOB;1"] {
+        raw[pos..pos + 14].copy_from_slice(name);
+        assert!(parse(&file(&raw)).is_none());
+    }
+}
+
+#[test]
+fn extraction_validates_packs_beyond_the_first_read_batch() {
+    let mut raw = with_first(clip(b'X').repeat(190));
+    let dir = TempDir::new().unwrap();
+    let disc = parse(&file(&raw)).unwrap();
+    assert_eq!(disc.chapters[0], (0, 570, 2.0));
+    raw[(32 + 550) * BLOCK + 20] |= 0x30;
+    for (name, opening) in [("preview", true), ("all", false)] {
+        assert!(
+            disc.extract(&file(&raw), 0, &dir.path().join(name), opening)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn opening_across_the_gap_ignores_later_packs_but_requires_a_navigation_mark() {
+    let mut raw = fixture();
+    let mut disc = parse(&file(&raw)).unwrap();
+    let dir = TempDir::new().unwrap();
+    raw[41 * BLOCK + 20] |= 0x30;
+    let source = file(&raw);
+    // Extend the chapter beyond the preview limit. The last usable mark
+    // remains at sector six, just after the first three-sector cell.
+    disc.chapters[1].1 = 81924;
+    let preview = dir.path().join("preview");
+    disc.extract(&source, 1, &preview, true).unwrap();
+    assert_eq!(fs::read(preview).unwrap(), clip(b'B'));
+    assert!(
+        disc.extract(&source, 1, &dir.path().join("full"), false)
+            .is_none()
+    );
+    disc.nav.remove(&6);
+    let missing = dir.path().join("missing");
+    assert!(disc.extract(&source, 1, &missing, true).is_none());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn extraction_never_overwrites_files_or_follows_destination_symlinks() {
+    let raw = fixture();
+    let source = file(&raw);
+    let disc = parse(&source).unwrap();
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("output.mpg");
+    let link = dir.path().join("link.mpg");
+    fs::write(&dest, b"existing").unwrap();
+    symlink(&dest, &link).unwrap();
+    for opening in [false, true] {
+        assert!(disc.extract(&source, 0, &dest, opening).is_none());
+        assert!(disc.extract(&source, 0, &link, opening).is_none());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&dest).unwrap(), b"existing");
+        let missing = dir.path().join("missing");
+        assert!(disc.extract(&source, 2, &missing, opening).is_none());
+        assert!(!missing.exists());
+    }
+}
+
+#[test]
+fn opening_and_full_extraction_require_readable_audio_and_video() {
+    let raw = fixture();
+    let disc = parse(&file(&raw)).unwrap();
+    for opening in [false, true] {
+        for sector in [33, 34] {
+            let mut damaged = raw.clone();
+            damaged[sector * BLOCK + 17] = 0xbe;
+            let dir = TempDir::new().unwrap();
+            assert!(
+                disc.extract(
+                    &file(&damaged),
+                    0,
+                    &dir.path().join("missing-stream"),
+                    opening
+                )
+                .is_none()
+            );
+            let truncated = file(&raw[..sector * BLOCK]);
+            assert!(
+                disc.extract(&truncated, 0, &dir.path().join("truncated"), opening)
+                    .is_none()
+            );
+        }
+    }
 }

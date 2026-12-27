@@ -8,7 +8,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    env,
     fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -16,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::{TempDir, tempfile};
+
+#[path = "disc/fixture/tests.rs"]
+pub(super) mod iso;
 
 #[test]
 fn no_chapter_order_as_episode_evidence() {
@@ -41,10 +43,10 @@ fn partial_ac3_packet_only_after_the_entire_video() {
 }
 #[test]
 fn linear_iso_crosses_files_and_rejects_scrambling() {
-    let Some(path) = env::var_os("MYMEDIA_TEST_DVD") else {
-        return;
-    };
     let dir = TempDir::new().unwrap();
+    let path = dir.path().join("source.iso");
+    let mut raw = iso::fixture();
+    fs::write(&path, &raw).unwrap();
     let file = File::open(&path).unwrap();
     let disc = disc::parse(&file).unwrap();
     assert_eq!(disc.chapters, vec![(0, 3, 2.0), (3, 9, 4.0)]);
@@ -54,7 +56,8 @@ fn linear_iso_crosses_files_and_rejects_scrambling() {
     assert_eq!(bytes.len(), 6 * 2048);
     assert_eq!(bytes[2 * 2048 - 1], b'B');
     assert_eq!(bytes[6 * 2048 - 1], b'C');
-    let mut raw = fs::read(path).unwrap();
+    assert_eq!(fs::read(path).unwrap(), raw);
+    assert_eq!(bytes, [iso::clip(b'B'), iso::clip(b'C')].concat());
     raw[33 * 2048 + 20] |= 0x30;
     let damaged = dir.path().join("bad.iso");
     fs::write(&damaged, &raw).unwrap();
@@ -262,10 +265,10 @@ echo {text} > {frame}.png"#
 
 #[test]
 fn dvd_requires_unique_catalogue_and_chapter_evidence_then_validates_duration() {
-    let Some(src) = env::var_os("MYMEDIA_TEST_DVD") else {
-        return;
-    };
-    let src = Path::new(&src);
+    let input = TempDir::new().unwrap();
+    let path = input.path().canonicalize().unwrap().join("movie.iso");
+    let src = path.as_path();
+    fs::write(src, iso::fixture()).unwrap();
     let show = json!({"kind":"series","season":1,"ref":"tvmaze:1"});
     let job = json!({"_file":{},"_disc":true,"n":2});
     in_stage(|root| {

@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bash ci/rust.sh
-
-# Preserve the reference suite during the migration.
-export MYMEDIA_TEST_SUBSCRIPTIONS_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/mymedia-subscriptions"
-uv run --frozen python tests/compatibility.py "$MYMEDIA_TEST_SUBSCRIPTIONS_BIN"
+export MYMEDIA_TEST_METADATA_BIN="${MYMEDIA_TEST_METADATA_BIN:-$PWD/../metadata/target/debug/mymedia-metadata}"
+if [[ ! -x "$MYMEDIA_TEST_METADATA_BIN" ]]; then
+  echo "Set MYMEDIA_TEST_METADATA_BIN to the debug mymedia-metadata executable" >&2
+  exit 1
+fi
+unset MYMEDIA_TEST_MEDIA MYMEDIA_TEST_RESULT MYMEDIA_TEST_GATEWAY MYMEDIA_TEST_RUNTIME MYMEDIA_TEST_INSTRUMENTED_BIN
 mkdir -p coverage
-export COVERAGE_FILE="$PWD/coverage/data"
-rm -f coverage/{tests.xml,coverage.json}
-uv run --frozen python -m coverage run --branch --source=subscriptions -m pytest -q --junitxml=coverage/tests.xml
-uv run --frozen python -m coverage json -o coverage/coverage.json
-uv run --frozen python ci/check_coverage.py
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --bin mymedia-subscriptions --example cutover
+for suite in compatibility metadata runtime; do
+  cargo test --locked --test "$suite" -- --include-ignored | tee "coverage/$suite.log"
+done
+bash ci/measure.sh
+cargo test --locked --test coverage -- --include-ignored --nocapture
