@@ -6,7 +6,7 @@ from ...localization import chinese
 from ..model import IMAGE, SOURCES
 from .request import get, metadata_url, remote, use_tmdb
 from .seasons import check_season, episode_names, season_info
-from .series import localized, shows
+from .series import shows
 from .wikidata import movies
 
 __all__ = [
@@ -58,7 +58,7 @@ def _remote_search(kind, q, source):
     if not isinstance(rows, list) or (not rows and data["notes"]):
         raise ValueError(f"{SOURCES[source]} 暂时无法获取影视资料")
     if not rows and source == "tvmaze" and chinese(q):
-        yield from _tvmaze(localized(q))
+        yield from _tvmaze(shows(q))
         return
     pattern = r"Q[1-9][0-9]{0,11}" if source == "wikidata" else r"[1-9][0-9]{0,11}"
     for row in rows[:20]:

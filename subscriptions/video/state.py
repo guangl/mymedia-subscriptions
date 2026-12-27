@@ -192,7 +192,14 @@ def hint(kind, info, status, *, preview=False):
                 if len(gaps) <= 6
                 else f"第 {numbers} 等 {len(gaps)} 集"
             )
-            return f"已播 {aired} 集，待补{missing}"
+            result = f"已播 {aired} 集，待补{missing}"
+            if (
+                not preview
+                and not info.get("selected")
+                and not info.get("backfillPending")
+            ):
+                result += "。暂未匹配到可下载的资源，将按设置的间隔继续检查。"
+            return result
         return f"已跟上当前播出进度，共 {aired} 集。"
     if preview:
         return "本次模拟未找到符合条件的资源。"

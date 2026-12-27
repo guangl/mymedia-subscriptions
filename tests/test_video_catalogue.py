@@ -3,7 +3,14 @@
 import httpx
 import pytest
 
-from subscriptions.video.catalogue import label, request, search, season_info, wikidata
+from subscriptions.video.catalogue import (
+    label,
+    request,
+    search,
+    season_info,
+    series,
+    wikidata,
+)
 from subscriptions.video.catalogue.seasons import season_numbers
 from subscriptions.video.model import video_input
 
@@ -456,3 +463,13 @@ def test_season_listing_excludes_specials_and_does_not_guess_gaps(api):
     pending.append({"id": 99, "_embedded": {"seasons": []}})
     with pytest.raises(ValueError, match="编号"):
         season_numbers("tvmaze:42")
+
+
+def test_decimal_series_uses_exact_numeric_candidate_only(monkeypatch):
+    monkeypatch.setattr(series, "localized", lambda q: [])
+    monkeypatch.setattr(
+        series,
+        "_by_name",
+        lambda q: [{"name": "99.9"}, {"name": "999"}] if q == "99.9" else [],
+    )
+    assert series._chinese("99.9% 的刑辩律师", -1) == [({"name": "99.9"}, "", 0)]

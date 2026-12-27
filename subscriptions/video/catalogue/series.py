@@ -140,7 +140,18 @@ def _chinese(query, window):
     direct = _by_name(query)
     if direct:
         return [(show, "", 0) for show in direct]
-    return list(localized(query))
+    matches = list(localized(query))
+    if not matches:
+        # Some catalogues keep only the decimal part of a bilingual title.
+        # Offer exact numeric titles for review, never a fuzzy numeric match.
+        prefix = re.match(r"^([0-9]{1,4}[.][0-9]{1,3})(?![0-9.])", _text(query))
+        if prefix:
+            matches = [
+                (show, "", 0)
+                for show in _by_name(prefix[1])
+                if _text(show.get("name")) == prefix[1]
+            ]
+    return matches
 
 
 def shows(query):
