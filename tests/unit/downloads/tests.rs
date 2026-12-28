@@ -1,6 +1,6 @@
 use super::{
-    INVALID, Qb, completed, control, digest, guard_start, info_bytes, magnet, remote, report, skip,
-    status, submission_url, task, torrent_hash,
+    INVALID, Qb, completed, control, digest, guard_start, info_bytes, magnet, remote, report,
+    selection, skip, status, submission_url, task, torrent_hash,
 };
 use crate::{
     Result, Service, merge, now, s,
@@ -552,4 +552,166 @@ fn fails_closed_on_bad_client_configuration_or_action_error() {
             },
         );
     })
+}
+
+#[test]
+fn resolves_only_the_requested_episode_and_related_subtitles() {
+    for mut job in [json!({"_file":{}}), json!({"_pack":{}})] {
+        selection::bind(&mut job, &json!({"kind":"movie"}));
+        assert!(job["_selectFeature"].is_null());
+    }
+    let mut j = json!({"url":"public","n":1});
+    selection::bind(&mut j, &json!({"kind":"anime","season":1}));
+    let resolve = |nodes: Value| {
+        selection::xunlei(
+            &j,
+            &json!({"complete":true,"url":"public","resources":nodes}),
+        )
+    };
+    assert!(selection::xunlei(&j, &json!({"complete":false})).is_err());
+    assert!(selection::xunlei(&j, &json!({"complete":true,"url":"other"})).is_err());
+    let file = |id: u64, name: &str| json!({"name":name,"file_index":id,"size_bytes":100});
+    let main = file(12, "Ocean.S01E01.mkv");
+    let second = file(2, "Ocean.S01E02.mkv");
+    let files = json!([{"name":"Collection","resources":[main,second,file(5,"Ocean.S01E01.zh.ass"),file(4,"Ocean.S01E02.ass"),file(3,"Ocean.S01E01.sample.mp4"),file(7,"cover.jpg"),file(8,"PV01.mp4"),{"name":"Sample","resources":[file(0,"Ocean.mkv")]}]}]);
+    assert_eq!(resolve(files), Ok(json!([5, 12])));
+    assert_eq!(
+        resolve(json!([
+            file(1, "Movie.mkv"),
+            file(0, "chs.srt"),
+            file(2, "unrelated.ass")
+        ])),
+        Ok(json!([0, 1]))
+    );
+    assert_eq!(
+        resolve(json!([main, file(0, "Ocean.S01E01.ass")])),
+        Ok(json!([0, 12]))
+    );
+    for invalid in [
+        json!([file(0, "Ocean.S02E01.mkv")]),
+        json!([second]),
+        json!([main, file(7, "Ocean.S01E01.4K.mkv")]),
+        json!([main, file(12, "cover.jpg")]),
+        json!([main, file(2, "ocean.s01e01.mkv")]),
+        json!([file(1, "")]),
+        json!([file(1, "a/b.mkv")]),
+        json!([file(1, "..")]),
+        json!([file(1, "a:b.mkv")]),
+        json!([file(1, "a\nb.mkv")]),
+        json!([{"name":"wrong.mkv","size_bytes":0,"file_index":0}]),
+    ] {
+        assert_eq!(resolve(invalid), Err(selection::INVALID));
+    }
+    mounted(|_, _| {
+        for case in ["waiting", "ready", "magnet", "torrent", "stop"] {
+            let mut st = json!({"jobs":{"j":{"tag":"j","hash":HASH,"state":"等待下载器","_manual":true,"_selectFeature":{"kind":"movie"}}}});
+            if case == "magnet" {
+                st["jobs"]["j"]["url"] = json!(format!("magnet:?xt=urn:btih:{HASH}"));
+            }
+            let mut t = local_task("j", HASH, "stoppedDL");
+            t["size"] = json!(if case == "waiting" { 10 } else { 0 });
+            assert!(!selection::ready(&st["jobs"]["j"], &t));
+            let result = with_http(
+                move |req| match req.url().path() {
+                    "/api/v2/torrents/info" => reply(json!([t])),
+                    "/api/v2/torrents/files" if case == "ready" => {
+                        reply(json!([{"name":"Ocean.mkv","size":12,"index":0,"priority":1}]))
+                    }
+                    "/api/v2/torrents/files" => reply(json!([])),
+                    "/api/v2/torrents/start" if matches!(case, "ready" | "magnet") => raw(""),
+                    "/api/v2/torrents/stop" if case == "stop" => raw(""),
+                    p => panic!("{p}"),
+                },
+                || {
+                    control(
+                        &mut st,
+                        if case == "stop" { "stop" } else { "startTask" },
+                        "j",
+                    )
+                },
+            );
+            assert_eq!(result.is_ok(), matches!(case, "ready" | "magnet" | "stop"));
+            assert_eq!(
+                st["jobs"]["j"]["_manual"].is_null(),
+                matches!(case, "ready" | "magnet")
+            );
+            assert_eq!(st["jobs"]["j"]["_wanted"].is_array(), case == "ready");
+        }
+    });
+}
+
+#[test]
+fn disables_unwanted_files_and_rechecks_priorities_before_starting() {
+    mounted(|_, _| {
+        let qb = Qb::connect(1).unwrap();
+        for case in [
+            "ok",
+            "empty",
+            "disabled",
+            "duplicate",
+            "bad",
+            "changed",
+            "vanished",
+            "unchanged",
+            "running",
+            "partial",
+        ] {
+            let mut j = json!({"tag":"j","_expected":HASH,"_selectFeature":{"kind":"movie"}});
+            let mut t = local_task(
+                "j",
+                HASH,
+                if case == "running" {
+                    "downloading"
+                } else {
+                    "pausedDL"
+                },
+            );
+            if case == "partial" {
+                t["progress"] = json!(0.3);
+            }
+            let mut changed = false;
+            let result = with_http(
+                move |req| match req.url().path() {
+                    "/api/v2/torrents/info" => reply(json!([t])),
+                    "/api/v2/torrents/files"
+                        if case == "empty" || case == "vanished" && changed =>
+                    {
+                        reply(json!([]))
+                    }
+                    "/api/v2/torrents/files" => {
+                        assert_eq!(req.url().query(), Some(format!("hash={HASH}").as_str()));
+                        reply(json!([
+                          {"index":9,"name":"Extra/PV.mp4","size":1,"priority":if changed && case!="unchanged"{0}else{1}},
+                          {"index":if case=="duplicate"{9}else{5},"name":"film.mkv","size":if changed && case=="changed"{123}else{100},"priority":match case{"bad"=>5,"disabled"=>0,_=>7}},
+                          {"index":2,"name":"film.预告片.mkv","size":2,"priority":if changed{0}else{6}}
+                        ]))
+                    }
+                    "/api/v2/torrents/filePrio" => {
+                        let form =
+                            std::str::from_utf8(req.body().unwrap().as_bytes().unwrap()).unwrap();
+                        assert_eq!(
+                            form,
+                            format!(
+                                "hash={HASH}&id={}&priority=0",
+                                if changed { "9" } else { "2%7C9" }
+                            )
+                        );
+                        changed = true;
+                        raw("")
+                    }
+                    path => panic!("{path}"),
+                },
+                || selection::prepare(&qb, &mut j),
+            );
+            match case {
+                "ok" => {
+                    assert_eq!(result, Ok(true));
+                    assert_eq!(j["_wanted"], json!([["film.mkv", 100]]));
+                    assert!(j["_selectFeature"].is_null());
+                }
+                "empty" => assert_eq!(result, Ok(false)),
+                _ => assert_eq!(result, Err(selection::INVALID)),
+            }
+        }
+    });
 }

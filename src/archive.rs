@@ -229,16 +229,26 @@ pub fn search(v: &Value) -> Result<Vec<Value>> {
         return Ok(vec![]);
     }
     let q = format!("mediatype:movies AND year:{y} AND ({names})");
-    let data = read(
-        client()
-            .get("https://archive.org/advancedsearch.php")
-            .query(&[
-                ("q", q.as_str()),
-                ("output", "json"),
-                ("rows", "20"),
-                ("fl[]", "identifier,title,year,licenseurl"),
-            ]),
-    )?;
+    let query = || {
+        read(
+            client()
+                .get("https://archive.org/advancedsearch.php")
+                .query(&[
+                    ("q", q.as_str()),
+                    ("output", "json"),
+                    ("rows", "20"),
+                    ("fl[]", "identifier,title,year,licenseurl"),
+                ]),
+        )
+    };
+    // Retry only the read-only lookup, never a submission or a rate limit.
+    let data = match query() {
+        Err("来源暂时不可用") => query().map_err(|reason| match reason {
+            "来源暂时不可用" => "Internet Archive 检索连接失败，已重试一次",
+            other => other,
+        })?,
+        result => result?,
+    };
     let mut out = vec![];
     for doc in rows(&data["response"]["docs"])
         .iter()

@@ -434,3 +434,21 @@ fn private_sources_retry_cold_results_and_skip_excluded_or_unsafe_rows() {
         )
     });
 }
+
+#[test]
+fn treats_special_markers_as_part_of_an_identified_movie_only() {
+    let mut film = movie();
+    let mut series = film.clone();
+    series["kind"] = json!("series");
+    assert_eq!(number(&series, "Ocean S01E01 特别篇"), None);
+    assert_eq!(number(&film, "Ocean 2024 Bonus"), None);
+    assert_eq!(number(&film, "Ocean 2024 特别篇"), None);
+    film["title"] = json!("Ocean 第三季 特别篇 BONUS STAGE");
+    let title = "Ocean 第三季 特别篇 BONUS STAGE (2024) [tmdbid=42]";
+    assert_eq!(number(&film, title), Some(1));
+    for suffix in [" Bonus", " 特别篇", " E01", " OVA 02", " sample", " S00E07"] {
+        assert_eq!(number(&film, &format!("{title}{suffix}")), None, "{suffix}");
+    }
+    assert_eq!(number(&film, "Ocean 第三季 特别篇 BONUS STAGE 2023"), None);
+    assert_eq!(number(&film, "Ocean 第三季 特别篇 BONUS STAGE"), None);
+}

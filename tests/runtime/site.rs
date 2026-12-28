@@ -28,6 +28,7 @@ pub struct Index {
     pub tasks: BTreeMap<String, Value>,
     pub controls: Vec<String>,
     pub alternate_movie: bool,
+    pub sample_size: u64,
 }
 
 pub struct Site {
@@ -98,6 +99,7 @@ impl Index {
         let digest = &body["urls"].split_once("btih:").unwrap().1[..40];
         assert!(["a", "b", "d"].iter().any(|c| digest == c.repeat(40)));
         assert_eq!(body["savepath"], format!("/stage/{tag}"));
+        assert_eq!(body["stopCondition"], "MetadataReceived");
         let stopped = body["stopped"] == "true";
         assert_eq!(
             stopped,
@@ -106,13 +108,19 @@ impl Index {
         );
         let task = json!({
             "tags":tag,"save_path":body["savepath"],"hash":digest,"progress":0,
-            "state":if stopped{"stoppedDL"}else{"downloading"}
+            "state":"stoppedDL"
         });
         assert!(self.tasks.insert(tag.clone(), task).is_none());
     }
 
     fn control(&mut self, action: &str, body: &BTreeMap<String, String>) {
         assert_eq!(body["deleteFiles"], "false");
+        if action == "delete" {
+            let before = self.tasks.len();
+            self.tasks.retain(|_, t| t["hash"] != body["hashes"]);
+            assert_eq!(before, self.tasks.len() + 1);
+            return;
+        }
         let mut matched = self
             .tasks
             .values_mut()
@@ -176,6 +184,18 @@ async fn handle(
         (Method::GET, "/api/v2/transfer/info") => json!({"connection_status":"connected"}),
         (Method::GET, "/api/v2/torrents/info") => {
             Value::Array(site.tasks.values().cloned().collect())
+        }
+        (Method::GET, "/api/v2/torrents/files") => {
+            let hash = &form(uri.query().unwrap())["hash"];
+            let name = stem(if *hash == "b".repeat(40) {
+                "series"
+            } else {
+                "movie"
+            });
+            json!([
+                {"name":format!("release/{name}.mkv"),"index":2,"priority":1,"size":site.sample_size},
+                {"name":format!("release/{name}.chs.srt"),"index":4,"priority":1,"size":super::CAPTION.len()}
+            ])
         }
         (Method::GET, path) => {
             assert_eq!(headers["X-Api-Key"], "public-only");

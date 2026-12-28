@@ -182,13 +182,13 @@ fn subscribe(config: &Environment, site: &Site) {
     app.expect("start", json!({}), 400);
     app.post("start", json!({"stopped":true}));
     let view = until(&app, |st| {
-        st["jobs"].as_object().unwrap().len() == 2 && site.index().tasks.len() == 2
+        st["jobs"].as_object().unwrap().len() == 2 && site.index().controls.len() == 2
     });
     let tag = view["jobs"].as_object().unwrap().keys().next().unwrap();
     for action in ["stop", "startTask", "retry"] {
         app.post(action, json!({"tag":tag}));
     }
-    assert_eq!(site.index().controls, ["stop", "start"]);
+    assert_eq!(site.index().controls, ["start", "start", "stop", "start"]);
     app.post("pause", json!({}));
     app.expect("discover", json!({"kind":"av","q":"ZZZ005"}), 400);
 }
@@ -219,7 +219,10 @@ fn switch_stalled_movie(config: &mut Environment, site: &Site) -> String {
     }
     let index = site.index();
     assert_eq!(index.tasks[&old]["state"], "stoppedDL");
-    assert_eq!(index.controls, ["stop", "start", "stop", "start"]);
+    assert_eq!(
+        index.controls,
+        ["start", "start", "stop", "start", "stop", "start"]
+    );
     let state = load(config);
     let next = state["jobs"][&old]["_replaced"].as_str().unwrap();
     assert_eq!(index.tasks[next]["state"], "downloading");
@@ -342,9 +345,10 @@ fn runtime() {
     let site = Site::start();
     let mut config = environment(&root, &media, &site);
     verify_startup(&config, &root);
+    let sample = sample_video(&root);
+    site.index().sample_size = sample.metadata().unwrap().len();
     subscribe(&config, &site);
     let old = switch_stalled_movie(&mut config, &site);
-    let sample = sample_video(&root);
     let result = deliver(&config, &site, &media, &sample, &old);
     if media.parent() == Some(root.as_path()) {
         delivery::season_pack(&config, &sample, &site);

@@ -5,7 +5,7 @@ use crate::{
     num, releases, remove, rows, s, var,
 };
 use regex::Regex;
-use rustix::fs::{getxattr, statvfs};
+use rustix::fs::{XattrFlags, fsetxattr, getxattr, statvfs};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -19,6 +19,8 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempDir};
 use unicode_normalization::UnicodeNormalization;
+
+pub(crate) mod feature;
 
 const IO: &str = "媒体暂时无法读写";
 const CONFLICT: &str = "保留已有文件，交付目标冲突";
@@ -180,7 +182,7 @@ pub fn stem(p: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn files(path: &Path, depth: usize, strict: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+pub(crate) fn files(path: &Path, depth: usize, strict: bool, out: &mut Vec<PathBuf>) -> Result<()> {
     for item in path.read_dir().map_err(io_error)? {
         let item = item.map_err(io_error)?;
         let ty = item.file_type().map_err(io_error)?;
@@ -275,6 +277,49 @@ fn anime_files(folder: &Path, v: &Value) -> Result<Vec<(i64, PathBuf)>> {
     }
     Ok(out)
 }
+// Flat library naming removes both year and provider ID. Keep the identity
+// on the delivered copy only. Never relax matching for a remote release.
+const MOVIE_REF: &str = "user.media-subscriptions-movie";
+
+fn movie_stamp(show: &Value, stat: &fs::Metadata) -> Option<String> {
+    let id = s(&show["ref"]).strip_prefix("tmdb:")?;
+    if show["kind"] != "movie" || !id.parse::<u64>().is_ok_and(|n| n > 0) {
+        return None;
+    }
+    Some(format!(
+        "tmdb:{id}:{}:{}:{}",
+        stat.len(),
+        stat.mtime(),
+        stat.mtime_nsec()
+    ))
+}
+
+pub(crate) fn mark_movie(show: &Value, file: &File) {
+    if let Some(stamp) = file
+        .metadata()
+        .ok()
+        .and_then(|stat| movie_stamp(show, &stat))
+    {
+        // Filesystems without extended attributes retain normal name matching.
+        let _ = fsetxattr(file, MOVIE_REF, stamp.as_bytes(), XattrFlags::CREATE);
+    }
+}
+
+fn organized_movie(show: &Value, path: &Path, title: &str) -> bool {
+    if show["kind"] != "movie" || title != s(&show["title"]).nfkc().collect::<String>() {
+        return false;
+    }
+    let mut data = [0; 128];
+    let Ok(len) = getxattr(path, MOVIE_REF, &mut data[..]) else {
+        return false;
+    };
+    path.symlink_metadata()
+        .ok()
+        .filter(|stat| stat.is_file())
+        .and_then(|stat| movie_stamp(show, &stat))
+        .is_some_and(|stamp| data[..len] == *stamp.as_bytes())
+}
+
 pub fn inventory(show: &Value) -> Result<BTreeSet<i64>> {
     let kind = s(&show["kind"]);
     let (folder, _) = directory(show)?;
@@ -315,6 +360,8 @@ pub fn inventory(show: &Value) -> Result<BTreeSet<i64>> {
         let title = stem(p);
         if let Some(n) = releases::number(show, &title) {
             have.insert(n);
+        } else if organized_movie(show, p, &title) {
+            have.insert(1);
         }
     }
     Ok(have)
@@ -323,13 +370,15 @@ pub fn identity(p: &Path) -> Result<Value> {
     if !regular(p) {
         return Err("文件已变动或路径无效");
     }
-    let m = p.symlink_metadata().map_err(io_error)?;
-    Ok(json!([
+    Ok(metadata_identity(&p.symlink_metadata().map_err(io_error)?))
+}
+pub(crate) fn metadata_identity(m: &fs::Metadata) -> Value {
+    json!([
         m.dev(),
         m.ino(),
         m.size(),
         m.mtime() * 1_000_000_000 + m.mtime_nsec()
-    ]))
+    ])
 }
 pub fn probe(p: &Path) -> Result<Value> {
     inspect(p, true)
@@ -398,7 +447,7 @@ fn inspect(p: &Path, require_audio: bool) -> Result<Value> {
         .collect::<Vec<_>>()
         .join(" / ");
     Ok(
-        json!({"height":v["height"],"width":v["width"],"codec":s(&v["codec_name"]).to_uppercase(),"color":color,"depth":depth,"audio":tracks,"subtitles":if subs.is_empty(){"无内封字幕".into()}else{subs.join(" / ")},"duration":duration,"bitrate":(num(&before[2])as f64*8./duration).round()as i64,"size":before[2],"medium":ext(p).to_uppercase(),"languages":languages,"channels":audio.iter().map(|x|num(&x["channels"])).max(),"chinese":subs.iter().any(|x|matches!(*x,"chi"|"zho"|"zh"|"chs"|"cht"))}),
+        json!({"subtitleCount":subs.len(),"subtitleCodecs":streams.iter().filter(|x|x["codec_type"]=="subtitle").map(|x|s(&x["codec_name"])).collect::<Vec<_>>(),"audioCount":audio.len(),"attachmentCount":streams.iter().filter(|x|x["codec_type"]=="attachment").count(),"height":v["height"],"width":v["width"],"codec":s(&v["codec_name"]).to_uppercase(),"color":color,"depth":depth,"audio":tracks,"subtitles":if subs.is_empty(){"无内封字幕".into()}else{subs.join(" / ")},"duration":duration,"bitrate":(num(&before[2])as f64*8./duration).round()as i64,"size":before[2],"medium":ext(p).to_uppercase(),"languages":languages,"channels":audio.iter().map(|x|num(&x["channels"])).max(),"chinese":subs.iter().any(|x|matches!(*x,"chi"|"zho"|"zh"|"chs"|"cht"))}),
     )
 }
 const AMBIGUOUS: &str = "需人工确认多文件或空任务";
@@ -537,11 +586,28 @@ pub fn candidate(show: &Value, j: &Value) -> Result<(PathBuf, Vec<PathBuf>)> {
     }
     let mut paths = vec![];
     files(&base, 12, true, &mut paths)?;
+    if let Some(wanted) = j["_wanted"].as_array() {
+        // qBittorrent can materialize partial neighbouring files for shared pieces.
+        paths.retain(|p| {
+            wanted
+                .iter()
+                .any(|row| p.strip_prefix(&base).ok() == Some(Path::new(s(&row[0]))))
+        });
+        for row in wanted {
+            let p = paths
+                .iter()
+                .find(|p| p.strip_prefix(&base).ok() == Some(Path::new(s(&row[0]))))
+                .ok_or("下载目录尚未同步")?;
+            if identity(p)?[2] != row[1] {
+                return Err("下载文件大小与清单不符");
+            }
+        }
+    }
     if j["_pack"].is_object() {
         crate::season_packs::select(show, j, &base, &mut paths)?;
     } else if j["_file"].is_null() {
         match s(&show["kind"]) {
-            "movie" | "series" => filter_sample(&base, &mut paths)?,
+            "movie" | "series" | "anime" => feature::filter(show, &base, &mut paths)?,
             "av" => filter_extras(show, &base, &mut paths)?,
             _ => {}
         }
@@ -574,7 +640,7 @@ fn verify_copy(src: &Path, before: Value, size: u64) -> Result<()> {
     }
     Ok(())
 }
-fn stage(src: &Path, dest: &Path) -> Result<NamedTempFile> {
+pub(crate) fn stage(src: &Path, dest: &Path) -> Result<NamedTempFile> {
     let before = identity(src)?;
     let parent = dest.parent().ok_or(IO)?;
     checked(parent)?;
@@ -584,14 +650,24 @@ fn stage(src: &Path, dest: &Path) -> Result<NamedTempFile> {
     let mut input = File::options().read(true).open(src).map_err(io_error)?;
     let size = io::copy(&mut input, &mut file).map_err(io_error)?;
     verify_copy(src, before, size)?;
+    sync_stage(&file)?;
+    Ok(file)
+}
+pub(crate) fn sync_stage(file: &NamedTempFile) -> Result<()> {
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o644))
         .map_err(io_error)?;
-    file.as_file().sync_all().map_err(io_error)?;
-    Ok(file)
+    file.as_file().sync_all().map_err(io_error)
 }
 pub fn replace(src: &Path, target: &Path, before: &Value, backup: &Path) -> Result<Value> {
-    let tmp = stage(src, target)?;
+    replace_staged(stage(src, target)?, target, before, backup)
+}
+pub(crate) fn replace_staged(
+    tmp: NamedTempFile,
+    target: &Path,
+    before: &Value,
+    backup: &Path,
+) -> Result<Value> {
     if &identity(target)? != before {
         return Err(CONFLICT);
     }
@@ -742,6 +818,7 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
             .into_owned()
     }
     let mut staged = vec![];
+    let mut copies = vec![];
     let subdir = if kind == "av" {
         folder.clone()
     } else {
@@ -760,9 +837,15 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
         if path.exists() || staged.iter().any(|(_, p)| *p == path) {
             return Err("字幕冲突");
         }
-        staged.push((stage(f, &path)?, path))
+        let stamp = identity(f)?;
+        let tmp = stage(f, &path)?;
+        let metadata = tmp.as_file().metadata().map_err(io_error)?;
+        verify_copy(f, stamp.clone(), metadata.len())?;
+        copies.push(json!([f, stamp, path, metadata_identity(&metadata)]));
+        staged.push((tmp, path))
     }
     let tmp = stage(&src, &dest)?;
+    mark_movie(show, tmp.as_file());
     verify_install(
         show,
         &folder,
@@ -780,6 +863,7 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
         publish_upgrade(tmp, &dest, &backup, old)?;
     }
     let current = identity(&dest)?;
+    copies.push(json!([source, original, dest, current]));
     let mut prev = if old.is_object() {
         old.clone()
     } else {
@@ -787,7 +871,7 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
     };
     remove(&mut prev, "backup");
     remove(&mut prev, "previous");
-    let mut receipt = json!({"score":j["score"],"url":j["url"],"path":dest,"identity":&rows(&current)[1..],"backup":backup,"previous":prev});
+    let mut receipt = json!({"_copies":copies,"score":j["score"],"url":j["url"],"path":dest,"identity":&rows(&current)[1..],"backup":backup,"previous":prev});
     if kind != "anime" {
         receipt["device"] = current[0].clone()
     }

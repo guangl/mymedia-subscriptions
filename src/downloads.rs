@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeSet;
 
+pub(crate) mod selection;
+
+pub(crate) const DUPLICATE: &str = "下载器已有此版本或种子无效，请选择其他版本";
 const INVALID: &str = "无法核实下载任务";
 pub fn digest(value: &str) -> Option<String> {
     (value.len() == 40
@@ -134,7 +137,7 @@ pub fn info_bytes(data: &[u8]) -> Option<&[u8]> {
     }
     if pos == data.len() - 1 { hash } else { None }
 }
-fn remote(tag: &str) -> String {
+pub(crate) fn remote(tag: &str) -> String {
     let stage =
         crate::config("QB_STAGE").unwrap_or_else(|_| "/downloads/media-subscriptions".into());
     format!("{}/{tag}", stage.trim_end_matches('/'))
@@ -253,12 +256,13 @@ impl Qb {
     }
     pub fn add(&self, job: &Value, payload: Option<Vec<u8>>, standby: bool) -> Result<()> {
         let tag = s(&job["tag"]);
-        let stopped = if standby || job["_file"].is_object() {
+        let select = job["_selectFeature"].is_object();
+        let stopped = if standby || job["_file"].is_object() || select && payload.is_some() {
             "true"
         } else {
             "false"
         };
-        let fields = [
+        let mut fields = vec![
             ("savepath", remote(tag)),
             ("tags", tag.into()),
             ("autoTMM", "false".into()),
@@ -266,6 +270,9 @@ impl Qb {
             ("stopped", stopped.into()),
             ("paused", stopped.into()),
         ];
+        if select && payload.is_none() {
+            fields.push(("stopCondition", "MetadataReceived".into()));
+        }
         let req = self.post("torrents/add");
         let req = if let Some(data) = payload {
             let mut form =
@@ -275,7 +282,7 @@ impl Qb {
             }
             req.multipart(form)
         } else {
-            let mut data = fields.to_vec();
+            let mut data = fields;
             data.push(("urls", submission_url(job, &var("VIDEO_PUBLIC_TRACKERS"))?));
             req.form(&data)
         };
@@ -304,6 +311,19 @@ impl Qb {
             };
             (torrent_hash(&data).ok_or("种子内容无效")?, Some(data))
         };
+        // A torrent URL can alias a failed release even if the provider
+        // changed both the label and advertised size. Check before any add.
+        if job.get("movieId").is_some()
+            && crate::quality::failover::excluded(
+                &st["_quality"]["rejected"][key],
+                &job["original"],
+                &job["ref"],
+                s(&job["version"]["title"]),
+                &hash,
+            )
+        {
+            return Err(DUPLICATE);
+        }
         crate::season_packs::check_submission(&job, &hash)?;
         if job["_disc"] == true {
             crate::archive::space(&job)?
@@ -316,7 +336,7 @@ impl Qb {
                     .any(|(_, x)| active(x) && (x["_expected"] == hash || x["url"] == url))
             })
         {
-            return Err("下载器已有此版本或种子无效，请选择其他版本");
+            return Err(DUPLICATE);
         }
         if job["_file"].is_object() {
             job["_selecting"] = json!(true);
@@ -330,6 +350,7 @@ impl Qb {
         let (section, index) = if upgrade {
             ("_upgrades", key)
         } else {
+            selection::bind(&mut job, &st["shows"][key]);
             job["key"] = json!(key);
             if st["shows"][key]["kind"] != "anime" {
                 job["kind"] = st["shows"][key]["kind"].clone()
@@ -439,6 +460,15 @@ pub fn control(st: &mut Value, action: &str, tag: &str) -> Result<()> {
         if let Some(t) = t
             && action != "retry"
         {
+            // A user resume must pass the same checks as the scheduler.
+            // An empty magnet may fetch metadata under its original stop condition.
+            if action == "startTask"
+                && j["_selectFeature"].is_object()
+                && !selection::prepare(&qb, j)?
+                && !(t["size"] == 0 && magnet(s(&j["url"])).is_some())
+            {
+                return Err(selection::INVALID);
+            }
             qb.action(
                 match action {
                     "deleteTask" => "delete",

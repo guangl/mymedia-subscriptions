@@ -1,8 +1,8 @@
 use super::{
-    AMBIGUOUS, CONFLICT, IO, Prepared, Work, anime_files, candidate, checked, directory, files,
-    filter_extras, filter_sample, guard, identity, inspect, install, inventory, mount,
-    persist_replacement, prepare_archive, probe, publish_upgrade, replace, rollback, root, stage,
-    validate_sample, verify_copy, verify_install,
+    AMBIGUOUS, CONFLICT, IO, Prepared, Work, anime_files, candidate, checked, directory, feature,
+    files, filter_extras, filter_sample, guard, identity, inspect, install, inventory, mark_movie,
+    mount, organized_movie, persist_replacement, prepare_archive, probe, publish_upgrade, replace,
+    rollback, root, stage, validate_sample, verify_copy, verify_install,
 };
 use crate::{Service, playback::tests::tool, s, support::with_env};
 use rustix::fs::{XattrFlags, setxattr};
@@ -403,6 +403,7 @@ fn candidate_rejects_invalid_tags_ambiguous_downloads_and_episode_mismatches() {
         let dir = base.join("stage/tag");
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(candidate(&av, &job), Err(AMBIGUOUS));
+        assert_eq!(candidate(&json!({}), &job), Err(AMBIGUOUS));
         let wrong = dir.join("DEF-123.mp4");
         write(&wrong, 1);
         assert!(candidate(&av, &job).is_err());
@@ -737,4 +738,169 @@ fn xunlei_stage_cannot_overlap_another_mount_in_either_direction() {
             });
         }
     });
+}
+
+#[test]
+fn flat_movies_require_a_matching_delivery_stamp_and_unchanged_file() {
+    sandbox(|base| {
+        let show = json!({"kind":"movie","title":"Ocean！特别篇 BONUS STAGE","year":2025,"ref":"tmdb:123"});
+        let path = base.join("movie/Ocean!特别篇 BONUS STAGE.mkv");
+        write(&path, 500);
+        assert!(inventory(&show).unwrap().is_empty());
+        let file = File::options().write(true).open(&path).unwrap();
+        for invalid in [
+            json!({"kind":"series","ref":"tmdb:123"}),
+            json!({"kind":"movie","ref":"tmdb:0"}),
+        ] {
+            mark_movie(&invalid, &file);
+        }
+        assert!(!organized_movie(&json!({"kind":"series"}), &path, "Ocean"));
+        assert!(!organized_movie(&show, &path, "Other"));
+        mark_movie(&show, &file);
+        assert_eq!(inventory(&show).unwrap(), BTreeSet::from([1]));
+        let mut other = show.clone();
+        other["ref"] = json!("tmdb:124");
+        assert!(inventory(&other).unwrap().is_empty());
+        file.set_len(501).unwrap();
+        assert!(inventory(&show).unwrap().is_empty());
+    });
+}
+
+fn feature_probe(base: &Path, seconds: u64, clip_seconds: u64) {
+    let main = metadata(1080, &seconds.to_string());
+    let clip = metadata(720, &clip_seconds.to_string());
+    tool(
+        base,
+        "ffprobe",
+        &format!(
+            r#"for last do :; done
+case "$last" in
+    */Ocean.2024.mkv|*/Show.S01E02.mkv|*/Film.mkv|*/Gekijouban*.mkv) echo '{main}' ;;
+    *) echo '{clip}' ;;
+esac"#
+        ),
+    );
+}
+
+#[test]
+fn feature_selection_excludes_public_bonus_clips_and_only_their_subtitles() {
+    sandbox(|base| {
+        let folder = base.join("stage/job");
+        let film = json!({"kind":"movie","title":"Ocean","year":2024});
+        let job = json!({"tag":"job","n":1});
+        let movie = folder.join("Ocean.2024.mkv");
+        let sub = folder.join("Subs/Ocean.2024.chs.ass");
+        write(&movie, 10000);
+        write(&sub, 10);
+        for path in [
+            "Extra/Movie manner.mkv",
+            "Extra/PV/PV01.mkv",
+            "Extras/Clip.srt",
+            "Ocean.2024.花絮.mp4",
+            "Subs/Ocean.2024.花絮.zh.ass",
+            "Ocean.2024-trailer.mp4",
+            "Sample/Ocean.2024.sample.mkv",
+        ] {
+            write(&folder.join(path), 50);
+        }
+        feature_probe(base, 5906, 151);
+        let (path, mut paths) = candidate(&film, &job).unwrap();
+        paths.sort();
+        assert_eq!(path, movie);
+        assert_eq!(paths, [movie.clone(), sub.clone()]);
+        let mut selected = json!({"tag":"job","n":1,"_wanted":[["Ocean.2024.mkv",10000],["Subs/Ocean.2024.chs.ass",10]]});
+        let partial = folder.join("Other.mkv");
+        write(&partial, 503);
+        assert_eq!(candidate(&film, &selected).unwrap().0, movie);
+        selected["_wanted"][0][1] = json!(1024);
+        assert_eq!(candidate(&film, &selected), Err("下载文件大小与清单不符"));
+        selected["_wanted"][0][0] = json!("missing.mkv");
+        assert_eq!(candidate(&film, &selected), Err("下载目录尚未同步"));
+        fs::remove_file(partial).unwrap();
+        assert!(folder.join("Extra/PV/PV01.mkv").exists());
+        for extra in [
+            "Ocean.2024.Part2.mkv",
+            "Ocean.2024.Directors.Cut.mkv",
+            "Ocean.2024.2160p.mkv",
+            "Other.2024.mkv",
+        ] {
+            let file = folder.join(extra);
+            write(&file, 10);
+            assert_eq!(candidate(&film, &job), Err(AMBIGUOUS));
+            fs::remove_file(file).unwrap();
+        }
+        assert_eq!(
+            candidate(&json!({"kind":"movie","title":"Other","year":2024}), &job),
+            Err("视频文件与订阅不匹配，请人工确认")
+        );
+    });
+}
+
+#[test]
+fn clips_must_be_explicit_short_and_smaller_than_the_single_feature() {
+    sandbox(|base| {
+        let movie = base.join("Film.mkv");
+        let clip = base.join("PV01.mp4");
+        let film = json!({"kind":"movie","title":"Film"});
+        write(&movie, 1000);
+        write(&clip, 10);
+        let pair = || vec![clip.clone(), movie.clone()];
+        for (duration, seconds) in [(5000, 1801), (1200, 600)] {
+            feature_probe(base, duration, seconds);
+            assert!(feature::filter(&film, base, &mut pair()).is_err());
+        }
+        feature_probe(base, 1200, 20);
+        write(&clip, 500);
+        assert!(feature::filter(&film, base, &mut pair()).is_err());
+        let mut overflow = vec![clip.clone(); 33];
+        overflow.push(movie.clone());
+        assert_eq!(feature::filter(&film, base, &mut overflow), Err(AMBIGUOUS));
+        assert_eq!(
+            feature::filter(&json!({"kind":"anime"}), base, &mut vec![clip.clone()]),
+            Err(AMBIGUOUS)
+        );
+        write(&clip, 10);
+        tool(base, "ffprobe", "exit 1");
+        assert!(feature::filter(&film, base, &mut pair()).is_err());
+        for label in [
+            "PV03",
+            "CM1",
+            "NCOP",
+            "特報",
+            "劇場マナー",
+            "宣传片",
+            "映像特典",
+            "预告片",
+            "幕後花絮",
+            "Behind the Scenes",
+            "Making-of",
+            "Deleted Scenes",
+            "Teaser",
+            "Bonus Features/z",
+            "EXTRAS/PV/x",
+        ] {
+            let mut paths = vec![
+                base.join("Trailer.Park.Boys.S01E02.mkv"),
+                base.join(format!("{label}.srt")),
+            ];
+            feature::filter(
+                &json!({"kind":"series","title":"Trailer Park Boys"}),
+                base,
+                &mut paths,
+            )
+            .unwrap();
+            assert_eq!(paths.len(), 1, "{label}");
+        }
+        for kind in ["anime", "series"] {
+            let dir = base.join("stage/season");
+            let episode = dir.join("Show.S01E02.mkv");
+            write(&episode, 1000);
+            write(&dir.join("PV01.mp4"), 10);
+            feature_probe(base, 1200, 30);
+            let show = json!({"kind":kind,"season":1,"title":"Show"});
+            let j = json!({"tag":"season","n":2});
+            assert_eq!(candidate(&show, &j).unwrap().0, episode);
+            assert!(candidate(&show, &json!({"tag":"season","n":4})).is_err());
+        }
+    })
 }

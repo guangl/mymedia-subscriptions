@@ -1,4 +1,4 @@
-use super::{advance, decide, finish, preview, review};
+use super::{advance, decide, expected_episodes, finish, preview, review};
 use crate::{
     Service,
     archive::tests as archive,
@@ -930,9 +930,12 @@ fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
                                 ("GET", "/v1/device") => {
                                     reply(json!({"online":true,"logged_in":true}))
                                 }
-                                ("GET", "/v1/directories") => {
-                                    reply(json!({"directories":[{"id":"root","writable":true}]}))
-                                }
+                                ("POST", "/v1/resources/resolve") => reply(
+                                    json!({"complete":true,"url":format!("magnet:?xt=urn:btih:{HASH}"),"resources":[{"name":"Test.mkv","file_index":3,"size_bytes":1000},{"name":"PV.mp4","file_index":0,"size_bytes":10}]}),
+                                ),
+                                ("GET", "/v1/directories") => reply(
+                                    json!({"directories":[{"id":"data","display_path":"/data","writable":true},{"id":"root","display_path":"/downloads","writable":true},{"id":"tmp","display_path":"/tmp","writable":true}]}),
+                                ),
                                 ("POST", "/v1/directories") => {
                                     let body: Value = serde_json::from_slice(
                                         req.body().unwrap().as_bytes().unwrap(),
@@ -944,6 +947,11 @@ fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
                                     )
                                 }
                                 ("POST", "/v1/tasks") => {
+                                    let payload: Value = serde_json::from_slice(
+                                        req.body().unwrap().as_bytes().unwrap(),
+                                    )
+                                    .unwrap();
+                                    assert_eq!(payload["file_indices"], json!([3]));
                                     assert_eq!(saved()["_xl"]["digest"], HASH);
                                     if outcome == "timeout" {
                                         return Err("timeout");
@@ -1005,4 +1013,77 @@ fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
             );
         });
     }
+}
+
+#[test]
+fn absolute_airing_numbers_and_old_gaps_use_season_inventory_exactly_once() {
+    let mut show = anime();
+    show["feeds"][0]["offset"] = json!(-27);
+    let tmp = tempfile::tempdir().unwrap();
+    let app = service(&tmp, true, false);
+    let feed = rss(&[(51, "Show 1080p", HASH)]);
+    with_http(
+        move |_| raw(feed.clone()),
+        || {
+            let result = review(&app, &app.read(), "s", &show).unwrap();
+            assert_eq!(result.info["gapOffset"], -27);
+            assert_eq!(result.info["gaps"], json!([24]));
+        },
+    );
+    let raw: Vec<_> = (40..=51).collect();
+    let previous = json!({"aired":raw,"gaps":raw});
+    let expected = expected_episodes(&show, &previous, 24, 5000);
+    assert!(expected.iter().copied().eq(1..=24));
+    assert!(
+        expected
+            .into_iter()
+            .filter(|n| *n > 24 || *n == 19)
+            .eq([19])
+    );
+    let cached = json!({"aired":[40,41],"gaps":[5,14],"gapOffset":-27});
+    assert!(
+        expected_episodes(&show, &cached, 0, 5000)
+            .into_iter()
+            .eq([5, 13, 14])
+    );
+    show["feeds"][0]["offset"] = json!(12);
+    assert!(
+        expected_episodes(&show, &json!({"aired":[0,1,2,3,5001]}), 0, 14)
+            .into_iter()
+            .eq([13, 14])
+    );
+    assert!(expected_episodes(&show, &cached, 0, 24).is_empty());
+}
+
+#[test]
+fn paused_jobs_wait_for_metadata_and_record_the_selected_paths() {
+    mounted(|app, _| {
+        let mut st = initial(&app);
+        st["jobs"]["j"]["_selectFeature"] = json!({"kind":"anime","season":1});
+        let qb = Qb::connect(1).unwrap();
+        for ready in [false, true] {
+            with_http(
+                move |req| match req.url().path() {
+                    "/api/v2/torrents/info" => reply(json!([local_task("j", HASH, "stoppedDL")])),
+                    "/api/v2/torrents/files" if ready => {
+                        reply(json!([{"name":"Show.S01E01.mkv","priority":1,"size":100,"index":0}]))
+                    }
+                    "/api/v2/torrents/files" => reply(json!([])),
+                    "/api/v2/torrents/start" if ready => raw(""),
+                    path => panic!("{path}"),
+                },
+                || {
+                    advance(
+                        &app,
+                        &qb,
+                        &mut st,
+                        "j",
+                        &[local_task("j", HASH, "stoppedDL")],
+                    )
+                    .unwrap()
+                },
+            );
+            assert_eq!(st["jobs"]["j"]["_wanted"].is_array(), ready);
+        }
+    });
 }

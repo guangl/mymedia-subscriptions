@@ -475,3 +475,45 @@ fn disc_receipts_require_opt_in_valid_size_and_matching_title() {
         assert!(!disc_path(&j, &path));
     })
 }
+
+#[test]
+fn retries_only_transient_archive_search_failures() {
+    let mut retry = false;
+    with_http(
+        move |_| {
+            if std::mem::replace(&mut retry, true) {
+                Err("请求过于频繁，请稍后再试")
+            } else {
+                Err("来源暂时不可用")
+            }
+        },
+        || assert_eq!(search(&show()), Err("请求过于频繁，请稍后再试")),
+    );
+    let mut first = true;
+    with_http(
+        move |_| {
+            if std::mem::take(&mut first) {
+                return Err("来源暂时不可用");
+            }
+            reply(json!({"response":{"docs":[]}}))
+        },
+        || assert_eq!(search(&show()), Ok(vec![])),
+    );
+    with_http(
+        |_| Err("来源暂时不可用"),
+        || {
+            assert_eq!(
+                search(&show()),
+                Err("Internet Archive 检索连接失败，已重试一次")
+            )
+        },
+    );
+    let mut called = false;
+    with_http(
+        move |_| {
+            assert!(!std::mem::replace(&mut called, true));
+            Err("请求过于频繁，请稍后再试")
+        },
+        || assert_eq!(search(&show()), Err("请求过于频繁，请稍后再试")),
+    );
+}

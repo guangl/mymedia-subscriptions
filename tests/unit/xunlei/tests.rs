@@ -63,10 +63,14 @@ fn durable_submission_and_matching_receipt() {
                     assert_eq!(req.url().host_str(), Some("xunlei-api"));
                     match (req.method().as_str(), req.url().path()) {
                         ("GET", "/v1/device") => reply(json!({"online":true,"logged_in":true})),
-                        ("GET", "/v1/directories") => {
-                            reply(json!({"directories":[{"id":"root","writable":true}]}))
-                        }
+                        ("GET", "/v1/directories") => reply(
+                            json!({"directories":[{"id":"data","display_path":"/data","writable":true},{"id":"root","display_path":"/downloads","writable":true},{"id":"tmp","display_path":"/tmp","writable":true}]}),
+                        ),
                         ("POST", "/v1/directories") => {
+                            let body: Value =
+                                serde_json::from_slice(req.body().unwrap().as_bytes().unwrap())
+                                    .unwrap();
+                            assert_eq!(body["parent_id"], "root");
                             fs::create_dir(&path).unwrap();
                             reply(
                                 json!({"operation":{"status":"confirmed","result":{"id":"folder","name":TAG}}}),
@@ -169,6 +173,7 @@ fn preparation_requires_one_writable_root_and_an_existing_unsymlinked_folder() {
             for reason in [
                 "offline",
                 "multiple",
+                "system_only",
                 "readonly",
                 "root_id",
                 "wrong_name",
@@ -186,7 +191,7 @@ fn preparation_requires_one_writable_root_and_an_existing_unsymlinked_folder() {
                         }
                         ("GET", "/v1/directories") => {
                             assert_ne!(reason, "offline");
-                            let directory = json!({"id":if reason=="root_id"{""}else{"root"},"writable":reason!="readonly"});
+                            let directory = json!({"display_path":if reason=="system_only"{"/data"}else{"/downloads"},"id":if reason=="root_id"{""}else{"root"},"writable":reason!="readonly"});
                             let list = if reason == "multiple" {
                                 json!([directory, directory])
                             } else {

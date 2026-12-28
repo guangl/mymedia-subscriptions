@@ -11,7 +11,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-fn seconds(key: &str) -> i64 {
+pub(crate) fn seconds(key: &str) -> i64 {
     let n = var(key).parse().unwrap_or(900);
     if key == "QB_STALL_SECONDS" && n == 0 {
         0
@@ -19,7 +19,7 @@ fn seconds(key: &str) -> i64 {
         n.clamp(5, 86400)
     }
 }
-fn point(t: &Value) -> Value {
+pub(crate) fn point(t: &Value) -> Value {
     json!([
         t["progress"],
         t["downloaded"],
@@ -27,7 +27,7 @@ fn point(t: &Value) -> Value {
         t["amount_left"]
     ])
 }
-fn stopped(t: &Value) -> bool {
+pub(crate) fn stopped(t: &Value) -> bool {
     matches!(s(&t["state"]), "stoppedDL" | "pausedDL")
 }
 fn downloading(t: &Value) -> bool {
@@ -36,7 +36,7 @@ fn downloading(t: &Value) -> bool {
         "downloading" | "forcedDL" | "stalledDL" | "metaDL" | "forcedMetaDL"
     )
 }
-fn stalled(t: &Value) -> bool {
+pub(crate) fn stalled(t: &Value) -> bool {
     downloading(t)
         && t["dlspeed"] == 0
         && t["progress"]
@@ -78,7 +78,7 @@ pub fn capacity(st: &Value) -> bool {
         .sum::<usize>()
         < 5
 }
-fn observe(j: &mut Value, t: &Value, window: i64, time: i64) -> bool {
+pub(crate) fn observe(j: &mut Value, t: &Value, window: i64, time: i64) -> bool {
     let watch = j["_watch"].take();
     if window == 0 || num(&j["_switches"]) >= 2 || (!stalled(t) && t["state"] != "error") {
         return false;
@@ -167,6 +167,17 @@ fn reconcile(service: &Service, st: &mut Value, tag: &str, qb: &Qb) -> Result<()
                     close(st, tag, false);
                     return Ok(());
                 }
+                if next["_selectFeature"].is_object() {
+                    let mut prepared = next.clone();
+                    match downloads::selection::prepare(qb, &mut prepared) {
+                        Ok(true) => st["jobs"][tag]["_swap"]["next"] = prepared,
+                        Ok(false) if downloads::magnet(s(&next["url"])).is_some() => {}
+                        _ => {
+                            close(st, tag, false);
+                            return Ok(());
+                        }
+                    }
+                }
                 if swap["reason"] == "source" && old.is_none()
                     || matches!(s(&swap["reason"]), "unusable" | "selection")
                 {
@@ -203,6 +214,15 @@ fn reconcile(service: &Service, st: &mut Value, tag: &str, qb: &Qb) -> Result<()
                 qb.action("start", new.unwrap())?
             }
             "start" | "check" => {
+                if next["_selectFeature"].is_object() && new.is_some_and(stopped) && !expired {
+                    let mut prepared = next.clone();
+                    if downloads::selection::prepare(qb, &mut prepared)? {
+                        st["jobs"][tag]["_swap"]["next"] = prepared;
+                        phase(st, "check")?;
+                        qb.action("start", new.unwrap())?;
+                    }
+                    return Ok(());
+                }
                 if new.is_some_and(|t| {
                     downloading(t)
                         || downloads::completed(t)
@@ -342,6 +362,7 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
             &mut next,
             json!({"tag":format!("af-{}",id()),"key":key,"kind":show["kind"],"at":now(),"state":"提交中","progress":0,"_switches":count,"_tried":tried,"_expected":hash}),
         );
+        downloads::selection::bind(&mut next, &show);
         let original = &mut current["jobs"][tag];
         remove(original, "_watch");
         merge(

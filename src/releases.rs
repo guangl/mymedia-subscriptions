@@ -44,15 +44,29 @@ pub fn episode(t: &str) -> Option<(i64, i64)> {
     let c=Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*|第)?([0-9]{1,3})(?:[ ._-]*e(?:p(?:isode)?)?[ ._]*|x|季[ ._·-]*第?)([0-9]{1,4})(?:集|话|話|v[0-9]+)?(?:$|[^a-z0-9])").unwrap().captures(t)?;
     Some((c[1].parse().ok()?, c[2].parse().ok()?))
 }
+// A film may itself be a special. Only the matched title can account for
+// those words. A group tag, extra feature or numbered part cannot.
+fn special_markers(title: &str) -> usize {
+    title
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| word.eq_ignore_ascii_case("bonus"))
+        .count()
+        + title.matches("特别篇").count()
+        + title.matches("特別篇").count()
+}
 pub fn number(v: &Value, raw: &str) -> Option<i64> {
     let title = raw.nfkc().collect::<String>();
     if title.len() > 2048
         || title.chars().any(char::is_control)
         || matches(
-            r"(?i)(?:^|[^a-z])(?:sample|teaser|trailer|preview|extras?|ost|complete|collection|compilation|pack|batch|camrip|hdcam|bonus|soundtrack|(?:part|cd|disc|disk|vol|pt)[ ._-]*\d+)(?:[^a-z]|$)|合集|全集|花絮|预告|預告|特典|特别篇|分卷|样片|\.((?:exe|zip|rar|iso|apk|ass|srt|bat|mp3|jpg|torrent|lnk))$",
+            r"(?i)(?:^|[^a-z])(?:sample|teaser|trailer|preview|extras?|ost|complete|collection|compilation|pack|batch|camrip|hdcam|soundtrack|(?:part|cd|disc|disk|vol|pt)[ ._-]*\d+)(?:[^a-z]|$)|合集|全集|花絮|预告|預告|特典|分卷|样片|\.((?:exe|zip|rar|iso|apk|ass|srt|bat|mp3|jpg|torrent|lnk))$",
             &title,
         )
     {
+        return None;
+    }
+    let markers = special_markers(&title);
+    if markers > 0 && v["kind"] != "movie" {
         return None;
     }
     if v["kind"] == "av" {
@@ -111,6 +125,15 @@ pub fn number(v: &Value, raw: &str) -> Option<i64> {
         }
         if let Some(rest) = norm.strip_prefix(&name) {
             if !rest.is_empty() && !rest.starts_with(' ') {
+                continue;
+            }
+            if markers != special_markers(&name)
+                || markers > 0
+                    && matches(
+                        r"(?i)(?:^| )(?:ova|oad|sp|e|ep) *[0-9]+(?: |$)|第[0-9]+[集话話]",
+                        rest,
+                    )
+            {
                 continue;
             }
             let mut words = rest.split_whitespace();

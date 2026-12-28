@@ -157,6 +157,10 @@ fn run(
     with_http(
         move |req| match req.url().path() {
             "/api/v2/torrents/info" => reply(json!(tasks)),
+            "/api/v2/torrents/files" if tasks[1]["size"] == 0 => reply(json!([])),
+            "/api/v2/torrents/files" => {
+                reply(json!([{"name":"Ocean.mkv","size":12,"priority":1,"index":0}]))
+            }
             "/api/v2/transfer/info" => {
                 reply(json!({"connection_status":if online{"connected"}else{"disconnected"}}))
             }
@@ -507,4 +511,48 @@ fn persists_offers_only_after_rechecking_capacity_state_and_downloader() {
             }
         }
     })
+}
+
+#[test]
+fn standby_selects_the_feature_before_or_after_metadata_arrives() {
+    mounted(|service, _| {
+        for scenario in [
+            "ready", "magnet", "empty", "later", "wait", "active", "expired",
+        ] {
+            let offer = !matches!(scenario, "later" | "wait" | "active" | "expired");
+            let mut st = swap(&service, if offer { "offer" } else { "start" }, "idle");
+            let j = &mut st["jobs"]["old"]["_swap"]["next"];
+            j["_selectFeature"] = json!({"kind":"movie"});
+            if scenario == "magnet" {
+                j["url"] = json!(format!("magnet:?xt=urn:btih:{SECOND}"));
+            }
+            if scenario == "expired" {
+                st["jobs"]["old"]["_swap"]["at"] = json!(0);
+            }
+            let mut standby = new(if scenario == "active" {
+                "metaDL"
+            } else {
+                "pausedDL"
+            });
+            if matches!(scenario, "magnet" | "empty" | "wait") {
+                standby["size"] = json!(0);
+            }
+            let tasks = vec![old(if offer { "stalledDL" } else { "stoppedDL" }), standby];
+            let (phase, actions): (&str, &[&str]) = match scenario {
+                "active" => ("等待下载器", &[]),
+                "expired" => ("restoring", &["start old"]),
+                "later" => ("check", &["start new"]),
+                "wait" => ("start", &[]),
+                "empty" => ("取消", &[]),
+                _ => ("stop", &["stop old"]),
+            };
+            run(&service, &mut st, tasks, true, phase, actions);
+            if matches!(scenario, "ready" | "later") {
+                assert_eq!(
+                    st["jobs"]["old"]["_swap"]["next"]["_wanted"],
+                    json!([["Ocean.mkv", 12]])
+                );
+            }
+        }
+    });
 }

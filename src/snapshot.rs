@@ -96,11 +96,11 @@ pub(crate) fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, previ
     let matches = rows(&info["matches"]).len();
     if kind == "anime" {
         if matches!(status, "待补齐" | "补齐排队中") {
-            row["hint"] = json!(format!(
-                "缺少第 {}{} 集",
-                numbers(8),
-                if gaps.len() > 8 { " 等" } else { "" }
-            ))
+            row["hint"] = json!(if gaps.len() > 8 {
+                format!("缺少第 {} 等 {} 集", numbers(8), gaps.len())
+            } else {
+                format!("缺少第 {} 集", numbers(8))
+            })
         }
         return row;
     }

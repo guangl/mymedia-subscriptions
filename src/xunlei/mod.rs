@@ -1,7 +1,7 @@
 //! Private bridge to the NAS service. Only a public info hash leaves this process.
 use crate::{
     Result, delivery,
-    downloads::{digest, magnet},
+    downloads::{digest, magnet, selection},
     id,
     model::matches,
     network, num, s, var,
@@ -92,11 +92,25 @@ pub(crate) fn prepare(job: &Value) -> Option<Value> {
     if device["logged_in"] != true || device["online"] != true {
         return None;
     }
+    let mut xl = json!({"digest":hash});
+    if job["_selectFeature"].is_object() {
+        let listing = request(
+            Method::POST,
+            "resources/resolve",
+            "",
+            json!({"url":job["url"]}),
+        )
+        .ok()?;
+        xl["indices"] = selection::xunlei(job, &listing).ok()?;
+    }
     let roots = request(Method::GET, "directories", "", Value::Null).ok()?;
-    let [root] = roots["directories"].as_array()?.as_slice() else {
-        return None;
-    };
-    if root["writable"] != true || s(&root["id"]).is_empty() {
+    // The engine also lists its system folders, including writable /data and /tmp.
+    let mut downloads = roots["directories"]
+        .as_array()?
+        .iter()
+        .filter(|dir| dir["display_path"] == "/downloads");
+    let root = downloads.next()?;
+    if downloads.next().is_some() || root["writable"] != true || s(&root["id"]).is_empty() {
         return None;
     }
     let dir = request(
@@ -114,7 +128,8 @@ pub(crate) fn prepare(job: &Value) -> Option<Value> {
     {
         return None;
     }
-    Some(json!({"digest":hash,"dest":dir["id"]}))
+    xl["dest"] = dir["id"].clone();
+    Some(xl)
 }
 
 // False means the server explicitly refused this operation. Timeouts never fall back.
@@ -123,11 +138,21 @@ pub(crate) fn create(job: &mut Value) -> Result<bool> {
     if job["_xl"]["digest"] != hash || s(&job["_xl"]["dest"]).is_empty() {
         return Err(ERROR);
     }
+    let mut payload =
+        json!({"url":format!("magnet:?xt=urn:btih:{hash}"),"destination_id":job["_xl"]["dest"]});
+    if job["_selectFeature"].is_object() {
+        payload["file_indices"] = job["_xl"]["indices"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or(ERROR)?
+            .clone()
+            .into();
+    }
     let result = request(
         Method::POST,
         "tasks",
         &format!("{}-add", s(&job["tag"])),
-        json!({"url":format!("magnet:?xt=urn:btih:{hash}"),"destination_id":job["_xl"]["dest"]}),
+        payload,
     );
     if result == Err(FAILED) {
         return Ok(false);
@@ -176,6 +201,22 @@ pub(crate) fn receipt(job: &mut Value) -> Result<Value> {
     Ok(
         json!({"state":state,"progress":progress,"hash":hash,"dlspeed":num(&task["speed_bytes_per_second"])}),
     )
+}
+
+// A successful delete response only acknowledges the request. The cleanup
+// worker verifies disappearance on the read-only mount in the next cycle.
+pub(crate) fn remove_completed(job: &Value) -> Result<()> {
+    let task_id = s(&job["_xl"]["id"]);
+    if task_id.is_empty() || receipt(&mut job.clone())?["state"] != "stoppedUP" {
+        return Err(ERROR);
+    }
+    request(
+        Method::DELETE,
+        &format!("tasks/{task_id}?delete_files=true"),
+        &format!("{}-cleanup", s(&job["tag"])),
+        Value::Null,
+    )?;
+    Ok(())
 }
 
 pub(crate) fn control(job: &mut Value, action: &str) -> Result<()> {

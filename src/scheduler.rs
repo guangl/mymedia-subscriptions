@@ -71,6 +71,45 @@ fn decide(
     }
     Ok(())
 }
+// Keep Bangumi numbers in the cache. Only gaps and inventory use season numbers.
+fn episode_offset(show: &Value) -> i64 {
+    let feeds = rows(&show["feeds"]);
+    let url = crate::model::feed(num(&show["bgm"]));
+    feeds
+        .iter()
+        .find(|f| f["url"] == url)
+        .or_else(|| feeds.first())
+        .map_or(0, |f| num(&f["offset"]))
+}
+
+fn expected_episodes(show: &Value, previous: &Value, latest: i64, end: i64) -> BTreeSet<i64> {
+    let start = num(&show["start"]).max(1);
+    let range = start..=end.min(5000);
+    let offset = episode_offset(show);
+    let raw = rows(&previous["aired"]);
+    let mut expected = (start..=latest.min(*range.end())).collect::<BTreeSet<_>>();
+    expected.extend(
+        raw.iter()
+            .map(num)
+            .filter(|n| (1..=5000).contains(n))
+            .map(|n| n.saturating_add(offset))
+            .filter(|n| range.contains(n)),
+    );
+    // Older snapshots mixed absolute numbers into gaps. Rebuild those entries
+    // from the source above, but keep genuine gaps after an RSS item expires.
+    expected.extend(
+        rows(&previous["gaps"])
+            .iter()
+            .filter(|n| match previous["gapOffset"].as_i64() {
+                Some(old) => old == offset,
+                None => offset == 0 || !raw.contains(n),
+            })
+            .map(num)
+            .filter(|n| range.contains(n)),
+    );
+    expected
+}
+
 pub fn review(service: &Service, st: &Value, key: &str, v: &Value) -> Result<Review> {
     let mut show = v.clone();
     let anime = v["kind"] == "anime";
@@ -232,14 +271,7 @@ pub fn review(service: &Service, st: &Value, key: &str, v: &Value) -> Result<Rev
         } else {
             5000
         };
-        aired.extend(num(&v["start"])..=latest.min(end));
-        aired.extend(
-            rows(&st["status"][key]["gaps"])
-                .iter()
-                .chain(rows(&st["status"][key]["aired"]))
-                .map(num)
-                .filter(|&n| n >= num(&v["start"]) && n <= end),
-        )
+        aired = expected_episodes(v, &st["status"][key], latest, end);
     }
     if v["kind"] == "series"
         && crate::season_packs::enabled()
@@ -281,6 +313,9 @@ pub fn review(service: &Service, st: &Value, key: &str, v: &Value) -> Result<Rev
         .collect();
     let mut info =
         json!({"at":now(),"errors":errors,"have":have,"gaps":gaps,"decisions":decisions});
+    if anime && episode_offset(v) != 0 {
+        info["gapOffset"] = json!(episode_offset(v));
+    }
     if !anime {
         merge(
             &mut info,
@@ -391,6 +426,15 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
         }
         return Ok(());
     };
+    if downloads::selection::ready(&job, t) {
+        if downloads::selection::prepare(qb, &mut job)? {
+            merge(&mut job, json!({"state":"等待下载器","error":""}));
+            st["jobs"][tag] = job;
+            service.commit(st)?;
+            qb.action("start", t)?;
+        }
+        return Ok(());
+    }
     if job["_selecting"] == true {
         if !crate::archive::prepare(qb, &job, t)? {
             return Ok(());
@@ -429,9 +473,11 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
                 }
                 let mut part = job.clone();
                 part["n"] = json!(ep);
-                let receipt = delivery::install(&v, &part, &Value::Null, None)?;
+                let mut receipt = delivery::install(&v, &part, &Value::Null, None)?;
                 let child = format!("af-{}", crate::id());
                 st["jobs"][&child] = json!({"key":key,"tag":child,"n":ep,"kind":"series","state":"完成","progress":1,"speed":0,"at":now(),"title":format!("{} S{:02}E{ep:02}",s(&v["title"]),num(&v["season"])),"_parentTag":tag,"url":job["url"],"path":receipt["path"],"score":job["score"]});
+                st["jobs"][&child]["_copies"] = receipt["_copies"].take();
+                crate::remove(&mut receipt, "_copies");
                 record_receipt(st, &key, ep, receipt);
                 service.commit(st)?;
             }
@@ -450,7 +496,7 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
             };
             delivery::install(&v, &job, &st["history"][&key][n.to_string()], prepared).map(Some)
         };
-        let receipt = match deliver() {
+        let mut receipt = match deliver() {
             Ok(None) => {
                 job["state"] = json!("核验文件");
                 st["jobs"][tag] = job;
@@ -473,7 +519,10 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
         job["state"] = json!("完成");
         job["path"] = receipt["path"].clone();
         job["speed"] = json!(0);
+        job["_copies"] = receipt["_copies"].take();
+        crate::remove(&mut receipt, "_copies");
         record_receipt(st, &key, n, receipt);
+        quality::cleanup::delivered(st, &job);
     } else if matches!(s(&t["state"]), "error" | "missingFiles") {
         return Err("下载器报告任务异常");
     }
@@ -501,7 +550,6 @@ impl Service {
         if start["live"] != true {
             return Ok(());
         }
-        delivery::guard("anime")?;
         let qb = Qb::connect(15)?;
         let tasks = qb.tasks()?;
         {
@@ -510,6 +558,8 @@ impl Service {
             if st["live"] != true {
                 return Ok(());
             }
+            quality::cleanup::tick(self, &qb, &mut st)?;
+            delivery::guard("anime")?;
             for (tag, j) in entries(&start["jobs"]).filter(|(_, j)| active(j)) {
                 if st["jobs"][tag] != *j {
                     continue;
