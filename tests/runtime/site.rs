@@ -19,7 +19,6 @@ pub fn stem(kind: &str) -> &'static str {
     match kind {
         "movie" => "Demo.Beacon.2026.1080p",
         "series" => "Demo.Orbit.S02E01.1080p",
-        "av" => "ZZZ-005-C.1080p",
         _ => panic!("unexpected media kind {kind}"),
     }
 }

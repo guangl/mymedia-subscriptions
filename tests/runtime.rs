@@ -21,12 +21,11 @@ mod site;
 mod support;
 
 type Environment = BTreeMap<String, String>;
-const ROOTS: [(&str, &str); 5] = [
+const ROOTS: [(&str, &str); 4] = [
     ("LIBRARY", "anime"),
     ("STAGE", "stage"),
     ("MOVIE_LIBRARY", "movie"),
     ("SERIES_LIBRARY", "series"),
-    ("AV_LIBRARY", ".private-video"),
 ];
 const MARKER: &str = ".media-subscriptions-root";
 const CAPTION: &str = "1\n00:00:00,000 --> 00:00:00,180\n测试字幕\n";
@@ -191,19 +190,7 @@ fn subscribe(config: &Environment, site: &Site) {
     }
     assert_eq!(site.index().controls, ["stop", "start"]);
     app.post("pause", json!({}));
-    let private = discover(&app, json!({"kind":"av","q":"ZZZ005"}));
-    app.post("save", json!({"show":private}));
-}
-
-fn private_key(state: &Value) -> String {
-    state["shows"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(_, row)| row["kind"] == "av")
-        .unwrap()
-        .0
-        .clone()
+    app.expect("discover", json!({"kind":"av","q":"ZZZ005"}), 400);
 }
 
 fn switch_stalled_movie(config: &mut Environment, site: &Site) -> String {
@@ -222,10 +209,6 @@ fn switch_stalled_movie(config: &mut Environment, site: &Site) -> String {
     };
     state["jobs"][&old]["_watch"] =
         json!({"since":now()-10,"last":now(),"point":[0,null,null,null]});
-    // Keep private indexing out of the restart window. Its persisted receipt
-    // will be provided with the other completed tasks.
-    let key = private_key(&state);
-    state["status"][key] = json!({"at":now()});
     state["live"] = json!(true);
     config.insert("QB_STALL_SECONDS".into(), "5".into());
     save(config, &state);
@@ -292,18 +275,6 @@ fn stage_folder(media: &Path, tag: &str) -> PathBuf {
 
 fn deliver(config: &Environment, site: &Site, media: &Path, sample: &Path, old: &str) -> Value {
     let mut state = load(config);
-    let key = private_key(&state);
-    let private = "af-private";
-    let hash = "c".repeat(40);
-    state["jobs"][private] = json!({
-        "key":key,"kind":"av","tag":private,"at":now(),"state":"下载中","n":1,"progress":0,
-        "score":1,"url":format!("magnet:?xt=urn:btih:{hash}")
-    });
-    state["status"][key] = json!({"at":now()});
-    site.index().tasks.insert(
-        private.to_owned(),
-        json!({"tags":private,"hash":hash,"save_path":"/stage/af-private"}),
-    );
     for (tag, job) in state["jobs"].as_object().unwrap() {
         if tag == old {
             continue;
@@ -327,13 +298,13 @@ fn deliver(config: &Environment, site: &Site, media: &Path, sample: &Path, old: 
         let view = until(&app, |st| {
             st["_deliveries"]
                 .as_object()
-                .is_some_and(|items| items.len() == 3)
+                .is_some_and(|items| items.len() == 2)
         });
-        assert_eq!(view["jobs"].as_object().unwrap().len(), 4);
+        assert_eq!(view["jobs"].as_object().unwrap().len(), 3);
         let compact = app.post("state", json!({"compact":true}));
         assert!(compact.get("_deliveries").is_none() && compact.get("status").is_none());
         assert!(!view.to_string().contains("magnet:"));
-        assert!(view["jobs"].get(private).is_some());
+        assert_eq!(view["kinds"], json!(["anime", "movie", "series"]));
         app.post("pause", json!({}));
     }
     let mut result = json!({});
@@ -348,11 +319,7 @@ fn deliver(config: &Environment, site: &Site, media: &Path, sample: &Path, old: 
         let relative = dest.strip_prefix(media).unwrap();
         assert_eq!(fs::read(dest).unwrap(), expected);
         let parent = dest.parent().unwrap();
-        let subs = if kind == "av" {
-            parent.to_path_buf()
-        } else {
-            parent.join("Subs")
-        };
+        let subs = parent.join("Subs");
         let file = dest.file_stem().unwrap().to_str().unwrap();
         assert_eq!(
             fs::read_to_string(subs.join(format!("{file}.chs.srt"))).unwrap(),
@@ -363,7 +330,7 @@ fn deliver(config: &Environment, site: &Site, media: &Path, sample: &Path, old: 
         assert_eq!(folder.canonicalize().unwrap(), folder);
         fs::remove_dir_all(folder).unwrap();
     }
-    assert_eq!(result.as_object().unwrap().len(), 3);
+    assert_eq!(result.as_object().unwrap().len(), 2);
     result
 }
 

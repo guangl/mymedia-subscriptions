@@ -532,7 +532,7 @@ pub fn command(service: &Service, b: &Value, automatic: bool) -> Result<Value> {
         return Err("请选择对应的媒体类型和人物身份");
     }
     if kind == "av" && !service.private {
-        return Err("请先配置私密媒体库");
+        return Err("旧订阅已保留待迁移，请按电影名称重新搜索");
     }
     if op == "search" {
         return search(kind, &name(&b["q"])?);

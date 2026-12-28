@@ -2,14 +2,10 @@ use super::{
     anime, decimal_series, discover, english, episode_names, film, label, maze_by_imdb, season,
     seasons, series_aliases, terms, unique_id, videos, wiki,
 };
-use crate::{
-    Service,
-    support::{reply, with_env, with_http},
-};
+use crate::support::{reply, with_env, with_http};
 use axum::http::Response;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use tempfile::tempdir;
 
 const REMOTE: &[(&str, &str)] = &[
     ("MYMEDIA_METADATA_URL", "https://metadata.test"),
@@ -477,10 +473,6 @@ fn anime_fallback_preserves_explicit_empty_seasons_and_encodes_search_path() {
 
 #[test]
 fn discover_enforces_limits_and_private_media_and_supports_gateway_fixtures() {
-    let dir = tempdir().unwrap();
-    let service = Service::open(dir.path().join("state.json"), "test".into(), true, false)
-        .unwrap()
-        .0;
     for bad in [
         json!({}),
         json!({"kind":"books"}),
@@ -490,21 +482,14 @@ fn discover_enforces_limits_and_private_media_and_supports_gateway_fixtures() {
         json!({"kind":"movie","q":"a\tb"}),
         json!({"kind":"av","q":"demo-123"}),
     ] {
-        assert!(discover(&service, &bad).is_err(), "{bad}");
+        assert!(discover(&bad).is_err(), "{bad}");
     }
-    let private = Service::open(dir.path().join("private.json"), "test".into(), true, true)
-        .unwrap()
-        .0;
     assert_eq!(
-        discover(&private, &json!({"kind":"av","q":"demo-123"})).unwrap()[0]["ref"],
-        "av:DEMO-123"
-    );
-    assert_eq!(
-        discover(&service, &json!({"kind":"movie","q":"  "})).unwrap(),
+        discover(&json!({"kind":"movie","q":"  "})).unwrap(),
         json!([])
     );
     with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
-        let results = discover(&service, &json!({"kind":"series","q":"Test","season":2})).unwrap();
+        let results = discover(&json!({"kind":"series","q":"Test","season":2})).unwrap();
         assert_eq!(results[0]["season"], 2);
         assert_eq!(season(&results[0]).unwrap(), (3, BTreeSet::from([1, 2])));
         assert_eq!(seasons("tvmaze:456").unwrap(), vec![1, 2]);
@@ -512,10 +497,6 @@ fn discover_enforces_limits_and_private_media_and_supports_gateway_fixtures() {
 }
 #[test]
 fn discover_normalizes_queries_and_filters_decimal_series_by_exact_name() {
-    let dir = tempdir().unwrap();
-    let service = Service::open(dir.path().join("state.json"), "test".into(), true, false)
-        .unwrap()
-        .0;
     with_http(
         |r| {
             let query = r.url().query_pairs().collect::<BTreeMap<_, _>>();
@@ -536,16 +517,16 @@ fn discover_normalizes_queries_and_filters_decimal_series_by_exact_name() {
         },
         || {
             assert_eq!(
-                discover(&service, &json!({"kind":"anime","q":"bgm:42"})).unwrap()[0]["title"],
+                discover(&json!({"kind":"anime","q":"bgm:42"})).unwrap()[0]["title"],
                 "动画"
             );
-            let hits = discover(&service, &json!({"kind":"series","q":"2.5次元"})).unwrap();
+            let hits = discover(&json!({"kind":"series","q":"2.5次元"})).unwrap();
             assert_eq!(hits.as_array().unwrap().len(), 2);
             assert_eq!(hits[1]["title"], "Title");
             let plain = json!({"kind":"series","q":"Nothing!"});
-            assert_eq!(discover(&service, &plain).unwrap(), json!([]));
+            assert_eq!(discover(&plain).unwrap(), json!([]));
             with_env(&[("TMDB_API_KEY", "key")], || {
-                assert_eq!(discover(&service, &plain).unwrap(), json!([]))
+                assert_eq!(discover(&plain).unwrap(), json!([]))
             });
         },
     );

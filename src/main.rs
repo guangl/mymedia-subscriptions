@@ -38,6 +38,7 @@ mod commands;
 mod delivery;
 mod downloads;
 mod feeds;
+mod migration;
 mod model;
 mod network;
 mod people;
@@ -177,6 +178,7 @@ impl Service {
                 if !state["events"].is_array() || !state["outbox"].is_array() {
                     return Err("订阅记录无效");
                 }
+                migration::park(&mut state)?;
                 for show in state["shows"].as_object_mut().unwrap().values_mut() {
                     if show["kind"] == "anime" {
                         model::normalize_feeds(show)?;
@@ -286,8 +288,7 @@ fn start(args: &[OsString]) -> Startup {
 async fn serve() -> Startup {
     let path = config("STATE").unwrap_or("data/state.json".into());
     let preview = var("PREVIEW") == "1";
-    let private = !var("AV_LIBRARY").is_empty() || preview && var("AV_PREVIEW") == "1";
-    let (service, rx) = Service::open(std::path::absolute(path)?, var("TOKEN"), preview, private)?;
+    let (service, rx) = Service::open(std::path::absolute(path)?, var("TOKEN"), preview, false)?;
     let listener =
         TcpListener::bind(config("MYMEDIA_BIND").unwrap_or("127.0.0.1:8879".into())).await?;
     eprintln!("订阅服务正在监听 {}", listener.local_addr()?);

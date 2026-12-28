@@ -273,7 +273,7 @@ pub fn build(row: &Value, backup: bool, private: bool) -> Result<Value> {
         }
         if kind == "av" {
             if !private {
-                return Err("请先配置私密媒体库");
+                return Err("旧订阅已保留待迁移，请按电影名称重新搜索");
             }
             merge(
                 &mut v,

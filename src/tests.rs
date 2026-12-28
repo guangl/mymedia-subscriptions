@@ -177,7 +177,7 @@ fn private_projection_does_not_leak_internal_fields() {
     for compact in [true, false] {
         let view = app.snapshot(&json!({"compact":compact,"_readiness":true}));
         assert!(!view.to_string().contains("secret"));
-        assert_eq!(view["_deliveries"]["tag"], json!([4, 1, 2, 3]));
+        assert_eq!(view["_deliveries"], json!({}));
         assert_eq!(view.get("status").is_none(), compact);
     }
     assert!(app.snapshot(&json!({})).get("_deliveries").is_none());

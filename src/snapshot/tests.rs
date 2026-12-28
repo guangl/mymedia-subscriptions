@@ -1,12 +1,12 @@
-use super::{av_label, summary};
+use super::summary;
 use crate::{s, support::with_env, tests::service};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
 #[test]
 fn summary_distinguishes_release_download_pause_and_completion() {
-    let av = json!({"kind":"av","enabled":true,"releaseDate":"2999-01-01"});
-    let movie = json!({"kind":"movie","title":"A"});
+    let future = json!({"kind":"movie","enabled":true,"releaseDate":"2999-01-01"});
+    let movie = json!({"kind":"movie","title":"A","enabled":true});
     let series = json!({"kind":"series","season":2});
     let paused = json!({"kind":"movie","enabled":false});
     let error = json!({"x":{"key":"k","state":"异常"}});
@@ -14,16 +14,16 @@ fn summary_distinguishes_release_download_pause_and_completion() {
     let empty = json!({});
     for (show, info, jobs, status, progress, hint) in [
         (
-            &av,
+            &future,
             json!({}),
             &empty,
             "待发行",
             "2999-01-01 发行",
             "发行日起",
         ),
-        (&av, json!({}), &error, "异常", "等待入库", "私密订阅"),
+        (&future, json!({}), &error, "异常", "等待入库", "运行记录"),
         (
-            &av,
+            &future,
             json!({"finished":true,"available":true}),
             &empty,
             "已完成",
@@ -78,7 +78,7 @@ fn summary_distinguishes_release_download_pause_and_completion() {
     }
     let disabled = summary(
         "k",
-        &json!({"kind":"av","enabled":false}),
+        &json!({"kind":"movie","enabled":false}),
         &empty,
         &empty,
         false,
@@ -162,7 +162,6 @@ fn snapshot_limits_private_records_and_projects_people_and_sources() {
     st["avSource"] = json!("torrents-csv");
     app.commit(&st).unwrap();
     with_env(&[("AV_SOURCE", "multi")], || {
-        assert!(av_label(&st).contains("Knaben"));
         assert!(app.snapshot(&json!({}))["avSource"].is_null());
         with_env(
             &[
@@ -172,8 +171,11 @@ fn snapshot_limits_private_records_and_projects_people_and_sources() {
             ],
             || {
                 let view = app.snapshot(&json!({"_credits":true}));
-                assert_eq!(view["people"].as_array().unwrap().len(), 2);
-                assert_eq!(view["sources"]["av"], "Torrents.csv");
+                assert_eq!(view["people"].as_array().unwrap().len(), 1);
+                assert!(view["shows"].get("a").is_none());
+                assert!(view["jobs"].get("a").is_none());
+                assert!(view["sources"].get("av").is_none());
+                assert_eq!(view["kinds"], json!(["anime", "movie", "series"]));
                 assert!(s(&view["sources"]["series"]).contains("Anime Garden"));
                 assert!(s(&view["sources"]["movie"]).contains("Internet Archive"));
                 assert!(!view.to_string().contains("hidden"));

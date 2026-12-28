@@ -105,7 +105,7 @@ impl Service {
                 }
                 return Ok(json!({"ok":true,"added":added}));
             }
-            "discover" => return catalog::discover(self, b),
+            "discover" => return catalog::discover(b),
             "torrent" => return feeds::torrent(s(&b["source"]).trim()),
             "preview" => {
                 let show = model::build(
@@ -190,15 +190,7 @@ impl Service {
                     }
                 }
             }
-            "interval" if b.get("avSource").is_some() => {
-                if var("AV_SOURCE") != "multi"
-                    || var("AV_LIBRARY").is_empty()
-                    || !matches!(s(&b["avSource"]), "multi" | "javdb-javbus" | "torrents-csv")
-                {
-                    return Err("私密订阅来源配置无效，请检查 AV_SOURCE");
-                }
-                st["avSource"] = b["avSource"].clone()
-            }
+            "interval" if b.get("avSource").is_some() => return Err("请使用电影来源设置"),
             "interval" => {
                 st["interval"] = json!(
                     b["minutes"]
@@ -330,6 +322,7 @@ impl Service {
                 people::resolve(&mut st, b, self.private)?;
                 log = false
             }
+            "quality" if crate::migration::legacy(&b["_movie"]) => return Err("旧任务待迁移"),
             "quality" => {
                 result = quality::command(self, &mut st, b)?;
                 log = false

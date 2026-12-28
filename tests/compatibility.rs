@@ -82,11 +82,31 @@ fn by_kind(view: &Value) -> Value {
 }
 
 #[test]
-fn reads_legacy_snapshots_and_round_trips_all_four_subscription_kinds() {
+fn reads_legacy_snapshots_and_round_trips_active_subscriptions() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("state.json");
     fs::write(&path, STATE).unwrap();
-    let expected: Value = serde_json::from_slice(CONTRACT).unwrap();
+    let mut expected: Value = serde_json::from_slice(CONTRACT).unwrap();
+    let original: Value = serde_json::from_slice(STATE).unwrap();
+    let legacy = original["shows"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, v)| v["kind"] == "av")
+        .unwrap()
+        .0;
+    for view in ["full", "compact", "readiness"] {
+        let obj = &mut expected[view];
+        obj["pendingMigration"] = json!(1);
+        obj["kinds"] = json!(["anime", "movie", "series"]);
+        obj["sources"].as_object_mut().unwrap().remove("av");
+        obj["shows"].as_object_mut().unwrap().remove(legacy);
+        obj["items"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v["kind"] != "av");
+    }
+    expected["resaved"].as_object_mut().unwrap().remove("av");
     let service = preview(&path, true);
     compare_views(&service, &expected, &path, STATE);
     let keys: Vec<_> = expected["full"]["shows"]
@@ -114,6 +134,10 @@ fn reads_legacy_snapshots_and_round_trips_all_four_subscription_kinds() {
     }
     assert_eq!(service.post("state", json!({}))["shows"], json!({}));
     for (index, show) in expected["shows"].as_array().unwrap().iter().enumerate() {
+        if show["kind"] == "av" {
+            service.expect("save", json!({"show":show}), 400);
+            continue;
+        }
         assert_eq!(
             service.post("save", json!({"show":show})),
             expected["saved"][index]
@@ -123,6 +147,11 @@ fn reads_legacy_snapshots_and_round_trips_all_four_subscription_kinds() {
     assert_eq!(by_kind(&view), expected["resaved"]);
     assert_eq!(view["interval"], 1440);
     drop(service);
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["_pendingMigration"]["shows"][legacy],
+        original["shows"][legacy]
+    );
     let restarted = preview(&path, true);
     assert_eq!(restarted.post("state", json!({})), view);
 }
@@ -134,14 +163,16 @@ fn projects_legacy_credits_and_upgrade_queues_without_exposing_internal_records(
     fs::write(&path, EXTENDED).unwrap();
     let expected: Value = serde_json::from_slice(EXTENDED_CONTRACT).unwrap();
     let service = preview(&path, true);
-    compare_views(&service, &expected, &path, EXTENDED);
+    let mut active = expected["public"].clone();
+    active["pendingMigration"] = json!(2);
+    assert_eq!(service.post("state", json!({})), active);
     assert_eq!(
         service.expect("quality", json!({"op":"advance"}), 400),
         json!({"detail":"验收副本禁止调度和下载"})
     );
     drop(service);
     let public = preview(&path, false);
-    assert_eq!(public.post("state", json!({})), expected["public"]);
+    assert_eq!(public.post("state", json!({})), active);
     let private_key = &expected["full"]["people"][2]["key"];
     assert_eq!(
         public.expect("people", json!({"op":"unfollow","key":private_key}), 400),
@@ -151,49 +182,87 @@ fn projects_legacy_credits_and_upgrade_queues_without_exposing_internal_records(
 }
 
 #[test]
-fn editing_an_imported_person_preserves_pinned_aliases_and_upgrade_receipts() {
+fn parks_legacy_records_without_replaying_identifiers_or_touching_downloads() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("state.json");
-    fs::write(&path, EXTENDED).unwrap();
-    let mut expected: Value = serde_json::from_slice(EXTENDED).unwrap();
-    let service = preview(&path, true);
-    let key = expected["people"]
+    let mut state: Value = serde_json::from_slice(EXTENDED).unwrap();
+    let key = state["shows"]
         .as_object()
         .unwrap()
         .iter()
-        .find(|(_, rule)| rule["kind"] == "av")
+        .find(|(_, v)| v["kind"] == "av")
         .unwrap()
         .0
         .clone();
-    assert_eq!(
-        service.post("people", json!({"op":"toggle","key":key,"enabled":false})),
-        json!({"ok":true})
-    );
-    drop(service);
-    expected["people"][&key]["enabled"] = json!(false);
-    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved, expected);
-    let restarted = preview(&path, true);
-    let current = restarted.post("state", json!({}));
-    let person = current["people"]
-        .as_array()
+    let rule = state["people"]
+        .as_object()
         .unwrap()
         .iter()
-        .find(|rule| rule["key"] == key)
-        .unwrap();
-    assert_eq!(person["enabled"], false);
-    assert!(person.get("_profile").is_none());
-    assert_eq!(
-        restarted.post("people", json!({"op":"unfollow","key":key})),
-        json!({"ok":true})
-    );
-    expected["people"]
-        .as_object_mut()
+        .find(|(_, v)| v["kind"] == "av")
         .unwrap()
-        .remove(&key)
-        .unwrap();
+        .0
+        .clone();
+    state["jobs"]["af-old"] = json!({"key":key,"state":"下载中","tag":"af-old"});
+    state["history"][&key] = json!({"1":{"path":"original"}});
+    let original = serde_json::to_vec(&state).unwrap();
+    fs::write(&path, &original).unwrap();
+    let env = BTreeMap::from([
+        ("STATE".into(), path.to_str().unwrap().into()),
+        ("TOKEN".into(), "test-only-compatibility".into()),
+        ("AV_LIBRARY".into(), "/unused".into()),
+        ("AV_SOURCE".into(), "multi".into()),
+    ]);
+    let app = Service::start(&env);
+    for body in [
+        json!({}),
+        json!({"compact":true}),
+        json!({"_credits":true,"_readiness":true}),
+    ] {
+        let view = app.post("state", body);
+        assert_eq!(view["kinds"], json!(["anime", "movie", "series"]));
+        assert_eq!(view["pendingMigration"], 2);
+        for field in ["_pendingMigration", "avSource"] {
+            assert!(view.get(field).is_none());
+        }
+        for marker in ["ZZZ-005", "fixture-person", "af-old"] {
+            assert!(!view.to_string().contains(marker));
+        }
+    }
+    for (action, body) in [
+        ("refresh", json!({"key":key})),
+        ("toggle", json!({"keys":[key],"enabled":true})),
+        ("delete", json!({"key":key})),
+        ("people", json!({"op":"refresh","key":rule})),
+        (
+            "people",
+            json!({"op":"search","kind":"av","role":"actress","q":"test"}),
+        ),
+        ("interval", json!({"avSource":"multi"})),
+        ("discover", json!({"kind":"av","q":"ZZZ005"})),
+        (
+            "quality",
+            json!({"op":"status","_movie":{"kind":"movie","ref":"av:ZZZ-005"}}),
+        ),
+        ("deleteTask", json!({"tag":"af-old"})),
+        ("import", json!({"rows":[state["shows"][&key]]})),
+    ] {
+        app.expect(action, body, 400);
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    app.post("interval", json!({"minutes":20}));
+    drop(app);
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved, expected);
+    for (field, k) in [
+        ("shows", &key[..]),
+        ("people", &rule[..]),
+        ("history", &key[..]),
+        ("jobs", "af-old"),
+    ] {
+        assert_eq!(saved["_pendingMigration"][field][k], state[field][k]);
+        assert!(saved[field].get(k).is_none());
+    }
+    let resumed = Service::start(&env);
+    assert_eq!(resumed.post("state", json!({}))["pendingMigration"], 2);
 }
 
 #[test]
@@ -241,7 +310,15 @@ fn legacy_quality_plan_respects_pause_and_persists_busy_retries_across_restarts(
     let resumed = Service::start(&env);
     assert_eq!(resumed.post("quality", plan), json!({"itemId":"movie-b"}));
     let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    for field in ["_upgrades", "_revisions", "people"] {
+    for (k, v) in original["people"].as_object().unwrap() {
+        let scope = if v["kind"] == "av" {
+            &saved["_pendingMigration"]
+        } else {
+            &saved
+        };
+        assert_eq!(scope["people"][k], *v);
+    }
+    for field in ["_upgrades", "_revisions"] {
         assert_eq!(saved[field], original[field], "{field}");
     }
     assert_eq!(

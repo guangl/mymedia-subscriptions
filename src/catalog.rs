@@ -1,8 +1,8 @@
 use crate::{
-    Result, Service,
+    Result,
     model::{self, matches},
     network::{client, lookup, read, remote, send, tmdb},
-    num, rows, s, snapshot, var,
+    num, rows, s, var,
 };
 use chrono::{DateTime, Datelike, Duration, Utc};
 use ferrous_opencc::{OpenCC, config::BuiltinConfig};
@@ -562,7 +562,7 @@ pub(crate) fn decimal_series(query: &str) -> Option<String> {
     Some(text[..prefix.0.len() + 1 + digits].to_owned())
 }
 
-pub fn discover(service: &Service, b: &Value) -> Result<Value> {
+pub fn discover(b: &Value) -> Result<Value> {
     let kind = s(&b["kind"]);
     let q = s(&b["q"]).trim();
     if q.chars().count() > 120 || q.chars().any(char::is_control) {
@@ -576,19 +576,7 @@ pub fn discover(service: &Service, b: &Value) -> Result<Value> {
     }
     match kind {
         "" => return Err("请选择媒体类型"),
-        "av" => {
-            if !service.private {
-                return Err("请先配置私密媒体库");
-            }
-            let title = model::code(q)?;
-            let mut v = model::build(
-                &json!({"kind":"av","title":title,"ref":format!("av:{title}")}),
-                false,
-                true,
-            )?;
-            v["source"] = json!(snapshot::av_label(&service.read()));
-            return Ok(json!([v]));
-        }
+        "av" => return Err("旧订阅已保留待迁移，请按电影名称重新搜索"),
         "movie" | "series" | "anime" => {}
         _ => return Err("暂不支持该媒体类型"),
     }

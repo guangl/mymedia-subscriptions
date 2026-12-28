@@ -579,7 +579,7 @@ impl Service {
             if v["enabled"] != true
                 || before["shows"][k] != *v
                 || upcoming(&v["releaseDate"])
-                || v["kind"] == "av" && !self.private
+                || v["kind"] == "av"
             {
                 continue;
             }

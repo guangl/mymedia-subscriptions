@@ -15,13 +15,6 @@ pub fn av_mode(st: &Value) -> String {
         mode => mode.into(),
     }
 }
-pub fn av_label(st: &Value) -> &'static str {
-    match av_mode(st).as_str() {
-        "multi" => "JavDB / JavBus / Torrents.csv / APIBay / Knaben / Tokyo Toshokan",
-        "torrents-csv" => "Torrents.csv",
-        _ => "JavDB / JavBus",
-    }
-}
 fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, preview: bool) -> Value {
     let kind = s(&show["kind"]);
     let (label, title) = match kind {
@@ -33,14 +26,13 @@ fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, preview: bool) -
             "电视剧",
             format!("{} · 第 {} 季", s(&show["title"]), show["season"]),
         ),
-        "av" => ("AV 番号", s(&show["title"]).to_string()),
         _ => ("番剧", model::name(show)),
     };
     let active_jobs: Vec<_> = entries(jobs)
         .filter(|(_, j)| j["key"] == key && active(j))
         .collect();
     let gaps = rows(&info["gaps"]);
-    let status = if kind == "av"
+    let status = if kind == "movie"
         && show["enabled"] == true
         && active_jobs.is_empty()
         && info["finished"] != true
@@ -78,7 +70,7 @@ fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, preview: bool) -
     let progress = match kind {
         _ if info["progressLabel"].is_string() => s(&info["progressLabel"]).to_string(),
         _ if status == "待发行" => format!("{} 发行", s(&show["releaseDate"])),
-        "movie" | "av" => if info["available"] == true {
+        "movie" => if info["available"] == true {
             "已入库"
         } else {
             "等待入库"
@@ -118,7 +110,6 @@ fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, preview: bool) -
         "已完成" if kind == "series" => "已按本季集数补齐。",
         "已完成" => "已确认入库，自动检查已结束。",
         "已暂停" => "恢复订阅后继续检查，已入库文件会保留。",
-        "异常" if kind == "av" => "无法检查私密订阅，请稍后重试。",
         "异常" if rows(&info["errors"]).contains(&json!("无法核实该季已播集数，稍后再试")) => {
             "暂时无法核实已播集数，已暂停本次匹配。"
         }
@@ -180,13 +171,9 @@ impl Service {
                 out[k] = json!({})
             }
         }
-        let mut kinds = vec!["anime", "movie", "series"];
-        if self.private {
-            kinds.push("av");
-            out["sources"]["av"] = json!(av_label(&st));
-        }
-        if var("AV_SOURCE") == "multi" && !var("AV_LIBRARY").is_empty() {
-            out["avSource"] = json!(av_mode(&st))
+        let pending = crate::migration::count(&st);
+        if pending > 0 {
+            out["pendingMigration"] = json!(pending);
         }
         for k in ["movie", "series"] {
             let mut label = format!(
@@ -205,13 +192,13 @@ impl Service {
             }
             out["sources"][k] = json!(label);
         }
-        out["kinds"] = json!(kinds);
+        out["kinds"] = json!(["anime", "movie", "series"]);
         out["preview"] = json!(self.preview);
         out["anibt"] = self.personal.lock().unwrap().clone();
         out["downloader"] = downloads::status(self);
         out["people"] = Value::Array(
             entries(&st["people"])
-                .filter(|(_, r)| r["kind"] != "av" || self.private)
+                .filter(|(_, r)| r["kind"] != "av")
                 .map(|(k, r)| {
                     let mut row = project(
                         r,
@@ -240,26 +227,15 @@ impl Service {
         out["jobs"] = json!({});
         let mut items = vec![];
         for (k, v) in entries(&st["shows"]) {
-            if !self.private && v["kind"] == "av" {
+            if v["kind"] == "av" {
                 continue;
             }
             out["shows"][k] = v.clone();
-            if v["kind"] == "av" {
-                out["shows"][k]["source"] = json!(av_label(&st))
-            }
             let info = &st["status"][k];
             items.push(summary(k, v, info, &st["jobs"], self.preview));
             if !compact {
                 if !info.is_null() {
-                    let mut shown = info.clone();
-                    if v["kind"] == "av" {
-                        shown["errors"] = json!(vec![
-                            "无法检查私密订阅";
-                            rows(&info["errors"]).len()
-                        ]);
-                        shown["decisions"] = json!([]);
-                    }
-                    out["status"][k] = shown;
+                    out["status"][k] = info.clone();
                 }
                 if !st["seen"][k].is_null() {
                     out["seen"][k] = st["seen"][k].clone()
@@ -289,13 +265,7 @@ impl Service {
                 &["key", "tag", "at", "progress", "state", "error", "speed"],
             );
             if kind == "av" || owner == "av" {
-                if !self.private || owner != "av" {
-                    continue;
-                }
-                job["title"] = json!("私密视频");
-                if !s(&job["error"]).is_empty() {
-                    job["error"] = json!("私密任务未能完成，请核对下载状态、文件名和目录")
-                }
+                continue;
             } else if compact {
                 for k in ["title", "path", "n"] {
                     if j.get(k).is_some() && (k != "n" || kind == "series") {
@@ -318,7 +288,7 @@ impl Service {
             if b["_readiness"] == true
                 && j["state"] == "完成"
                 && j["tag"] == *tag
-                && matches!(kind, "movie" | "series" | "av")
+                && matches!(kind, "movie" | "series")
                 && j["kind"] == *owner
                 && !s(&r["path"]).is_empty()
                 && j["path"] == r["path"]

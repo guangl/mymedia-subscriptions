@@ -1,12 +1,11 @@
 use super::{CACHE, localize, metadata, parse_week};
 use crate::{
-    Service, catalog, model, now,
+    catalog, model, now,
     support::{reply, with_env, with_http},
 };
 use axum::http::Response;
 use chrono::{Datelike, Duration, Utc};
 use serde_json::{Value, json};
-use tempfile::tempdir;
 
 #[test]
 fn weekly_slots_keep_original_names_and_specific_episodes() {
@@ -45,10 +44,6 @@ fn weekly_slots_reject_invalid_ids_days_and_ratings() {
 
 #[test]
 fn calendar_falls_back_then_caches_weekly_slots_and_merges_current_season() {
-    let dir = tempdir().unwrap();
-    let service = Service::open(dir.path().join("state.json"), "test".into(), true, false)
-        .unwrap()
-        .0;
     let now = Utc::now() + Duration::hours(8);
     let current = i64::from(now.year()) * 4 + i64::from(now.month0() / 3);
     let mut attempts = 0;
@@ -81,19 +76,17 @@ fn calendar_falls_back_then_caches_weekly_slots_and_merges_current_season() {
         },
         || {
             let weekly = json!({"kind":"anime"});
-            let fallback = catalog::discover(&service, &weekly).unwrap();
+            let fallback = catalog::discover(&weekly).unwrap();
             assert_eq!(fallback[0]["poster"], "https://img.test/4");
-            let rows = catalog::discover(&service, &weekly).unwrap();
+            let rows = catalog::discover(&weekly).unwrap();
             assert_eq!(rows[0]["poster"], "https://r2.anibt.net/1.png");
             assert_eq!(rows[1]["total"], 12);
             assert_eq!(rows[2]["total"], 0);
-            let season =
-                catalog::discover(&service, &json!({"kind":"anime","season":current})).unwrap();
+            let season = catalog::discover(&json!({"kind":"anime","season":current})).unwrap();
             assert!(season[0].get("episode").is_none());
             assert_eq!(season[1]["episode"], 3);
             assert_eq!(season[2]["bgm"], 5);
-            let following =
-                catalog::discover(&service, &json!({"kind":"anime","season":current+1})).unwrap();
+            let following = catalog::discover(&json!({"kind":"anime","season":current+1})).unwrap();
             assert!(following[1].get("episode").is_none());
         },
     );

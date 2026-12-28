@@ -18,6 +18,7 @@ fn magnet(c: &str) -> String {
 
 #[test]
 fn requires_one_complete_identified_episode_or_movie() {
+    assert_eq!(number(&private(), "DEMO-123 HEVC1080"), Some(1));
     let film = movie();
     assert_eq!(height("4K"), 2160);
     assert_eq!(rank("720p CHS HEVC"), 72011);

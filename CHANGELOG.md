@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 电影统一按片名、导演或演员订阅，使用电影来源及目录。旧编号订阅、人物规则和关联任务[保留待迁移](README.md#旧订阅待迁移)。升级时请移除旧的 `compose.private.yaml` 叠加配置。
+
 - 将服务、预览导入、切换工具和测试迁移到 Rust。保留 `POST /api/{action}`、已有状态和任务标识，使用合成快照验证兼容性。
 - 构建和测试改用 Cargo。容器健康检查改用 `subscriptions-healthcheck`，请同步更新自定义 Compose 覆盖项。
 - 电影检索支持使用核验过的 Wikidata 英文片名。

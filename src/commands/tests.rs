@@ -35,6 +35,12 @@ fn mounted(body: impl FnOnce(&Path)) {
 #[test]
 fn deduplicates_events_and_notifications_on_separate_schedules() {
     let mut st = json!({"events":[],"outbox":[],"shows":{"x":{"title":"A","notify":true}}});
+    st["shows"]["old"] = json!({"kind":"av","title":"old"});
+    event(&mut st, "old", "旧任务", true);
+    assert_eq!(st["events"], json!([]));
+    st["jobs"] = json!({"other":{"key":"x","_retryAt":1}});
+    super::reset(&mut st, "old");
+    assert_eq!(st["jobs"]["other"]["_retryAt"], 1);
     with_env(&[("WEBHOOK", "https://notify.invalid")], || {
         event(&mut st, "x", "new", true);
         event(&mut st, "x", "new", true);
@@ -123,16 +129,14 @@ fn previews_templates_and_rss_refresh_do_not_schedule_downloads() {
 fn validates_and_persists_source_and_interval_settings() {
     let temp = tempdir().unwrap();
     let app = service(&temp, false, true);
-    let set = |mode: &str| app.command("interval", &json!({"avSource":mode}));
-    assert!(set("multi").is_err());
-    with_env(&[("AV_SOURCE", "multi")], || {
-        assert!(set("multi").is_err());
-        with_env(&[("AV_LIBRARY", "/private")], || {
-            assert!(set("bad").is_err());
-            set("torrents-csv").unwrap();
-        });
-    });
-    assert_eq!(app.read()["avSource"], "torrents-csv");
+    assert!(
+        app.command("interval", &json!({"avSource":"multi"}))
+            .is_err()
+    );
+    assert!(
+        app.command("quality", &json!({"op":"upgrade","_movie":{"kind":"av"}}))
+            .is_err()
+    );
     app.command("interval", &json!({"minutes":0})).unwrap();
     assert_eq!(app.read()["interval"], 1);
     app.command("credit", &json!({})).unwrap();
