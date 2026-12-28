@@ -12,7 +12,7 @@ pub fn weekly_slots_keep_original_names_and_specific_episodes() {
     let mut items = parse_week(
         r#"<h2>周三</h2><div class="anibt-weekly-slot"><time>20:01</time><a href="/anime/42"><h3 title="動畫 / アニメ"></h3></a><span>第12集</span><span>播出中</span></div>"#,
     );
-    localize(&mut items);
+    localize(crate::Sources::default(), &mut items);
     assert_eq!(items[0]["title"], "动画");
     assert_eq!(items[0]["originalTitle"], "アニメ");
     assert_eq!(items[0]["day"], 3);
@@ -78,17 +78,25 @@ pub fn calendar_uses_current_response_without_reusing_previous_requests() {
         },
         || {
             let weekly = json!({"kind":"anime"});
-            let fallback = catalog::discover(&weekly).unwrap();
+            let fallback = catalog::discover(crate::Sources::default(), &weekly).unwrap();
             assert_eq!(fallback[0]["poster"], "https://img.test/4");
-            let rows = catalog::discover(&weekly).unwrap();
+            let rows = catalog::discover(crate::Sources::default(), &weekly).unwrap();
             assert_eq!(rows[0]["poster"], "https://r2.anibt.net/1.png");
             assert_eq!(rows[1]["total"], 12);
             assert_eq!(rows[2]["total"], 0);
-            let season = catalog::discover(&json!({"kind":"anime","season":current})).unwrap();
+            let season = catalog::discover(
+                crate::Sources::default(),
+                &json!({"kind":"anime","season":current}),
+            )
+            .unwrap();
             assert!(season[0].get("episode").is_none());
             assert_eq!(season[1]["episode"], 4);
             assert_eq!(season[2]["bgm"], 5);
-            let following = catalog::discover(&json!({"kind":"anime","season":current+1})).unwrap();
+            let following = catalog::discover(
+                crate::Sources::default(),
+                &json!({"kind":"anime","season":current+1}),
+            )
+            .unwrap();
             assert!(following[1].get("episode").is_none());
         },
     );
@@ -98,8 +106,7 @@ const TRANSLATION: &[(&str, &str)] = &[
     ("MYMEDIA_TRANSLATION_URL", "https://translation.test/"),
     ("MYMEDIA_TRANSLATION_TOKEN", "secret"),
 ];
-#[cfg_attr(test, test)]
-pub fn localization_deduplicates_and_validates_translations() {
+pub fn localization_deduplicates_and_validates_translations(sources: fn() -> crate::Sources) {
     let mut rows = vec![
         json!({"title":"A / あ","originalTitle":"original"}),
         json!({"title":"A / あ"}),
@@ -124,7 +131,7 @@ pub fn localization_deduplicates_and_validates_translations() {
                 assert_eq!(body["texts"], json!(["A / あ", "B", "C"]));
                 reply(json!({"translations":[" 動畫 ","日本語の","长".repeat(200)]}))
             },
-            || localize(&mut rows),
+            || localize(sources(), &mut rows),
         )
     });
     assert_eq!(rows[0]["originalTitle"], "original");
@@ -137,16 +144,17 @@ pub fn localization_deduplicates_and_validates_translations() {
     assert_eq!(rows[5]["title"], "");
     assert_eq!(rows[6]["title"], "d".repeat(500));
 }
-#[cfg_attr(test, test)]
-pub fn localization_preserves_first_title_on_missing_config_or_failed_batch() {
+pub fn localization_preserves_first_title_on_missing_config_or_failed_batch(
+    sources: fn() -> crate::Sources,
+) {
     let mut rows = [json!({"title":"Alpha ／ Beta"})];
-    with_env(&TRANSLATION[..1], || localize(&mut rows));
+    with_env(&TRANSLATION[..1], || localize(sources(), &mut rows));
     with_env(TRANSLATION, || {
         with_http(
             |_| reply(json!({"translations":["甲","乙"]})),
-            || localize(&mut rows),
+            || localize(sources(), &mut rows),
         );
-        with_http(|_| Err("offline"), || localize(&mut rows));
+        with_http(|_| Err("offline"), || localize(sources(), &mut rows));
     });
     assert_eq!(rows[0], json!({"title":"Alpha","originalTitle":"Beta"}));
 }

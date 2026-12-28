@@ -61,14 +61,14 @@ pub fn links(garden: &Value, page: &str) -> Vec<(String, String)> {
         .map(|c| (format!("https://share.xfsub.org{}", &c[1]), c[2].to_owned()))
         .collect()
 }
-pub fn search(show: &Value) -> Result<Option<Value>> {
+pub fn search(sources: crate::Sources, show: &Value) -> Result<Option<Value>> {
     let Some(id) = s(&show["ref"])
         .strip_prefix("tvmaze:")
         .and_then(|x| x.parse::<i64>().ok())
     else {
         return Ok(None);
     };
-    if !var("MYMEDIA_METADATA_URL").is_empty() {
+    if sources.metadata.is_some() {
         return Ok(None);
     }
     let doc = read(client().get(format!("https://api.tvmaze.com/shows/{id}?embed=akas")))?;

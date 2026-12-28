@@ -49,17 +49,16 @@ pub fn search_terms_preserve_cjk_numbers_and_reject_ambiguous_decimal_prefixes()
         assert_eq!(decimal_series(q), None);
     }
 }
-#[cfg_attr(test, test)]
-pub fn provider_labels_follow_metadata_configuration() {
-    assert_eq!(label("movie"), "Wikidata");
-    assert_eq!(label("series"), "TVmaze");
+pub fn provider_labels_follow_metadata_configuration(sources: fn() -> crate::Sources) {
+    assert_eq!(label(sources(), "movie"), "Wikidata");
+    assert_eq!(label(sources(), "series"), "TVmaze");
     with_env(&[("TMDB_API_KEY", "key")], || {
-        assert_eq!(label("series"), "TMDB")
+        assert_eq!(label(sources(), "series"), "TMDB")
     });
     with_env(REMOTE, || {
-        assert_eq!(label("movie"), "Wikidata");
+        assert_eq!(label(sources(), "movie"), "Wikidata");
         with_env(&[("MYMEDIA_METADATA_TMDB", "1")], || {
-            assert_eq!(label("movie"), "TMDB")
+            assert_eq!(label(sources(), "movie"), "TMDB")
         });
     });
 }
@@ -83,29 +82,35 @@ pub fn wikidata_validates_classes_original_titles_year_and_english_match() {
         json!({"kind":"movie","ref":"wikidata:Q1","title":"影片","year":2008,"originalTitle":"Original"})
     );
     responding(json!({"entities":{"Q1":m}}), || {
-        assert_eq!(english(&show).as_deref(), Some("Film"));
+        assert_eq!(
+            english(crate::Sources::default(), &show).as_deref(),
+            Some("Film")
+        );
         let mut edited = show.clone();
         edited["title"] = json!("Other");
-        assert_eq!(english(&edited).as_deref(), Some("Film"));
+        assert_eq!(
+            english(crate::Sources::default(), &edited).as_deref(),
+            Some("Film")
+        );
         for wrong in ["Different", ""] {
             edited["originalTitle"] = json!(wrong);
-            assert_eq!(english(&edited), None);
+            assert_eq!(english(crate::Sources::default(), &edited), None);
         }
         for wrong in [0, 2009] {
             let mut edited = show.clone();
             edited["year"] = json!(wrong);
-            assert_eq!(english(&edited), None);
+            assert_eq!(english(crate::Sources::default(), &edited), None);
         }
     });
     m["claims"]["P1476"] = json!([]);
     assert_eq!(film(&m).unwrap()["originalTitle"], "Film");
     m["labels"]["en"] = Value::Null;
     responding(json!({"entities":{"Q1":m}}), || {
-        assert_eq!(english(&show), None)
+        assert_eq!(english(crate::Sources::default(), &show), None)
     });
     m["id"] = json!("Q2");
     responding(json!({"entities":{"Q1":m}}), || {
-        assert_eq!(english(&show), None)
+        assert_eq!(english(crate::Sources::default(), &show), None)
     });
     m["claims"]["P31"][0]["rank"] = json!("deprecated");
     assert_eq!(film(&m), None);
@@ -150,7 +155,12 @@ pub fn wiki_search_filters_bad_references_and_handles_people_and_credits() {
                     _ => panic!("{}", req.url()),
                 }
             },
-            || assert_eq!(wiki("Q9", op).unwrap(), vec![movie()]),
+            || {
+                assert_eq!(
+                    wiki(crate::Sources::default(), "Q9", op).unwrap(),
+                    vec![movie()]
+                )
+            },
         );
     }
     let ids = json!({"claims":{"P":[claim(Value::Null),claim(json!("123")),claim(json!("123"))]}});
@@ -159,14 +169,15 @@ pub fn wiki_search_filters_bad_references_and_handles_people_and_credits() {
     assert_eq!(unique_id(&conflict, "P", r"^\d+$"), None);
     assert_eq!(unique_id(&ids, "P", "^X$"), None);
 }
-#[cfg_attr(test, test)]
-pub fn imdb_lookup_requires_tvmaze_redirect_and_accepts_remote_results() {
+pub fn imdb_lookup_requires_tvmaze_redirect_and_accepts_remote_results(
+    sources: fn() -> crate::Sources,
+) {
     with_http(
         |_| Err("offline"),
-        || assert_eq!(maze_by_imdb("tt1234567"), Err("TVmaze 暂不可用")),
+        || assert_eq!(maze_by_imdb(sources(), "tt1234567"), Err("TVmaze 暂不可用")),
     );
     responding(json!({}), || {
-        assert_eq!(maze_by_imdb("tt1234567"), Err("TVmaze 编号无效"))
+        assert_eq!(maze_by_imdb(sources(), "tt1234567"), Err("TVmaze 编号无效"))
     });
     for (location, expected) in [
         ("https://api.tvmaze.com/shows/23", Ok(23)),
@@ -181,12 +192,12 @@ pub fn imdb_lookup_requires_tvmaze_redirect_and_accepts_remote_results() {
                     .unwrap()
                     .into())
             },
-            || assert_eq!(maze_by_imdb("tt1234567"), expected),
+            || assert_eq!(maze_by_imdb(sources(), "tt1234567"), expected),
         );
     }
     with_env(REMOTE, || {
         responding(json!({"id":23}), || {
-            assert_eq!(maze_by_imdb("tt1234567"), Ok(23))
+            assert_eq!(maze_by_imdb(sources(), "tt1234567"), Ok(23))
         })
     });
 }
@@ -204,7 +215,11 @@ fn series(maze: &str, imdb: &str, english: &str, start: i64) -> Value {
     }
     v
 }
-fn aliases(items: Vec<Value>, responses: Vec<Value>) -> Vec<Value> {
+fn aliases(
+    sources: fn() -> crate::Sources,
+    items: Vec<Value>,
+    responses: Vec<Value>,
+) -> Vec<Value> {
     let mut search = vec![];
     let mut entities = json!({});
     for (i, mut item) in items.into_iter().enumerate() {
@@ -243,15 +258,17 @@ fn aliases(items: Vec<Value>, responses: Vec<Value>) -> Vec<Value> {
                     _ => panic!("{body}"),
                 }
             },
-            || series_aliases("剧集", 3).unwrap(),
+            || series_aliases(sources(), "剧集", 3).unwrap(),
         )
     })
 }
-#[cfg_attr(test, test)]
-pub fn series_alias_resolution_checks_class_ids_title_and_limits_external_lookups() {
+pub fn series_alias_resolution_checks_class_ids_title_and_limits_external_lookups(
+    sources: fn() -> crate::Sources,
+) {
     let mut unrelated = series("1", "", "", 0);
     unrelated["aliases"] = json!({});
     let results = aliases(
+        sources,
         vec![
             movie(),
             unrelated,
@@ -274,11 +291,13 @@ pub fn series_alias_resolution_checks_class_ids_title_and_limits_external_lookup
     assert_eq!(results[1]["year"], 2012);
     assert_eq!(results[1]["ref"], "tvmaze:2");
 }
-#[cfg_attr(test, test)]
-pub fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids() {
+pub fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids(
+    sources: fn() -> crate::Sources,
+) {
     let by_english = series("", "", "Test", 2011);
     let matches = json!([{"show":{"id":1,"name":"Other","premiered":"2011"}},{"show":{"id":2,"name":"Test","premiered":"2010"}},{"show":{"id":3,"name":"test","premiered":"2011"}}]);
     let results = aliases(
+        sources,
         vec![by_english.clone(), by_english],
         vec![matches, json!([])],
     );
@@ -286,6 +305,7 @@ pub fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids() {
     assert_eq!(results[0]["ref"], "tvmaze:3");
     assert!(
         aliases(
+            sources,
             vec![series("1", "", "", 0), series("2", "", "", 0)],
             vec![Value::Null, json!({"id":3})]
         )
@@ -295,6 +315,7 @@ pub fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids() {
     for actual in [Value::Null, json!("tt7654321")] {
         assert!(
             aliases(
+                sources,
                 vec![by_imdb.clone(), by_imdb.clone()],
                 vec![
                     json!({"id":0}),
@@ -307,14 +328,16 @@ pub fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids() {
     }
     let hit = json!({"id":1,"externals":{"imdb":"tt1234567"},"name":"Test","premiered":"2011"});
     let results = aliases(
+        sources,
         vec![by_imdb, series("1", "tt1234567", "", 2011)],
         vec![json!({"id":1}), hit.clone(), hit],
     );
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["year"], 2011);
 }
-#[cfg_attr(test, test)]
-pub fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicates() {
+pub fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicates(
+    sources: fn() -> crate::Sources,
+) {
     with_env(REMOTE, || {
         for invalid in [
             json!({}),
@@ -322,22 +345,25 @@ pub fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicate
             json!({"candidates":[{"provider":"tmdb"}]}),
             json!({"candidates":[null]}),
         ] {
-            responding(invalid, || assert!(videos("movie", "film", 1).is_err()));
+            responding(invalid, || {
+                assert!(videos(sources(), "movie", "film", 1).is_err())
+            });
         }
         responding(json!({"candidates":[]}), || {
-            assert!(videos("movie", "film", 1).unwrap().is_empty())
+            assert!(videos(sources(), "movie", "film", 1).unwrap().is_empty())
         });
         let row = json!({"provider":"wikidata","id":"Q123","title":"影片","year":2008,"original_title":"Title"});
         responding(json!({"candidates":[row,row]}), || {
-            let rows = videos("movie", "film", 1).unwrap();
+            let rows = videos(sources(), "movie", "film", 1).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["ref"], "wikidata:Q123");
             assert_eq!(rows[0]["originalTitle"], "Title");
         });
     });
 }
-#[cfg_attr(test, test)]
-pub fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years() {
+pub fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years(
+    sources: fn() -> crate::Sources,
+) {
     with_env(REMOTE, || {
         for (kind, provider, bad_id) in [
             ("movie", "wikidata", json!("8")),
@@ -350,7 +376,7 @@ pub fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years() {
                 json!({"candidates":[{"provider":provider,"id":bad_id,"title":"Orbit"}]}),
                 || {
                     assert_eq!(
-                        videos(kind, "Orbit", 1),
+                        videos(sources(), kind, "Orbit", 1),
                         Err("元数据服务返回的作品来源或编号不匹配")
                     );
                 },
@@ -369,7 +395,7 @@ pub fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years() {
                     "year":year,"cover_url":"https://unknown"
                 }]}),
                 || {
-                    let rows = videos("movie", "Orbit", 1).unwrap();
+                    let rows = videos(sources(), "movie", "Orbit", 1).unwrap();
                     assert_eq!(rows[0]["year"], 0);
                     assert_eq!(rows[0]["originalTitle"], "Orbit");
                     assert_eq!(rows[0]["image"], "");
@@ -403,13 +429,22 @@ pub fn direct_search_maps_tvmaze_wikidata_and_tmdb_excluding_adult_titles() {
             }
         },
         || {
-            assert_eq!(videos("series", "Test", 1).unwrap()[0]["year"], 2009);
-            assert_eq!(videos("movie", "Film", 1).unwrap()[0]["year"], 2008);
+            assert_eq!(
+                videos(crate::Sources::default(), "series", "Test", 1).unwrap()[0]["year"],
+                2009
+            );
+            assert_eq!(
+                videos(crate::Sources::default(), "movie", "Film", 1).unwrap()[0]["year"],
+                2008
+            );
             with_env(&[("TMDB_API_KEY", "key")], || {
-                let rows = videos("movie", "Film", 1).unwrap();
+                let rows = videos(crate::Sources::default(), "movie", "Film", 1).unwrap();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0]["year"], 2010);
-                assert_eq!(videos("series", "Show", 1).unwrap()[0]["year"], 2021);
+                assert_eq!(
+                    videos(crate::Sources::default(), "series", "Show", 1).unwrap()[0]["year"],
+                    2021
+                );
             });
         },
     );
@@ -417,8 +452,8 @@ pub fn direct_search_maps_tvmaze_wikidata_and_tmdb_excluding_adult_titles() {
 
 #[cfg_attr(test, test)]
 pub fn anime_calendar_filters_bad_entries_and_handles_season_and_id_queries() {
-    assert!(anime("", &json!("invalid")).is_err());
-    assert!(anime("", &json!(1)).is_err());
+    assert!(anime(crate::Sources::default(), "", &json!("invalid")).is_err());
+    assert!(anime(crate::Sources::default(), "", &json!(1)).is_err());
     with_http(
         |r| {
             let query = r.url().query_pairs().collect::<BTreeMap<_, _>>();
@@ -438,7 +473,7 @@ pub fn anime_calendar_filters_bad_entries_and_handles_season_and_id_queries() {
             ]}]}}))
         },
         || {
-            let rows = anime("", &Value::Null).unwrap();
+            let rows = anime(crate::Sources::default(), "", &Value::Null).unwrap();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0]["day"], 7);
             assert_eq!(rows[0]["title"], "标题");
@@ -447,7 +482,10 @@ pub fn anime_calendar_filters_bad_entries_and_handles_season_and_id_queries() {
             assert_eq!(rows[1]["resourceStatus"], "5 条资源");
             assert!(rows[1].get("airTime").is_none());
             for query in ["bgm:42", "https://anibt.net/anime/42", "Title"] {
-                assert_eq!(anime(query, &Value::Null).unwrap()[0]["title"], "OVA");
+                assert_eq!(
+                    anime(crate::Sources::default(), query, &Value::Null).unwrap()[0]["title"],
+                    "OVA"
+                );
             }
         },
     );
@@ -455,7 +493,11 @@ pub fn anime_calendar_filters_bad_entries_and_handles_season_and_id_queries() {
 #[cfg_attr(test, test)]
 pub fn anime_fallback_preserves_explicit_empty_seasons_and_encodes_search_path() {
     responding(json!({"ok":true,"data":{"byWeekday":[]}}), || {
-        assert!(anime("Test", &json!(1)).unwrap().is_empty());
+        assert!(
+            anime(crate::Sources::default(), "Test", &json!(1))
+                .unwrap()
+                .is_empty()
+        );
     });
     with_http(
         |r| match r.url().path() {
@@ -467,21 +509,28 @@ pub fn anime_fallback_preserves_explicit_empty_seasons_and_encodes_search_path()
             _ => panic!("{}", r.url()),
         },
         || {
-            assert_eq!(anime("A/B", &Value::Null).unwrap()[0]["title"], "标题");
-            assert!(anime("", &Value::Null).unwrap().is_empty());
+            assert_eq!(
+                anime(crate::Sources::default(), "A/B", &Value::Null).unwrap()[0]["title"],
+                "标题"
+            );
+            assert!(
+                anime(crate::Sources::default(), "", &Value::Null)
+                    .unwrap()
+                    .is_empty()
+            );
         },
     );
     let current = chrono::Utc::now() + chrono::Duration::hours(8);
     let season = i64::from(chrono::Datelike::year(&current)) * 4
         + i64::from(chrono::Datelike::month0(&current) / 3);
     responding(json!({"ok":false}), || {
-        assert!(anime("", &json!(season)).is_err())
+        assert!(anime(crate::Sources::default(), "", &json!(season)).is_err())
     });
     with_http(
         |_| Err("offline"),
         || {
             assert_eq!(
-                anime("", &json!(season)),
+                anime(crate::Sources::default(), "", &json!(season)),
                 Err("该季度新番暂时不可用，请稍后重试")
             )
         },
@@ -499,17 +548,27 @@ pub fn discover_enforces_limits_and_private_media_and_supports_gateway_fixtures(
         json!({"kind":"movie","q":"a\tb"}),
         json!({"kind":"av","q":"demo-123"}),
     ] {
-        assert!(discover(&bad).is_err(), "{bad}");
+        assert!(discover(crate::Sources::default(), &bad).is_err(), "{bad}");
     }
     assert_eq!(
-        discover(&json!({"kind":"movie","q":"  "})).unwrap(),
+        discover(crate::Sources::default(), &json!({"kind":"movie","q":"  "})).unwrap(),
         json!([])
     );
     with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
-        let results = discover(&json!({"kind":"series","q":"Test","season":2})).unwrap();
+        let results = discover(
+            crate::Sources::default(),
+            &json!({"kind":"series","q":"Test","season":2}),
+        )
+        .unwrap();
         assert_eq!(results[0]["season"], 2);
-        assert_eq!(season(&results[0]).unwrap(), (3, BTreeSet::from([1, 2])));
-        assert_eq!(seasons("tvmaze:456").unwrap(), vec![1, 2]);
+        assert_eq!(
+            season(crate::Sources::default(), &results[0]).unwrap(),
+            (3, BTreeSet::from([1, 2]))
+        );
+        assert_eq!(
+            seasons(crate::Sources::default(), "tvmaze:456").unwrap(),
+            vec![1, 2]
+        );
     });
 }
 #[cfg_attr(test, test)]
@@ -534,16 +593,30 @@ pub fn discover_normalizes_queries_and_filters_decimal_series_by_exact_name() {
         },
         || {
             assert_eq!(
-                discover(&json!({"kind":"anime","q":"bgm:42"})).unwrap()[0]["title"],
+                discover(
+                    crate::Sources::default(),
+                    &json!({"kind":"anime","q":"bgm:42"})
+                )
+                .unwrap()[0]["title"],
                 "动画"
             );
-            let hits = discover(&json!({"kind":"series","q":"2.5次元"})).unwrap();
+            let hits = discover(
+                crate::Sources::default(),
+                &json!({"kind":"series","q":"2.5次元"}),
+            )
+            .unwrap();
             assert_eq!(hits.as_array().unwrap().len(), 2);
             assert_eq!(hits[1]["title"], "Title");
             let plain = json!({"kind":"series","q":"Nothing!"});
-            assert_eq!(discover(&plain).unwrap(), json!([]));
+            assert_eq!(
+                discover(crate::Sources::default(), &plain).unwrap(),
+                json!([])
+            );
             with_env(&[("TMDB_API_KEY", "key")], || {
-                assert_eq!(discover(&plain).unwrap(), json!([]))
+                assert_eq!(
+                    discover(crate::Sources::default(), &plain).unwrap(),
+                    json!([])
+                )
             });
         },
     );
@@ -551,10 +624,16 @@ pub fn discover_normalizes_queries_and_filters_decimal_series_by_exact_name() {
 
 #[cfg_attr(test, test)]
 pub fn season_numbers_require_consistent_ids_and_exclude_specials() {
-    assert!(seasons("invalid").is_err());
+    assert!(seasons(crate::Sources::default(), "invalid").is_err());
     responding(json!({"id":5}), || {
-        assert_eq!(seasons("tmdb:1"), Err("剧集编号不匹配"));
-        assert_eq!(seasons("tvmaze:1"), Err("TVmaze 剧集编号不匹配"));
+        assert_eq!(
+            seasons(crate::Sources::default(), "tmdb:1"),
+            Err("剧集编号不匹配")
+        );
+        assert_eq!(
+            seasons(crate::Sources::default(), "tvmaze:1"),
+            Err("TVmaze 剧集编号不匹配")
+        );
     });
     for bad in [
         json!([{"season_number":1000}]),
@@ -563,22 +642,35 @@ pub fn season_numbers_require_consistent_ids_and_exclude_specials() {
         json!([{"season_number":1,"id":1},{"season_number":2,"id":1}]),
     ] {
         responding(json!({"id":1,"seasons":bad}), || {
-            assert_eq!(seasons("tmdb:1"), Err("季号无效或重复"))
+            assert_eq!(
+                seasons(crate::Sources::default(), "tmdb:1"),
+                Err("季号无效或重复")
+            )
         });
     }
     responding(
         json!({"id":1,"seasons":[{"season_number":2,"id":5},{"season_number":0},{"season_number":1}]}),
-        || assert_eq!(seasons("tmdb:1").unwrap(), vec![1, 2]),
+        || {
+            assert_eq!(
+                seasons(crate::Sources::default(), "tmdb:1").unwrap(),
+                vec![1, 2]
+            )
+        },
     );
     responding(
         json!({"id":1,"_embedded":{"seasons":[{"number":3,"id":2}]}}),
-        || assert_eq!(seasons("tvmaze:1").unwrap(), vec![3]),
+        || {
+            assert_eq!(
+                seasons(crate::Sources::default(), "tvmaze:1").unwrap(),
+                vec![3]
+            )
+        },
     );
 }
 #[cfg_attr(test, test)]
 pub fn episode_lookup_rejects_wrong_identity_or_duplicate_numbers() {
     for reference in ["broken", "tmdb:unknown"] {
-        assert!(season(&json!({"ref":reference})).is_err());
+        assert!(season(crate::Sources::default(), &json!({"ref":reference})).is_err());
     }
     let show = json!({"ref":"tmdb:1","season":2});
     for invalid in [
@@ -589,13 +681,23 @@ pub fn episode_lookup_rejects_wrong_identity_or_duplicate_numbers() {
         json!({"id":1,"seasons":[{"season_number":2}],"season/2":{"season_number":2,"episodes":[{"season_number":2,"episode_number":1},{"season_number":2,"episode_number":1}]}}),
     ] {
         responding(invalid, || {
-            assert_eq!(season(&show), Err("无法核实该季已播集数，稍后再试"))
+            assert_eq!(
+                season(crate::Sources::default(), &show),
+                Err("无法核实该季已播集数，稍后再试")
+            )
         });
     }
     responding(json!({"id":1}), || {
-        assert_eq!(season(&show).unwrap(), (0, BTreeSet::new()));
         assert_eq!(
-            season(&json!({"ref":"tvmaze:1","season":1})).unwrap(),
+            season(crate::Sources::default(), &show).unwrap(),
+            (0, BTreeSet::new())
+        );
+        assert_eq!(
+            season(
+                crate::Sources::default(),
+                &json!({"ref":"tvmaze:1","season":1})
+            )
+            .unwrap(),
             (0, BTreeSet::new())
         );
     });
@@ -616,9 +718,12 @@ pub fn tmdb_season_combines_fallback_detail_and_only_counts_closed_or_finale_sea
             _ => panic!("{}", r.url()),
         },
         || {
-            assert_eq!(season(&show).unwrap(), (2, BTreeSet::from([1])));
             assert_eq!(
-                episode_names(&show).unwrap(),
+                season(crate::Sources::default(), &show).unwrap(),
+                (2, BTreeSet::from([1]))
+            );
+            assert_eq!(
+                episode_names(crate::Sources::default(), &show).unwrap(),
                 BTreeMap::from([(1, "Pilot".to_owned())])
             );
         },
@@ -632,7 +737,7 @@ pub fn tmdb_season_combines_fallback_detail_and_only_counts_closed_or_finale_sea
     ] {
         responding(
             json!({"id":1,"status":status,"seasons":[{"season_number":1,"episode_count":count}],"season/1":{"season_number":1,"episodes":[{"season_number":1,"episode_number":n,"episode_type":kind}]}}),
-            || assert_eq!(season(&show).unwrap().0, total),
+            || assert_eq!(season(crate::Sources::default(), &show).unwrap().0, total),
         );
     }
 }
@@ -657,7 +762,12 @@ pub fn tvmaze_season_uses_air_timestamp_before_date_and_obeys_series_end_date() 
                 ])),
                 _ => panic!("{}", r.url()),
             },
-            || assert_eq!(season(&show).unwrap(), (total, BTreeSet::from([1, 2]))),
+            || {
+                assert_eq!(
+                    season(crate::Sources::default(), &show).unwrap(),
+                    (total, BTreeSet::from([1, 2]))
+                )
+            },
         );
     }
 }
@@ -668,7 +778,10 @@ pub fn tmdb_search_propagates_provider_outages() {
         with_http(
             |_| Err("offline"),
             || {
-                assert_eq!(videos("movie", "Film", 1), Err("offline"));
+                assert_eq!(
+                    videos(crate::Sources::default(), "movie", "Film", 1),
+                    Err("offline")
+                );
             },
         )
     });

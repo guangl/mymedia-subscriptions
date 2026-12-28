@@ -1,7 +1,7 @@
 use crate::{
     Result,
     model::{self, matches},
-    network::{client, lookup, read, remote, send, tmdb},
+    network::{client, read, send, tmdb},
     num, rows, s, var,
 };
 use chrono::{DateTime, Datelike, Duration, Utc};
@@ -36,10 +36,8 @@ pub fn terms(t: &str) -> String {
     }
     result
 }
-pub fn source(kind: &str) -> &'static str {
-    if !var("TMDB_API_KEY").is_empty()
-        || !var("MYMEDIA_METADATA_URL").is_empty() && var("MYMEDIA_METADATA_TMDB") == "1"
-    {
+pub fn source(sources: crate::Sources, kind: &str) -> &'static str {
+    if !var("TMDB_API_KEY").is_empty() || sources.tmdb {
         "tmdb"
     } else if kind == "movie" {
         "wikidata"
@@ -47,8 +45,8 @@ pub fn source(kind: &str) -> &'static str {
         "tvmaze"
     }
 }
-pub fn label(kind: &str) -> &'static str {
-    match source(kind) {
+pub fn label(sources: crate::Sources, kind: &str) -> &'static str {
+    match source(sources, kind) {
         "tmdb" => "TMDB",
         "tvmaze" => "TVmaze",
         _ => "Wikidata",
@@ -117,7 +115,7 @@ const FILMS: &[&str] = &[
 ];
 const SERIES: &[&str] = &["Q5398426", "Q1259759", "Q581714", "Q526877", "Q63952888"];
 const WIKI: &str = "https://www.wikidata.org/w/api.php";
-pub fn wiki(query: &str, op: Value) -> Result<Vec<Value>> {
+pub fn wiki(sources: crate::Sources, query: &str, op: Value) -> Result<Vec<Value>> {
     let aliases = op["op"] == "wiki_series";
     let classes = if aliases { SERIES } else { FILMS }
         .iter()
@@ -137,7 +135,7 @@ pub fn wiki(query: &str, op: Value) -> Result<Vec<Value>> {
         ),
         _ => format!("\"{text}\" haswbstatement:{classes}"),
     };
-    let data = lookup(
+    let data = sources.lookup(
         op,
         client().get(WIKI).query(&[
             ("format", "json"),
@@ -156,7 +154,7 @@ pub fn wiki(query: &str, op: Value) -> Result<Vec<Value>> {
         .collect();
     let mut out = vec![];
     for group in ids.chunks(12) {
-        let data = entities_with_aliases(group, aliases)?;
+        let data = entities_with_aliases(sources, group, aliases)?;
         for id in group {
             let e = &data["entities"][*id];
             if e["id"] == *id && e["claims"].is_object() {
@@ -166,11 +164,11 @@ pub fn wiki(query: &str, op: Value) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
-fn entities(ids: &[&str]) -> Result<Value> {
-    entities_with_aliases(ids, false)
+fn entities(sources: crate::Sources, ids: &[&str]) -> Result<Value> {
+    entities_with_aliases(sources, ids, false)
 }
-fn entities_with_aliases(ids: &[&str], aliases: bool) -> Result<Value> {
-    lookup(
+fn entities_with_aliases(sources: crate::Sources, ids: &[&str], aliases: bool) -> Result<Value> {
+    sources.lookup(
         json!({"op":"wiki_entities","ids":ids,"aliases":aliases}),
         client().get(WIKI).query(&[
             ("format", "json"),
@@ -215,9 +213,9 @@ pub fn film(item: &Value) -> Option<Value> {
         json!({"kind":"movie","ref":format!("wikidata:{}",s(&item["id"])),"title":title,"originalTitle":original,"year":year}),
     )
 }
-pub fn english(show: &Value) -> Option<String> {
+pub fn english(sources: crate::Sources, show: &Value) -> Option<String> {
     let id = s(&show["ref"]).strip_prefix("wikidata:")?;
-    let data = entities(&[id]).ok()?;
+    let data = entities(sources, &[id]).ok()?;
     let item = &data["entities"][id];
     let v = film(item)?;
     let label = s(&item["labels"]["en"]["value"]);
@@ -241,11 +239,11 @@ fn unique_id<'a>(item: &'a Value, property: &str, pattern: &str) -> Option<&'a s
     }
     Some(found)
 }
-fn maze_by_imdb(imdb: &str) -> Result<i64> {
+fn maze_by_imdb(sources: crate::Sources, imdb: &str) -> Result<i64> {
     let req = client()
         .get("https://api.tvmaze.com/lookup/shows")
         .query(&[("imdb", imdb)]);
-    if !var("MYMEDIA_METADATA_URL").is_empty() {
+    if let Some(remote) = sources.metadata {
         return Ok(num(&remote(
             "subscriptions",
             &json!({"op":"maze_lookup","imdb":imdb}),
@@ -262,13 +260,13 @@ fn maze_by_imdb(imdb: &str) -> Result<i64> {
         .and_then(|x| x.parse().ok())
         .ok_or("TVmaze 编号无效")
 }
-fn series_aliases(query: &str, season: i64) -> Result<Vec<Value>> {
+fn series_aliases(sources: crate::Sources, query: &str, season: i64) -> Result<Vec<Value>> {
     static CC: LazyLock<OpenCC> =
         LazyLock::new(|| OpenCC::from_config(BuiltinConfig::T2s).expect("embedded T2S"));
     let query = CC.convert(query);
     let mut out = vec![];
     let mut lookups = 0;
-    for item in wiki(&query, json!({"op":"wiki_series","query":query}))? {
+    for item in wiki(sources, &query, json!({"op":"wiki_series","query":query}))? {
         if !claims(&item, "P31").any(|x| SERIES.contains(&s(&x["id"]))) {
             continue;
         }
@@ -304,12 +302,12 @@ fn series_aliases(query: &str, season: i64) -> Result<Vec<Value>> {
             let id = if !maze.is_empty() {
                 maze.parse().unwrap_or(0)
             } else {
-                maze_by_imdb(imdb).unwrap_or(0)
+                maze_by_imdb(sources, imdb).unwrap_or(0)
             };
             if !(1..1_000_000_000_000).contains(&id) {
                 continue;
             }
-            let Ok(d) = lookup(
+            let Ok(d) = sources.lookup(
                 json!({"op":"maze_show","id":id,"seasons":false}),
                 client().get(format!("https://api.tvmaze.com/shows/{id}")),
             ) else {
@@ -320,7 +318,7 @@ fn series_aliases(query: &str, season: i64) -> Result<Vec<Value>> {
             }
             vec![d]
         } else {
-            let d = lookup(
+            let d = sources.lookup(
                 json!({"op":"maze_shows","query":en}),
                 client()
                     .get("https://api.tvmaze.com/search/shows")
@@ -353,10 +351,10 @@ fn series_aliases(query: &str, season: i64) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn videos(kind: &str, q: &str, season: i64) -> Result<Vec<Value>> {
-    let provider = source(kind);
+fn videos(sources: crate::Sources, kind: &str, q: &str, season: i64) -> Result<Vec<Value>> {
+    let provider = source(sources, kind);
     let mut list = vec![];
-    if !var("MYMEDIA_METADATA_URL").is_empty() {
+    if let Some(remote) = sources.metadata {
         let d = remote(
             "search",
             &json!({"kind":kind,"query":q,"provider":provider,"language":"zh-CN"}),
@@ -388,7 +386,7 @@ fn videos(kind: &str, q: &str, season: i64) -> Result<Vec<Value>> {
             }));
         }
     } else if provider == "wikidata" {
-        list = wiki(q, json!({"op":"wiki_movies","query":q}))?
+        list = wiki(sources, q, json!({"op":"wiki_movies","query":q}))?
             .iter()
             .filter_map(film)
             .collect();
@@ -418,7 +416,7 @@ fn videos(kind: &str, q: &str, season: i64) -> Result<Vec<Value>> {
             .collect();
     }
     if list.is_empty() && provider == "tvmaze" && matches(r"\p{Han}", q) {
-        list = series_aliases(q, season)?;
+        list = series_aliases(sources, q, season)?;
     }
     let mut seen = BTreeSet::new();
     Ok(list
@@ -446,7 +444,7 @@ fn videos(kind: &str, q: &str, season: i64) -> Result<Vec<Value>> {
         })
         .collect())
 }
-pub fn anime(q: &str, season: &Value) -> Result<Vec<Value>> {
+pub fn anime(sources: crate::Sources, q: &str, season: &Value) -> Result<Vec<Value>> {
     let now = Utc::now() + Duration::hours(8);
     let current = i64::from(now.year()) * 4 + i64::from(now.month0() / 3);
     let param = if q.is_empty() {
@@ -520,19 +518,19 @@ pub fn anime(q: &str, season: &Value) -> Result<Vec<Value>> {
     if q.is_empty() && !season.is_null() {
         return Err("该季度新番暂时不可用，请稍后重试");
     }
-    bangumi(q)
+    bangumi(sources, q)
 }
-pub fn bangumi(q: &str) -> Result<Vec<Value>> {
+pub fn bangumi(sources: crate::Sources, q: &str) -> Result<Vec<Value>> {
     let mut out = vec![];
     let d = if q.is_empty() {
-        lookup(
+        sources.lookup(
             json!({"op":"bangumi_calendar"}),
             client().get("https://api.bgm.tv/calendar"),
         )?
     } else {
         let mut url = reqwest::Url::parse("https://api.bgm.tv/search/subject/").unwrap();
         url.path_segments_mut().unwrap().pop_if_empty().push(q);
-        lookup(
+        sources.lookup(
             json!({"op":"bangumi_search","query":q}),
             client().get(url).query(&[("type", "2")]),
         )?
@@ -564,18 +562,18 @@ pub fn decimal_series(query: &str) -> Option<String> {
 
 /// Resolve an original title before acquiring the state writer. Do not use
 /// search result order to decide between remakes or different media types.
-pub fn original(input: &Value) -> Result<Value> {
+pub fn original(sources: crate::Sources, input: &Value) -> Result<Value> {
     resolve_original(input, |query| {
         // The metadata gateway exposes original Bangumi titles directly.
         // Calendar enrichment and title translation are unnecessary here.
-        if query["kind"] == "anime" && !var("MYMEDIA_METADATA_URL").is_empty() {
-            return bangumi(s(&query["q"])).map(Value::Array);
+        if query["kind"] == "anime" && sources.metadata.is_some() {
+            return bangumi(sources, s(&query["q"])).map(Value::Array);
         }
-        discover(query)
+        discover(sources, query)
     })
 }
 
-fn resolve_original(input: &Value, search: fn(&Value) -> Result<Value>) -> Result<Value> {
+fn resolve_original(input: &Value, search: impl Fn(&Value) -> Result<Value>) -> Result<Value> {
     let title = s(&input["originalTitle"]).trim();
     if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
         return Err("请输入作品原名");
@@ -641,11 +639,15 @@ fn resolve_original(input: &Value, search: fn(&Value) -> Result<Value>) -> Resul
     }
 }
 
-pub fn discover(b: &Value) -> Result<Value> {
-    discover_with_calendar(b, &crate::anime::weekly)
+pub fn discover(sources: crate::Sources, b: &Value) -> Result<Value> {
+    discover_with_calendar(sources, b, &crate::anime::weekly)
 }
 
-pub fn discover_with_calendar(b: &Value, weekly: &dyn Fn() -> Vec<Value>) -> Result<Value> {
+pub fn discover_with_calendar(
+    sources: crate::Sources,
+    b: &Value,
+    weekly: &dyn Fn() -> Vec<Value>,
+) -> Result<Value> {
     let kind = s(&b["kind"]);
     let q = s(&b["q"]).trim();
     if q.chars().count() > 120 || q.chars().any(char::is_control) {
@@ -665,7 +667,7 @@ pub fn discover_with_calendar(b: &Value, weekly: &dyn Fn() -> Vec<Value>) -> Res
     }
     #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
-        return Ok(crate::tests::discover(kind, q, season));
+        return Ok(crate::tests::discover(sources, kind, q, season));
     }
     let mut names = vec![q.to_string()];
     let stripped = terms(q);
@@ -678,33 +680,33 @@ pub fn discover_with_calendar(b: &Value, weekly: &dyn Fn() -> Vec<Value>) -> Res
             let current = i64::from(now.year()) * 4 + i64::from(now.month0() / 3);
             let mut entries =
                 if name.is_empty() && (b["season"].is_null() || b["season"] == current) {
-                    crate::anime::calendar(current, &b["season"], weekly())?
+                    crate::anime::calendar(sources, current, &b["season"], weekly())?
                 } else {
-                    anime(&name, &b["season"])?
+                    anime(sources, &name, &b["season"])?
                 };
-            crate::anime::localize(&mut entries);
+            crate::anime::localize(sources, &mut entries);
             entries
         } else if name.is_empty() {
             vec![]
         } else {
-            videos(kind, &name, season)?
+            videos(sources, kind, &name, season)?
         };
         if !result.is_empty() {
             return Ok(json!(result));
         }
     }
     if kind == "series"
-        && source(kind) == "tvmaze"
+        && source(sources, kind) == "tvmaze"
         && let Some(title) = decimal_series(q)
     {
-        let mut candidates = videos(kind, &title, season)?;
+        let mut candidates = videos(sources, kind, &title, season)?;
         candidates.retain(|row| row["title"] == title || row["originalTitle"] == title);
         return Ok(json!(candidates));
     }
     Ok(json!([]))
 }
-pub fn maze_show(id: i64) -> Result<Value> {
-    let v = lookup(
+pub fn maze_show(sources: crate::Sources, id: i64) -> Result<Value> {
+    let v = sources.lookup(
         json!({"op":"maze_show","id":id,"seasons":true}),
         client().get(format!("https://api.tvmaze.com/shows/{id}?embed=seasons")),
     )?;
@@ -713,20 +715,24 @@ pub fn maze_show(id: i64) -> Result<Value> {
     }
     Ok(v)
 }
-pub fn season(show: &Value) -> Result<(i64, BTreeSet<i64>)> {
+pub fn season(sources: crate::Sources, show: &Value) -> Result<(i64, BTreeSet<i64>)> {
     #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
         return Ok((3, BTreeSet::from([1, 2])));
     }
-    episodes(show, &mut BTreeMap::new())
+    episodes(sources, show, &mut BTreeMap::new())
 }
-pub fn episode_names(show: &Value) -> Result<BTreeMap<i64, String>> {
+pub fn episode_names(sources: crate::Sources, show: &Value) -> Result<BTreeMap<i64, String>> {
     let mut names = BTreeMap::new();
-    let (_, aired) = episodes(show, &mut names)?;
+    let (_, aired) = episodes(sources, show, &mut names)?;
     names.retain(|n, _| aired.contains(n));
     Ok(names)
 }
-fn episodes(show: &Value, names: &mut BTreeMap<i64, String>) -> Result<(i64, BTreeSet<i64>)> {
+fn episodes(
+    sources: crate::Sources,
+    show: &Value,
+    names: &mut BTreeMap<i64, String>,
+) -> Result<(i64, BTreeSet<i64>)> {
     let err = "无法核实该季已播集数，稍后再试";
     let (provider, id) = s(&show["ref"]).split_once(':').ok_or(err)?;
     let id = id.parse::<i64>().map_err(|_| err)?;
@@ -734,7 +740,7 @@ fn episodes(show: &Value, names: &mut BTreeMap<i64, String>) -> Result<(i64, BTr
     let movie_db = provider == "tmdb";
     let (episodes, expected, closed) = if movie_db {
         let path = format!("season/{sn}");
-        let d = lookup(
+        let d = sources.lookup(
             json!({"op":"tmdb_season","id":id,"season":sn,"detail":false}),
             tmdb(&format!("tv/{id}")).query(&[("append_to_response", &path)]),
         )?;
@@ -750,7 +756,7 @@ fn episodes(show: &Value, names: &mut BTreeMap<i64, String>) -> Result<(i64, BTr
         let detail = if d[&path].is_object() {
             d[&path].clone()
         } else {
-            lookup(
+            sources.lookup(
                 json!({"op":"tmdb_season","id":id,"season":sn,"detail":true}),
                 tmdb(&format!("tv/{id}/{path}")),
             )?
@@ -764,7 +770,7 @@ fn episodes(show: &Value, names: &mut BTreeMap<i64, String>) -> Result<(i64, BTr
             d["status"] == "Ended" || d["status"] == "Canceled",
         )
     } else {
-        let d = maze_show(id)?;
+        let d = maze_show(sources, id)?;
         let Some(item) = rows(&d["_embedded"]["seasons"])
             .iter()
             .find(|x| x["number"] == sn)
@@ -773,7 +779,7 @@ fn episodes(show: &Value, names: &mut BTreeMap<i64, String>) -> Result<(i64, BTr
         };
         let uid = item["id"].as_u64().ok_or(err)?;
         (
-            lookup(
+            sources.lookup(
                 json!({"op":"maze_episodes","id":uid}),
                 client().get(format!("https://api.tvmaze.com/seasons/{uid}/episodes")),
             )?,
@@ -823,7 +829,7 @@ fn episodes(show: &Value, names: &mut BTreeMap<i64, String>) -> Result<(i64, BTr
     Ok((total, aired))
 }
 
-pub fn seasons(reference: &str) -> Result<Vec<i64>> {
+pub fn seasons(sources: crate::Sources, reference: &str) -> Result<Vec<i64>> {
     if !matches(r"^(tmdb|tvmaze):[1-9][0-9]{0,11}$", reference) {
         return Err("无效的剧集编号");
     }
@@ -835,12 +841,12 @@ pub fn seasons(reference: &str) -> Result<Vec<i64>> {
     let id = id.parse::<i64>().unwrap();
     let tm = provider == "tmdb";
     let d = if tm {
-        lookup(
+        sources.lookup(
             json!({"op":"tmdb_season","id":id,"season":1,"detail":false}),
             tmdb(&format!("tv/{id}")).query(&[("append_to_response", "season/1")]),
         )?
     } else {
-        maze_show(id)?
+        maze_show(sources, id)?
     };
     if d["id"] != id {
         return Err("剧集编号不匹配");

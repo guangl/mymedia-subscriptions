@@ -1,7 +1,7 @@
 use crate::{
     Result, catalog,
     model::{self, matches},
-    network::{client, lookup, text, tmdb},
+    network::{client, text, tmdb},
     num, rows, s,
 };
 use regex::Regex;
@@ -115,7 +115,7 @@ fn database_url(key: &str) -> Result<String> {
     Ok(format!("https://www.javdatabase.com/idols/{key}/"))
 }
 
-pub fn search(kind: &str, q: &str) -> Result<Value> {
+pub fn search(sources: crate::Sources, kind: &str, q: &str) -> Result<Value> {
     #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
         return Ok(crate::tests::persons(kind, q));
@@ -154,16 +154,16 @@ pub fn search(kind: &str, q: &str) -> Result<Value> {
         }
         return Ok(json!(list));
     }
-    match catalog::source(kind) {
+    match catalog::source(sources, kind) {
         "wikidata" => {
-            for e in catalog::wiki(q, json!({"op":"wiki_people","query":q}))? {
+            for e in catalog::wiki(sources, q, json!({"op":"wiki_people","query":q}))? {
                 if catalog::claims(&e, "P31").any(|x| x["id"] == "Q5") {
                     list.push(json!({"name":catalog::localized(&e,"labels"),"ref":format!("wikidata:{}",s(&e["id"])),"hint":catalog::localized(&e,"descriptions")}))
                 }
             }
         }
         "tvmaze" => {
-            let data = lookup(
+            let data = sources.lookup(
                 json!({"op":"maze_people","query":q}),
                 client()
                     .get("https://api.tvmaze.com/search/people")
@@ -180,7 +180,7 @@ pub fn search(kind: &str, q: &str) -> Result<Value> {
             }
         }
         _ => {
-            let data = lookup(
+            let data = sources.lookup(
                 json!({"op":"tmdb_people","query":q}),
                 tmdb("search/person").query(&[("query", q), ("include_adult", "false")]),
             )?;
@@ -318,7 +318,12 @@ pub fn private_works(
     }
     Err(err)
 }
-pub fn credits(rule: &Value, _refresh: bool, aliases: &mut Value) -> Result<Vec<Value>> {
+pub fn credits(
+    sources: crate::Sources,
+    rule: &Value,
+    _refresh: bool,
+    aliases: &mut Value,
+) -> Result<Vec<Value>> {
     let kind = s(&rule["kind"]);
     let director = rule["role"] == "director";
     let reference = s(&rule["ref"]);
@@ -336,6 +341,7 @@ pub fn credits(rule: &Value, _refresh: bool, aliases: &mut Value) -> Result<Vec<
     }
     if provider == "wikidata" {
         for item in catalog::wiki(
+            sources,
             key,
             json!({"op":"wiki_credits","id":key,"director":director}),
         )? {
@@ -356,7 +362,7 @@ pub fn credits(rule: &Value, _refresh: bool, aliases: &mut Value) -> Result<Vec<
             } else {
                 "castcredits?embed=show"
             };
-            let data = lookup(
+            let data = sources.lookup(
                 json!({"op":"maze_credits","id":id,"guest":guest}),
                 client().get(format!("https://api.tvmaze.com/people/{id}/{path}")),
             )?;
@@ -378,7 +384,7 @@ pub fn credits(rule: &Value, _refresh: bool, aliases: &mut Value) -> Result<Vec<
             }
         }
         for (uid, confirmed) in shows.into_iter().rev().take(10) {
-            let v = catalog::maze_show(uid)?;
+            let v = catalog::maze_show(sources, uid)?;
             if !matches!(s(&v["type"]), "Scripted" | "Animation") {
                 continue;
             }
@@ -395,7 +401,7 @@ pub fn credits(rule: &Value, _refresh: bool, aliases: &mut Value) -> Result<Vec<
     } else {
         let movie = kind == "movie";
         let path = if movie { "movie_credits" } else { "tv_credits" };
-        let data = lookup(
+        let data = sources.lookup(
             json!({"op":"tmdb_credits","id":id,"movie":movie}),
             tmdb(&format!("person/{id}")).query(&[("append_to_response", path)]),
         )?;
@@ -442,7 +448,7 @@ pub fn credits(rule: &Value, _refresh: bool, aliases: &mut Value) -> Result<Vec<
             {
                 continue;
             }
-            let credit = lookup(
+            let credit = sources.lookup(
                 json!({"op":"tmdb_credit","id":key}),
                 tmdb(&format!("credit/{key}")),
             )?;

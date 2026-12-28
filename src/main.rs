@@ -1,7 +1,7 @@
 //! Stateless ConnectRPC endpoint. Scheduling and writes belong to MyMedia.
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
 use mymedia::subscriptions::v1::{ExecuteRequest, ExecuteResponse, SubscriptionsService};
-use mymedia_subscriptions::{catalog, feeds, releases};
+use mymedia_subscriptions::{Sources, catalog, feeds, releases};
 use serde_json::{Value, json};
 use std::{env, sync::Arc};
 use subtle::ConstantTimeEq;
@@ -18,14 +18,14 @@ fn lookup(action: &str, input: &str) -> Result<Value, &'static str> {
     let text = |key: &str| body[key].as_str().unwrap_or_default();
     match action {
         "capabilities" => Ok(json!({"discovery":true,"stateful":false})),
-        "discover" => catalog::discover(&body),
-        "original" => catalog::original(&body),
-        "seasons" => Ok(json!({"seasons":catalog::seasons(text("ref"))?})),
+        "discover" => catalog::discover(Sources::default(), &body),
+        "original" => catalog::original(Sources::default(), &body),
+        "seasons" => Ok(json!({"seasons":catalog::seasons(Sources::default(), text("ref"))?})),
         "torrent" => feeds::torrent(text("source").trim()),
         "resources" if matches!(text("kind"), "movie" | "series") => {
-            let mut show = catalog::original(&body)?;
+            let mut show = catalog::original(Sources::default(), &body)?;
             show["season"] = body["season"].take();
-            releases::search("", &mut show).map(Value::Array)
+            releases::search(Sources::default(), "", &mut show).map(Value::Array)
         }
         _ => Err("此端点只提供资源查询，订阅和下载由片屿主服务管理"),
     }

@@ -25,29 +25,12 @@ jobs:
         with:
           path: subscriptions
           persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          repository: guangl/mymedia-metadata
-          path: subscriptions/.metadata
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: subscriptions
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg jq
-          rustup toolchain install nightly-2026-12-20 --profile minimal --component llvm-tools-preview
-          cargo install cargo-llvm-cov --locked --version 0.8.7
-          cargo build --locked --manifest-path .metadata/Cargo.toml
-          export MYMEDIA_TEST_METADATA_BIN="$PWD/.metadata/target/debug/mymedia-metadata"
-          bash ci/coverage.sh
+      - run: bash ci/coverage.sh
       - name: Verify Rust container entry point and ConnectRPC contract
         run: bash ci/image.sh
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: coverage
-          path: subscriptions/coverage/
 
   release-image:
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')

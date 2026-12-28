@@ -1,7 +1,6 @@
-use super::{client, fetch, public, remote, text, tmdb, validate_addresses};
-use crate::support::{reply, with_env, with_http};
+use super::{client, fetch, public, text, tmdb, validate_addresses};
+use crate::support::{with_env, with_http};
 use axum::http::Response;
-use serde_json::{Value, json};
 
 #[cfg_attr(test, test)]
 pub fn rejects_private_reserved_and_mixed_dns_answers() {
@@ -70,45 +69,7 @@ pub fn rejects_rate_limits_redirects_oversized_and_invalid_content() {
 }
 
 #[cfg_attr(test, test)]
-pub fn validates_metadata_origin_before_authorizing() {
-    let check = || {
-        assert_eq!(
-            remote("search", &Value::Null),
-            Err("请检查元数据服务地址和令牌")
-        )
-    };
-    check();
-    assert!(remote("unknown", &Value::Null).is_err());
-    with_env(
-        &[
-            ("MYMEDIA_METADATA_TOKEN", "demo"),
-            ("MYMEDIA_METADATA_URL", "https://fixture.invalid"),
-        ],
-        || {
-            for envelope in [json!({}), json!({"resultJson":"invalid"})] {
-                with_http(
-                    move |_| reply(envelope.clone()),
-                    || assert_eq!(remote("search", &Value::Null), Err("元数据响应无效")),
-                );
-            }
-        },
-    );
-    for url in [
-        "ftp://host",
-        "https://user@host",
-        "https://:pass@host",
-        "https://host/path",
-        "https://host/?x",
-        "https://host/#x",
-    ] {
-        with_env(
-            &[
-                ("MYMEDIA_METADATA_TOKEN", "demo"),
-                ("MYMEDIA_METADATA_URL", url),
-            ],
-            check,
-        );
-    }
+pub fn tmdb_authorization_uses_the_configured_key_format() {
     for key in ["a".repeat(32), "g".repeat(32), "Bearer token".to_string()] {
         let request = with_env(&[("TMDB_API_KEY", &key)], || {
             tmdb("search/movie").build().unwrap()

@@ -255,12 +255,17 @@ pub fn retains_only_safe_unique_public_magnets_and_matching_provider_ids() {
         || {
             let mut show = movie();
             show["originalTitle"] = json!("oCean");
-            let found = search("javdb-javbus", &mut show).unwrap();
+            let found = search(crate::Sources::default(), "javdb-javbus", &mut show).unwrap();
             assert_eq!(found,json!([{"title":title,"url":magnet("b"),"score":0,"size":123,"seeders":4},{"title":title,"url":magnet("c"),"score":0,"size":7}]).as_array().unwrap().clone());
         },
     );
     with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
-        assert_eq!(search("javdb-javbus", &mut movie()).unwrap().len(), 2)
+        assert_eq!(
+            search(crate::Sources::default(), "javdb-javbus", &mut movie())
+                .unwrap()
+                .len(),
+            2
+        )
     });
 }
 
@@ -282,11 +287,19 @@ pub fn retries_with_verified_wikidata_english_alias_only_when_empty() {
         },
         || {
             let mut row = json!({"kind":"movie","title":"海洋","year":2024,"ref":"wikidata:Q42"});
-            assert_eq!(search("javdb-javbus", &mut row).unwrap().len(), 1);
+            assert_eq!(
+                search(crate::Sources::default(), "javdb-javbus", &mut row)
+                    .unwrap()
+                    .len(),
+                1
+            );
             assert_eq!(row["_english"], "Ocean");
             let mut other = movie();
             other["title"] = json!("Other");
-            assert_eq!(search("javdb-javbus", &mut other), Ok(vec![]));
+            assert_eq!(
+                search(crate::Sources::default(), "javdb-javbus", &mut other),
+                Ok(vec![])
+            );
         },
     );
 }
@@ -333,13 +346,21 @@ pub fn private_detail_requires_matching_link_page_and_release_codes() {
         || {
             let mut show = private();
             assert_eq!(
-                search("javdb-javbus", &mut show).unwrap()[0]["url"],
+                search(crate::Sources::default(), "javdb-javbus", &mut show).unwrap()[0]["url"],
                 magnet("b")
             );
             show["_exclude"] = json!(["b".repeat(40)]);
-            assert_eq!(search("javdb-javbus", &mut show), Ok(vec![]));
+            assert_eq!(
+                search(crate::Sources::default(), "javdb-javbus", &mut show),
+                Ok(vec![])
+            );
             with_env(&[("AV_SOURCE", "multi")], || {
-                assert_eq!(search("multi", &mut private()).unwrap().len(), 1)
+                assert_eq!(
+                    search(crate::Sources::default(), "multi", &mut private())
+                        .unwrap()
+                        .len(),
+                    1
+                )
             });
         },
     );
@@ -362,7 +383,7 @@ fn with_private_root(test: impl FnOnce()) {
 pub fn private_source_modes_check_mount_and_reject_invalid_results() {
     with_env(&[("AV_SOURCE", "unknown")], || {
         assert_eq!(
-            search("unknown", &mut private()),
+            search(crate::Sources::default(), "unknown", &mut private()),
             Err("私密订阅来源配置无效，请检查 AV_SOURCE")
         )
     });
@@ -380,7 +401,8 @@ pub fn private_source_modes_check_mount_and_reject_invalid_results() {
                 )
             },
             || {
-                let rows = search("torrents-csv", &mut private()).unwrap();
+                let rows =
+                    search(crate::Sources::default(), "torrents-csv", &mut private()).unwrap();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0]["url"], magnet("b"));
             },
@@ -423,7 +445,7 @@ pub fn private_sources_retry_cold_results_and_skip_excluded_or_unsafe_rows() {
             || {
                 let mut row = private();
                 row["_exclude"] = json!(["e".repeat(40)]);
-                let rows = search("multi", &mut row).unwrap();
+                let rows = search(crate::Sources::default(), "multi", &mut row).unwrap();
                 assert_eq!(rows.len(), 4);
                 for (item, id) in rows.iter().zip(["a", "b", "c", "d"]) {
                     assert_eq!(item["url"], magnet(id));

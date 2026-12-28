@@ -1,8 +1,8 @@
 //! Calendar, title localization and periodic episode metadata.
 use crate::{
     Result, catalog, merge, model,
-    network::{client, lookup, read, remote, text, translate},
-    num, rows, s, var,
+    network::{client, read, text},
+    num, rows, s,
 };
 use chrono::{Duration, Utc};
 use ferrous_opencc::{OpenCC, config::BuiltinConfig};
@@ -74,8 +74,13 @@ pub fn weekly() -> Vec<Value> {
         .map(|html| parse_week(&html))
         .unwrap_or_default()
 }
-pub fn calendar(current: i64, season: &Value, mut slots: Vec<Value>) -> Result<Vec<Value>> {
-    let catalogue = catalog::anime("", &json!(current));
+pub fn calendar(
+    sources: crate::Sources,
+    current: i64,
+    season: &Value,
+    mut slots: Vec<Value>,
+) -> Result<Vec<Value>> {
+    let catalogue = catalog::anime(sources, "", &json!(current));
     if !season.is_null() {
         let mut items = catalogue?;
         for row in &mut items {
@@ -89,7 +94,7 @@ pub fn calendar(current: i64, season: &Value, mut slots: Vec<Value>) -> Result<V
         return Ok(items);
     }
     if slots.is_empty() {
-        slots = catalog::bangumi("")?;
+        slots = catalog::bangumi(sources, "")?;
     }
     let catalogue = catalogue.unwrap_or_default();
     for slot in &mut slots {
@@ -116,7 +121,7 @@ fn chinese(t: &str) -> bool {
         LazyLock::new(|| Regex::new(r"[\p{Katakana}\p{Hiragana}]").unwrap());
     HAN.is_match(t) && !KANA.is_match(t)
 }
-pub fn localize(items: &mut [Value]) {
+pub fn localize(sources: crate::Sources, items: &mut [Value]) {
     static CC: LazyLock<OpenCC> =
         LazyLock::new(|| OpenCC::from_config(BuiltinConfig::T2s).expect("embedded T2S"));
     let separator = Regex::new(r"\s+[/／]\s+").unwrap();
@@ -137,6 +142,9 @@ pub fn localize(items: &mut [Value]) {
             pending.entry(raw).or_default().push(i)
         }
     }
+    let Some(translate) = sources.translate else {
+        return;
+    };
     let names = pending.keys().collect::<Vec<_>>();
     for batch in names.chunks(24) {
         let Ok(v) = translate(batch) else { break };
@@ -154,14 +162,14 @@ pub fn localize(items: &mut [Value]) {
         }
     }
 }
-fn subject(id: i64) -> Result<Value> {
-    if var("MYMEDIA_METADATA_URL").is_empty() {
-        read(client().get(format!("https://api.bgm.tv/v0/subjects/{id}")))
-    } else {
+fn subject(sources: crate::Sources, id: i64) -> Result<Value> {
+    if let Some(remote) = sources.metadata {
         remote(
             "document",
             &json!({"provider":"bangumi","movie":false,"language":"zh-CN","operation":{"work":{"id":id.to_string(),"basic":true}}}),
         )
+    } else {
+        read(client().get(format!("https://api.bgm.tv/v0/subjects/{id}")))
     }
 }
 /// One response from the catalogue. Scheduling and renewal are host decisions.
@@ -172,9 +180,9 @@ pub struct EpisodeData {
     pub sequels: Vec<(i64, String)>,
 }
 
-pub fn episodes(id: i64, include_sequels: bool) -> Result<EpisodeData> {
-    let doc = subject(id)?;
-    let eps = lookup(
+pub fn episodes(sources: crate::Sources, id: i64, include_sequels: bool) -> Result<EpisodeData> {
+    let doc = subject(sources, id)?;
+    let eps = sources.lookup(
         json!({"op":"bangumi_episodes","id":id}),
         client().get(format!(
             "https://api.bgm.tv/v0/episodes?subject_id={id}&type=0&limit=100"
@@ -196,7 +204,7 @@ pub fn episodes(id: i64, include_sequels: bool) -> Result<EpisodeData> {
         .collect::<Vec<_>>();
     let mut sequels = Vec::new();
     if include_sequels {
-        let related = lookup(
+        let related = sources.lookup(
             json!({"op":"bangumi_related","id":id}),
             client().get(format!("https://api.bgm.tv/v0/subjects/{id}/subjects")),
         )?;
@@ -209,7 +217,7 @@ pub fn episodes(id: i64, include_sequels: bool) -> Result<EpisodeData> {
             if bgm <= 0 || bgm == id {
                 continue;
             }
-            let sequel = subject(bgm)?;
+            let sequel = subject(sources, bgm)?;
             if sequel["platform"] != "TV" {
                 continue;
             }

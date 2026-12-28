@@ -480,7 +480,7 @@ fn private_index(show: &Value, mode: &str) -> Result<Vec<Value>> {
         Err("私密索引暂时不可用")
     }
 }
-pub fn search(mode: &str, show: &mut Value) -> Result<Vec<Value>> {
+pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<Vec<Value>> {
     #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
         return Ok(crate::tests::releases(show));
@@ -506,7 +506,7 @@ pub fn search(mode: &str, show: &mut Value) -> Result<Vec<Value>> {
                 if !source.is_empty() {
                     break;
                 }
-                if let Some(alias) = english(show) {
+                if let Some(alias) = english(sources, show) {
                     show["_english"] = json!(alias)
                 }
             }
