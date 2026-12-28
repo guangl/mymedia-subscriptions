@@ -563,7 +563,7 @@ pub fn decimal_series(query: &str) -> Option<String> {
 /// Resolve an original title before acquiring the state writer. Do not use
 /// search result order to decide between remakes or different media types.
 pub fn original(sources: crate::Sources, input: &Value) -> Result<Value> {
-    resolve_original(input, |query| {
+    resolve_original(input, &|query| {
         // The metadata gateway exposes original Bangumi titles directly.
         // Calendar enrichment and title translation are unnecessary here.
         if query["kind"] == "anime" && sources.metadata.is_some() {
@@ -573,7 +573,7 @@ pub fn original(sources: crate::Sources, input: &Value) -> Result<Value> {
     })
 }
 
-fn resolve_original(input: &Value, search: impl Fn(&Value) -> Result<Value>) -> Result<Value> {
+fn resolve_original(input: &Value, search: &dyn Fn(&Value) -> Result<Value>) -> Result<Value> {
     let title = s(&input["originalTitle"]).trim();
     if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
         return Err("请输入作品原名");

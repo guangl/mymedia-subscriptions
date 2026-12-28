@@ -798,13 +798,13 @@ pub fn only_an_exact_unambiguous_original_can_create_a_subscription() {
         json!({"originalTitle":"X","year":-1}),
         json!({"originalTitle":"X","season":0}),
     ] {
-        assert!(super::resolve_original(&invalid, |_| panic!()).is_err());
+        assert!(super::resolve_original(&invalid, &|_| panic!()).is_err());
     }
     assert_eq!(
-        super::resolve_original(&json!({"originalTitle":"Demo"}), |_| Err("down")),
+        super::resolve_original(&json!({"originalTitle":"Demo"}), &|_| Err("down")),
         Err("down")
     );
-    let dated=super::resolve_original(&json!({"originalTitle":"X","year":2020,"kind":"movie"}),|_|Ok(json!([{"title":"X","kind":"series"},{"title":"X","date":"2020-02-01","kind":"movie"}]))).unwrap();
+    let dated=super::resolve_original(&json!({"originalTitle":"X","year":2020,"kind":"movie"}),&|_|Ok(json!([{"title":"X","kind":"series"},{"title":"X","date":"2020-02-01","kind":"movie"}]))).unwrap();
     assert_eq!(dated["date"], "2020-02-01");
     let search = |query: &Value| {
         if query["kind"] == "movie" {
@@ -817,15 +817,15 @@ pub fn only_an_exact_unambiguous_original_can_create_a_subscription() {
             Ok(json!([]))
         }
     };
-    assert!(super::resolve_original(&json!({"originalTitle":"Demo Beacon"}), search).is_err());
-    assert!(super::resolve_original(&json!({"originalTitle":"Demo"}), search).is_err());
+    assert!(super::resolve_original(&json!({"originalTitle":"Demo Beacon"}), &search).is_err());
+    assert!(super::resolve_original(&json!({"originalTitle":"Demo"}), &search).is_err());
     let found = super::resolve_original(
         &json!({"originalTitle":"ＤＥＭＯ   beacon","year":2026}),
-        search,
+        &search,
     )
     .unwrap();
     assert_eq!(found["ref"], "tmdb:1");
     let found =
-        super::resolve_original(&json!({"originalTitle":"Demo Beacon II"}), search).unwrap();
+        super::resolve_original(&json!({"originalTitle":"Demo Beacon II"}), &search).unwrap();
     assert_eq!(found["ref"], "tmdb:3");
 }

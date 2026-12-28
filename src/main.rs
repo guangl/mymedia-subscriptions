@@ -24,7 +24,9 @@ fn lookup(action: &str, input: &str) -> Result<Value, &'static str> {
         "torrent" => feeds::torrent(text("source").trim()),
         "resources" if matches!(text("kind"), "movie" | "series") => {
             let mut show = catalog::original(Sources::default(), &body)?;
-            show["season"] = body["season"].take();
+            if body["season"].is_i64() {
+                show["season"] = body["season"].take();
+            }
             releases::search(Sources::default(), "", &mut show).map(Value::Array)
         }
         _ => Err("此端点只提供资源查询，订阅和下载由片屿主服务管理"),
