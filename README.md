@@ -3,12 +3,15 @@
 [![持续集成](https://github.com/guangl/mymedia-subscriptions/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guangl/mymedia-subscriptions/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-2024-934729)](Cargo.toml)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-2767bc)](LICENSE)
+[![正式版](https://img.shields.io/github/v/release/guangl/mymedia-subscriptions)](https://github.com/guangl/mymedia-subscriptions/releases/latest)
 
 跟踪番剧、电影和电视剧的更新，检查缺集，把下载任务交给下载器，并在核验后将文件送入片库。服务、迁移工具和回归测试均使用 Rust，运行时无需 Python。
 
 通过[片屿](https://github.com/guangl/my-media)的 Web、Mac 或 iPhone 客户端管理订阅。客户端只连接片屿，片屿用服务令牌转发请求，下载器凭据保存在订阅端。也可以直接调用 HTTP 接口。
 
 [快速开始](#运行) · [部署条件](#部署条件) · [番剧订阅](#番剧订阅) · [回归与覆盖率](#回归与覆盖率) · [源码导览](#模块)
+
+[完整手册](https://guangl.github.io/mymedia-subscriptions/) · [容器镜像](https://github.com/guangl/mymedia-subscriptions/pkgs/container/mymedia-subscriptions) · [离线下载](https://github.com/guangl/mymedia-subscriptions/releases/latest) · [发布与回退](https://guangl.github.io/mymedia-subscriptions/#release)
 
 [版本记录](CHANGELOG.md) · [使用帮助](SUPPORT.md) · [参与贡献](CONTRIBUTING.md) · [安全政策](SECURITY.md) · [第三方声明](THIRD_PARTY.md)
 
@@ -245,3 +248,5 @@ Web 在「任务 → 运行记录」中展示订阅事件。订阅服务仍通�
 ### 暂停番剧的入库核对
 
 调度开启时，服务按检查间隔核对暂停番剧的本地文件，包括从 ANI-RSS 导入的停用记录。核对沿用原季目录和整理目录的识别规则，不查询发布源、不提交下载、不恢复订阅。已知结束集、末集已入库、范围内没有未忽略的缺集且没有进行中任务时，普通订阅显示「已完成」。升级和续订规则保持暂停。完成仅指订阅范围收齐，不代表整部作品停止播出。
+
+[文档站](docs/)由 [Pages 工作流](.github/workflows/pages.yml)验证并发布。修改后运行 `python3 tests/check_site.py` 和 `node --check docs/site.js`。

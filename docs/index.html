@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="跟踪番剧、电影和电视剧的更新，核对缺集和下载状态，将通过检查的文件交付到片库。">
+  <title>订阅服务使用手册 · MyMedia</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="site.js"></script>
+</head>
+<body>
+<header><div class="rail">
+  <a class="brand" href="#start"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="10" fill="currentColor"/><path d="M8 10h18v16H8zM8 15h18M13 7v5M21 7v5M13 20l3 3 5-5" stroke="white" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>MyMedia <span>订阅服务</span></a>
+  <div class="links"><a href="https://github.com/guangl/mymedia-subscriptions/releases/latest">下载 ↓</a><a href="https://github.com/guangl/mymedia-subscriptions">GitHub ↗</a></div>
+</div></header>
+<div class="rail layout">
+<nav aria-label="文档目录">
+  <strong>使用指南</strong>
+  <a href="#start">概览</a>
+  <a href="#install">启动容器</a>
+  <a href="#auth">接入片屿</a>
+  <strong>接口与示例</strong>
+  <a href="#api"><span class="verb post">POST</span> /api/state</a>
+  <a href="#people"><span class="verb post">POST</span> /api/people</a>
+  <a href="#anime">番剧与缺集</a>
+  <a href="#deploy">正式部署与迁移</a>
+  <strong>维护</strong>
+  <a href="#errors">常见问题</a>
+  <a href="#release">发布与回退</a>
+  <a href="#source">开发与验证</a>
+</nav>
+<main>
+<section id="start">
+  <div class="eyebrow">HTTP API <span>/</span> v1.0.0</div>
+  <h1>订阅服务</h1>
+  <p class="lead">跟踪番剧、电影和电视剧的更新，核对缺集和下载状态，将通过检查的文件交付到片库。</p>
+  <div class="actions"><a class="primary" href="#install">快速开始 <span>↓</span></a><a href="#api">查看请求示例 →</a></div>
+</section>
+<section id="install">
+  <h2>启动容器</h2>
+  <p>先启动一个预览容器，不挂载媒体库或生产状态目录。预览模式关闭调度和下载，手动刷新仍可能访问外部站点。停止容器后试用数据会随之删除。</p>
+  <div class="snippet"><div class="bar">Shell<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>export TOKEN="$(openssl rand -hex 24)"
+docker run --rm -d --name mymedia-subscriptions --cap-drop ALL \
+  -p 127.0.0.1:8879:8879 -e PREVIEW=1 -e TOKEN \
+  ghcr.io/guangl/mymedia-subscriptions:v1.0.0</code></pre></div>
+  <p>支持 Linux AMD64 和 ARM64。请在同一终端尝试下方请求。试用结束后运行 <code>docker stop mymedia-subscriptions</code>。</p>
+</section>
+<section id="auth">
+  <h2>接入片屿</h2>
+  <p>在片屿设置 <code>MYMEDIA_SUBSCRIPTIONS_URL=http://127.0.0.1:8879</code> 和 <code>MYMEDIA_SUBSCRIPTIONS_TOKEN</code>。后者与容器的 <code>TOKEN</code> 一致，至少 16 个字符。跨容器访问时请使用内部服务地址，跨主机请使用 HTTPS。</p>
+  <p>客户端通过片屿管理订阅。独立服务提供 HTTP 接口，访问根地址不会打开网页。下载器凭据只保存在订阅端。</p>
+</section>
+<section id="api">
+  <h2><span class="verb post">POST</span> /api/state</h2>
+  <p>保持启动时的终端环境，读取精简状态。请求使用 Bearer 令牌和 JSON 对象。状态接口可用于检查容器是否就绪。</p>
+  <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/api/state \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"compact": true}'</code></pre></div>
+  <p>预期返回 HTTP 200。先确认 <code>preview</code> 为 true，再查看各项内容。</p>
+  <dl>
+  <div><dt><code>shows / jobs</code></dt><dd>订阅与下载任务。新预览容器中均为空对象。</dd></div>
+  <div><dt><code>people</code></dt><dd>已订阅的人物规则。</dd></div>
+  <div><dt><code>sources</code></dt><dd>电影和电视剧使用的来源。</dd></div>
+  <div><dt><code>pendingMigration</code></dt><dd>存在待迁移的旧记录时，显示待处理数量。</dd></div>
+</dl>
+</section>
+<section id="people">
+  <h2><span class="verb post">POST</span> /api/people</h2>
+  <p>按姓名检索导演。此请求会访问已配置的公共来源。检查结果中的来源编号和作品后，再决定是否添加人物规则。</p>
+  <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/api/people \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"op": "search", "kind": "movie", "role": "director", "q": "示例"}'</code></pre></div>
+  <p>支持电影导演、电影演员和剧集演员。查看作品使用 <code>op=works</code>，需要提供选定的 <code>ref</code>。片屿网关对应路径是 <code>/api/subscriptions/people</code>。</p>
+</section>
+<section id="anime">
+  <h2>番剧与缺集</h2>
+  <p>从片屿的新番日历或搜索结果添加番剧。新旧订阅、导入和补集均不限字幕组。简中字幕等标记用于候选排序，分辨率要求对各组一致。</p>
+  <p>核对作品编号、季号和 RSS 集数偏移。正式调度开启后，番剧和电视剧每 15 分钟复查待补集数。通过片屿网关的 <code>POST /api/subscriptions/backfill</code> 提交单个订阅编号时，请使用 JSON 对象中的 <code>key</code> 字段。预览副本禁止此操作。</p>
+</section>
+<section id="deploy">
+  <h2>正式部署与迁移</h2>
+  <p>请另建正式状态目录，参考 <a href="https://github.com/guangl/mymedia-subscriptions/blob/main/compose.yaml">Compose 配置</a>。只订阅有权获取的内容。先检查挂载和写入权限，再启用调度。</p>
+  <dl>
+  <div><dt><code>STATE</code></dt><dd>持久化状态路径。容器内默认为 /data/state.json。备份整个目录，包括个人 RSS 凭据。</dd></div>
+  <div><dt><code>QB_URL</code></dt><dd>配置 qBittorrent 地址，使用 QB_USER 和 QB_PASSWORD 提供凭据。</dd></div>
+  <div><dt><code>STAGE / QB_STAGE</code></dt><dd>同一份暂存数据在订阅端和下载器中的路径。</dd></div>
+  <div><dt><code>LIBRARY</code></dt><dd>番剧目录。电影和剧集可另配 MOVIE_LIBRARY 和 SERIES_LIBRARY。</dd></div>
+</dl>
+  <p>暂存与各媒体目录必须互相独立。确认真实挂载后，在各根目录设置 <code>user.media-subscriptions-root</code> 扩展属性为 1，或使用普通标记文件 <code>.media-subscriptions-root</code>。</p>
+  <aside>切换前暂停旧调度器并核对下载器已接收的任务。请勿让两个调度器同时写入同一目录。回退时先停新服务，再恢复旧版和对应的完整备份。</aside>
+</section>
+<section id="errors">
+  <h2>常见问题</h2>
+  <dl>
+  <div><dt><code>400</code></dt><dd>查看 detail 字段。预览副本禁止调度和下载，其他操作请检查参数与订阅编号。</dd></div>
+  <div><dt><code>401</code></dt><dd>核对服务令牌、长度和 Bearer 请求头。</dd></div>
+  <div><dt><code>413 / 422</code></dt><dd>提交有效的 JSON 对象，请求体上限为 16 MiB。</dd></div>
+  <div><dt><code>交付停滞</code></dt><dd>先保留原件，核对下载暂存路径、挂载标记、写权限和媒体核验结果。</dd></div>
+</dl>
+  <p>更多排查步骤见<a href="https://github.com/guangl/mymedia-subscriptions/blob/main/SUPPORT.md">使用帮助</a>。请移除凭据、个人路径和私有内容。安全问题请通过<a href="https://github.com/guangl/mymedia-subscriptions/security/advisories/new">私密渠道报告</a>。</p>
+</section>
+<section id="release">
+  <h2>发布与回退</h2>
+  <p>正式版为 <a href="https://github.com/guangl/mymedia-subscriptions/releases/tag/v1.0.0">v1.0.0</a>。<a href="https://github.com/guangl/mymedia-subscriptions/pkgs/container/mymedia-subscriptions">GitHub Packages</a> 的 <code>latest</code> 标签跟随最新正式版。固定部署请使用版本标签，回退时改用先前已验证的版本。</p>
+  <div class="snippet"><div class="bar">Shell<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>docker pull ghcr.io/guangl/mymedia-subscriptions:latest</code></pre></div>
+  <h3>离线安装</h3>
+  <p>在 Release 中下载对应架构的压缩包，先核对 SHA-256 摘要。以下示例适用于 Linux AMD64，ARM64 用户请将文件名中的 amd64 换成 arm64。</p>
+  <div class="snippet"><div class="bar">Shell<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>sha256sum mymedia-subscriptions-1.0.0-linux-amd64.tar.gz
+docker load -i mymedia-subscriptions-1.0.0-linux-amd64.tar.gz</code></pre></div>
+  <p>将<a href="#install">启动命令</a>中的完整镜像地址替换为 <code>mymedia-subscriptions:v1.0.0</code>，保留所需的环境变量和端口映射。</p>
+</section>
+<section id="source">
+  <h2>开发与验证</h2>
+  <p>使用稳定版 Rust，从<a href="https://github.com/guangl/mymedia-subscriptions">源码仓库</a>根目录运行。在 <a href="https://github.com/guangl/mymedia-subscriptions/blob/main/CONTRIBUTING.md">贡献指南</a>中查看完整测试条件和覆盖率要求。</p>
+  <div class="snippet"><div class="bar">Shell<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>cargo test --locked --workspace
+python3 tests/check_site.py
+node --check docs/site.js</code></pre></div>
+  <p>版本标签须与 Cargo.toml 一致。<a href="https://github.com/guangl/mymedia-subscriptions/actions/workflows/ci.yml">发布流程</a>验证代码、容器入口和两种架构的镜像，再上传离线包和多架构清单。正式版同步更新 Git 的 latest 分支。</p>
+</section>
+<footer><a href="https://github.com/guangl/mymedia-subscriptions/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/guangl/mymedia-subscriptions/blob/main/NOTICE">署名声明</a><a href="https://github.com/guangl/mymedia-subscriptions/blob/main/THIRD_PARTY.md">第三方依赖</a><a href="#start">回到顶部 ↑</a></footer>
+</main>
+</div>
+</body>
+</html>
