@@ -1,6 +1,43 @@
-# 媒体订阅服务
+# 片屿订阅服务 · MyMedia Subscriptions
 
-独立 Rust 服务，通过片屿现有 Web、Mac 和 iPhone 管理。客户端只连接片屿。片屿通过固定的服务地址和令牌转发操作，不持有下载器密码。此服务不提供单独的客户端。
+[![持续集成](https://github.com/guangl/mymedia-subscriptions/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guangl/mymedia-subscriptions/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-2024-934729)](Cargo.toml)
+[![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-2767bc)](LICENSE)
+
+跟踪番剧、电影和电视剧的更新，检查缺集，把下载任务交给下载器，并在核验后将文件送入片库。服务、迁移工具和回归测试均使用 Rust，运行时无需 Python。
+
+通过[片屿](https://github.com/guangl/my-media)的 Web、Mac 或 iPhone 客户端管理订阅。客户端只连接片屿，片屿用服务令牌转发请求，下载器凭据保存在订阅端。也可以直接调用 HTTP 接口。
+
+[快速开始](#运行) · [部署条件](#部署条件) · [番剧订阅](#番剧订阅) · [回归与覆盖率](#回归与覆盖率) · [源码导览](#模块)
+
+[版本记录](CHANGELOG.md) · [使用帮助](SUPPORT.md) · [参与贡献](CONTRIBUTING.md) · [安全政策](SECURITY.md) · [第三方声明](THIRD_PARTY.md)
+
+> [!IMPORTANT]
+> 初次试用请用独立目录并开启 `PREVIEW=1`。正式调度会提交下载任务并写入媒体目录。切换旧服务前，先暂停调度并备份完整状态目录。只订阅有权获取的内容。
+
+## 运行
+
+使用稳定版 Rust 和 FFmpeg。以下命令在本机回环地址启动验收副本。请使用新的状态目录，令牌至少 16 个字符。
+
+```sh
+cargo build --locked --release
+export TOKEN="$(openssl rand -hex 24)"
+PREVIEW=1 STATE=data/preview.json \
+  MYMEDIA_BIND=127.0.0.1:8879 target/release/mymedia-subscriptions &
+preview_pid=$!
+```
+
+看到监听提示后，在同一个终端读取精简状态。预期返回 HTTP 200 和 JSON。检查结束后停止预览进程。
+
+```sh
+curl -i http://127.0.0.1:8879/api/state \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"compact":true}'
+kill "$preview_pid"
+wait "$preview_pid"
+```
+
+[服务入口](src/main.rs)提供 `POST /api/{action}`，使用 Bearer 令牌和 JSON。[命令处理](src/commands.rs)与[状态投影](src/snapshot.rs)保留片屿网关的调用方式。正式服务默认读取 `data/state.json`，容器读取 `/data/state.json`。写入时先同步临时文件再原子替换。镜像使用 [subscriptions-healthcheck](healthcheck.sh) 在容器内带令牌调用精简状态接口。原有 Compose 若覆盖了健康检查，请将命令改为 `["CMD", "subscriptions-healthcheck"]`。
 
 ## 共用元数据服务
 
@@ -9,19 +46,6 @@
 电影默认查 Wikidata，电视剧默认查 TVmaze。要优先使用 TMDB，在元数据服务配置 `MYMEDIA_TMDB_API_KEY`，在订阅服务设置 `MYMEDIA_METADATA_TMDB=1`，即可移除订阅侧的 `TMDB_API_KEY`。为兼容现有配置，保留旧密钥也会选用 TMDB，密钥不会发送给元数据服务。已订阅的人物和作品仍按原来源编号查询。
 
 电影和电视剧检索共用 `/v1/search`，返回原名、编号、年份和海报。公开人物、作品关系、季集、中文别名核对、Bangumi 检索与周历走 `/v1/subscriptions`。订阅规则、分季判断、私有来源、资源检索与交付留在订阅进程。配置了服务地址而请求失败时，不会绕过服务直连该公开来源。清空地址并重启可恢复独立直连模式。
-
-## 运行
-
-使用稳定版 Rust 和 FFmpeg。以下命令在本机回环地址启动验收副本。请使用新的状态目录，令牌至少 16 个字符。生产环境沿用原来的 Compose、环境变量和数据卷，切换前先暂停旧调度器并备份完整数据目录。两个进程不能共用同一份状态文件。
-
-```sh
-cargo build --locked --release
-export TOKEN="$(openssl rand -hex 24)"
-PREVIEW=1 STATE=data/preview.json \
-  MYMEDIA_BIND=127.0.0.1:8879 target/release/mymedia-subscriptions
-```
-
-[服务入口](src/main.rs)提供 `POST /api/{action}`，使用 Bearer 令牌和 JSON。[命令处理](src/commands.rs)与[状态投影](src/snapshot.rs)保留片屿网关的调用方式。正式服务默认读取 `data/state.json`，容器读取 `/data/state.json`。写入时先同步临时文件再原子替换。镜像使用 [subscriptions-healthcheck](healthcheck.sh) 在容器内带令牌调用精简状态接口。原有 Compose 若覆盖了健康检查，请将命令改为 `["CMD", "subscriptions-healthcheck"]`。
 
 ## 迅雷 NAS
 
@@ -44,6 +68,8 @@ cargo test --locked --all-targets
 运行完整检查需要 jq、nightly-2026-12-20 的 llvm-tools-preview 和 cargo-llvm-cov 0.8.7。先构建相邻的元数据服务，或设置 `MYMEDIA_TEST_METADATA_BIN` 指向已有的调试程序。
 
 ```sh
+# 独立检出时，先在相邻目录准备元数据服务。已有 ../metadata 时跳过第一行。
+git clone https://github.com/guangl/mymedia-metadata.git ../metadata
 cargo build --locked --manifest-path ../metadata/Cargo.toml
 bash ci/coverage.sh
 ```

@@ -7,9 +7,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.repository_owner }}/mymedia-metadata
+          persist-credentials: false
+          repository: guangl/mymedia-metadata
           path: .metadata
       - uses: Swatinem/rust-cache@v2
       - run: |
