@@ -302,3 +302,76 @@ fn confirmed_deletion_rechecks_all_identities_and_active_jobs_before_commit() {
     assert_eq!(app.command("deleteConfirmed", &batch).unwrap()["ok"], true);
     assert_eq!(app.read()["shows"], json!({"other":anime()}));
 }
+
+#[test]
+fn explicit_subscription_rechecks_finished_work_but_not_a_manual_pause() {
+    let temp = tempdir().unwrap();
+    let app = service(&temp, false, false);
+    with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
+        let request = json!({"kind":"movie","originalTitle":"Test","year":2025});
+        let reply = app.command("subscribe", &request).unwrap();
+        let key = reply["keys"][0].as_str().unwrap();
+        let mut st = app.read();
+        st["shows"][key]["enabled"] = json!(false);
+        app.commit(&st).unwrap();
+        app.command("subscribe", &request).unwrap();
+        assert_eq!(app.read()["shows"][key]["enabled"], false);
+        st["status"][key]["finished"] = json!(true);
+        app.commit(&st).unwrap();
+        app.command("subscribe", &request).unwrap();
+        assert_eq!(app.read()["shows"][key]["enabled"], true);
+        assert_eq!(app.read()["status"][key]["at"], 0);
+        app.command("subscribe", &json!({"kind":"anime","originalTitle":"Show"}))
+            .unwrap();
+        app.command(
+            "subscribe",
+            &json!({"kind":"series","originalTitle":"Test","season":1}),
+        )
+        .unwrap();
+    });
+}
+
+#[test]
+fn seasons_and_receipt_queries_handle_missing_proofs_and_repeat_requests() {
+    let temp = tempdir().unwrap();
+    let app = service(&temp, false, false);
+    let mut st = app.read();
+    st["shows"]["other"] = json!({"kind":"series","ref":"tvmaze:99999","season":1});
+    st["history"]["s"] = json!({"1":{},"2":{"_organized":"test"}});
+    app.commit(&st).unwrap();
+    assert_eq!(
+        app.command("organizedPaths", &json!({})).unwrap(),
+        json!({})
+    );
+    app.command(
+        "save",
+        &json!({"show":{"kind":"anime","title":"Other","bgm":123}}),
+    )
+    .unwrap();
+    with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
+        let series = json!({"kind":"series","originalTitle":"Test"});
+        assert_eq!(app.command("subscribe", &series).unwrap()["added"], 2);
+        assert_eq!(app.command("subscribe", &series).unwrap()["added"], 0);
+        let anime = json!({"kind":"anime","originalTitle":"Test"});
+        app.command("subscribe", &anime).unwrap();
+        assert_eq!(app.command("subscribe", &anime).unwrap()["added"], 0);
+    });
+    with_http(
+        |req| match req.url().path() {
+            "/search/shows" => {
+                reply(json!([{"show":{"name":"Example","id":55,"premiered":"2024-01-01"}}]))
+            }
+            "/shows/55" => reply(json!({"id":55,"_embedded":{"seasons":[]}})),
+            path => panic!("{path}"),
+        },
+        || {
+            assert_eq!(
+                app.command(
+                    "subscribe",
+                    &json!({"kind":"series","originalTitle":"Example"})
+                ),
+                Err("未找到可订阅的正季")
+            )
+        },
+    );
+}

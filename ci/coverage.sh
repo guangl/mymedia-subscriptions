@@ -11,7 +11,7 @@ mkdir -p coverage
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -p subscription-core
-cargo test --locked --bin mymedia-subscriptions --example cutover
+cargo test --locked --lib --example cutover
 for suite in compatibility metadata runtime; do
   cargo test --locked --test "$suite" -- --include-ignored | tee "coverage/$suite.log"
 done

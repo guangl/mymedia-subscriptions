@@ -84,6 +84,8 @@ fn inventory_reads_only_regular_nonempty_files_from_enabled_seasons() {
     });
     let state: Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
     assert_eq!(state["inventory"], json!({"Show/1":["Show S01E01.mkv"]}));
+    symlink(&library, library.join("mirror")).unwrap();
+    assert!(files(&library.join("mirror"), &show).is_err());
     symlink(dir, library.join("Show/Season 2")).unwrap();
     show["season"] = json!(2);
     assert!(files(&library, &show).is_err());

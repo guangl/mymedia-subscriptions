@@ -130,8 +130,8 @@ pub fn validate(v: &Value) -> Result<()> {
     let reference = s(&v["ref"]);
     match s(&v["kind"]) {
         "anime" => {
-            if title.contains(['/', '\\'])
-                || !(0..=7).contains(&num(&v["day"]))
+            // name() already checks separators via intake::title.
+            if !(0..=7).contains(&num(&v["day"]))
                 || !(1..=5000).contains(&num(&v["start"]))
                 || !(0..=5000).contains(&num(&v["end"]))
                 || !(0..=720).contains(&num(&v["wait"]))

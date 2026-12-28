@@ -676,6 +676,23 @@ fn tmdb_search_propagates_provider_outages() {
 
 #[test]
 fn only_an_exact_unambiguous_original_can_create_a_subscription() {
+    for invalid in [
+        json!({}),
+        json!({"originalTitle":"x".repeat(121)}),
+        json!({"originalTitle":"X\nX"}),
+        json!({"originalTitle":"X","kind":5}),
+        json!({"originalTitle":"X","kind":"unknown"}),
+        json!({"originalTitle":"X","year":-1}),
+        json!({"originalTitle":"X","season":0}),
+    ] {
+        assert!(super::resolve_original(&invalid, |_| panic!()).is_err());
+    }
+    assert_eq!(
+        super::resolve_original(&json!({"originalTitle":"Demo"}), |_| Err("down")),
+        Err("down")
+    );
+    let dated=super::resolve_original(&json!({"originalTitle":"X","year":2020,"kind":"movie"}),|_|Ok(json!([{"title":"X","kind":"series"},{"title":"X","date":"2020-02-01","kind":"movie"}]))).unwrap();
+    assert_eq!(dated["date"], "2020-02-01");
     let search = |query: &Value| {
         if query["kind"] == "movie" {
             Ok(json!([

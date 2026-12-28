@@ -118,13 +118,27 @@ fn expected_episodes(show: &Value, previous: &Value, latest: i64, end: i64) -> B
 pub fn review(service: &Service, st: &Value, key: &str, v: &Value) -> Result<Review> {
     let mut show = v.clone();
     let anime = v["kind"] == "anime";
-    let mut have = if service.preview {
+    let mut have = if service.preview
+        || !anime
+            && st["history"][key].is_null()
+            && st["status"][key].is_null()
+            && v["_exclude"].is_null()
+    {
         BTreeSet::new()
     } else {
         delivery::inventory(v)?
     };
     if !anime {
-        have.extend(entries(&st["history"][key]).filter_map(|(n, _)| n.parse::<i64>().ok()))
+        for (ep, receipt) in entries(&st["history"][key]) {
+            if let Ok(n) = ep.parse::<i64>()
+                && (service.preview
+                    || have.contains(&n)
+                    || delivery::present(s(&v["kind"]), receipt)?
+                    || (service.relocated)(receipt)?)
+            {
+                have.insert(n);
+            }
+        }
     } else if service.preview {
         for file in rows(&st["inventory"][format!("{}/{}", s(&v["title"]), v["season"])]) {
             if let Some((sn, n)) = releases::episode(s(file))
@@ -220,6 +234,15 @@ pub fn review(service: &Service, st: &Value, key: &str, v: &Value) -> Result<Rev
             };
             n
         };
+        if downloads::rejected(
+            st,
+            key,
+            n,
+            s(&r["url"]),
+            downloads::magnet(s(&r["url"])).as_deref(),
+        ) {
+            continue;
+        }
         r["n"] = json!(n);
         if r["score"].is_null() {
             r["score"] = json!(releases::rank(s(&r["title"])))
@@ -535,13 +558,14 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
             let mut part = job.clone();
             part["n"] = json!(ep);
             part["_partial"] = json!(!complete);
-            let mut receipt = match delivery::install(&v, &part, &Value::Null, None) {
-                Ok(receipt) => receipt,
-                Err(e) => {
-                    failure = Some(e);
-                    continue;
-                }
-            };
+            let mut receipt =
+                match delivery::install_with(service.organizer, &v, &part, &Value::Null, None) {
+                    Ok(receipt) => receipt,
+                    Err(e) => {
+                        failure = Some(e);
+                        continue;
+                    }
+                };
             let copies = receipt["_copies"].take();
             crate::remove(&mut receipt, "_copies");
             completed_part(st, &job, ep, &receipt["path"], copies);
@@ -563,7 +587,8 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
         if !complete && ready.contains(&n) && st["history"][&key][n.to_string()].is_null() {
             let mut part = job.clone();
             part["_partial"] = json!(true);
-            let mut receipt = delivery::install(&v, &part, &Value::Null, None)?;
+            let mut receipt =
+                delivery::install_with(service.organizer, &v, &part, &Value::Null, None)?;
             job["path"] = receipt["path"].clone();
             job["_copies"] = receipt["_copies"].take();
             crate::remove(&mut receipt, "_copies");
@@ -588,7 +613,14 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
             } else {
                 None
             };
-            delivery::install(&v, &job, &st["history"][&key][n.to_string()], prepared).map(Some)
+            delivery::install_with(
+                service.organizer,
+                &v,
+                &job,
+                &st["history"][&key][n.to_string()],
+                prepared,
+            )
+            .map(Some)
         };
         let mut receipt = match deliver() {
             Ok(None) => {
@@ -606,6 +638,31 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
                 }
                 job["state"] = json!("等待入库");
                 st["jobs"][tag] = job;
+                return Ok(());
+            }
+            Err("正片无法解析") if num(&job["_deliveryRetries"]) < 2 => {
+                job["_deliveryRetries"] = json!(num(&job["_deliveryRetries"]) + 1);
+                merge(
+                    &mut job,
+                    json!({"state":"核验文件","error":"正片无法解析，等待复检"}),
+                );
+                st["jobs"][tag] = job;
+                return Ok(());
+            }
+            Err(reason)
+                if v["enabled"] == true
+                    && !job["_pack"].is_object()
+                    && !rows(&v["skip"]).contains(&job["n"])
+                    && !rows(&v["locked"]).contains(&job["n"])
+                    && matches!(
+                        reason,
+                        "正片无法解析"
+                            | "需要单一正片视频、有效时长和音轨"
+                            | "实测视频分辨率不足，已阻止入库"
+                    ) =>
+            {
+                st["jobs"][tag] = job;
+                downloads::reject(st, tag, reason);
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -626,10 +683,42 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
     finish(st, &key);
     Ok(())
 }
+/// A snapshot from one downloader poll, scoped to one scheduling pass.
+pub struct Round {
+    qb: Qb,
+    tasks: Vec<Value>,
+    pub published: Vec<std::path::PathBuf>,
+}
+
+/// A reviewed candidate set is inert until the host accepts it. Recheck
+/// the subscription and its revision after any asynchronous preparation.
+pub struct Offer {
+    key: String,
+    show: Value,
+    status: Value,
+    picks: BTreeMap<i64, Value>,
+}
+impl Offer {
+    pub fn work(&self) -> &Value {
+        &self.show
+    }
+    pub fn resources(&self) -> impl Iterator<Item = (i64, &str)> {
+        self.picks.iter().map(|(n, r)| (*n, s(&r["url"])))
+    }
+}
+
 impl Service {
-    pub fn cycle(&self) -> Result<()> {
-        if self.preview {
+    pub(crate) fn cycle(&self) -> Result<()> {
+        let Some(round) = self.poll()? else {
             return Ok(());
+        };
+        self.recover(&round)?;
+        self.discover_due(|offer| self.submit(&round, offer, None))
+    }
+
+    pub fn poll(&self) -> Result<Option<Round>> {
+        if self.preview {
+            return Ok(None);
         }
         let start = self.read();
         if let Some(msg) = start["outbox"][0].as_str()
@@ -644,23 +733,22 @@ impl Service {
             }
         }
         if start["live"] != true {
-            return Ok(());
+            return Ok(None);
         }
-        let qb = Qb::connect(15)?;
-        let tasks = qb.tasks()?;
+        let (qb, tasks) = Qb::poll();
+        let mut published = Vec::new();
         {
             let _guard = self.writer.lock().unwrap();
             let mut st = self.read();
             if st["live"] != true {
-                return Ok(());
+                return Ok(None);
             }
             quality::cleanup::tick(self, &qb, &mut st)?;
-            delivery::guard("anime")?;
             for (tag, j) in entries(&start["jobs"]).filter(|(_, j)| active(j)) {
                 if st["jobs"][tag] != *j {
                     continue;
                 }
-                if j["_swap"].is_object() {
+                if j["_swap"].is_object() || !qb.available() && !j["_xl"].is_object() {
                     continue;
                 }
                 if let Err(e) = advance(self, &qb, &mut st, tag, &tasks) {
@@ -673,7 +761,9 @@ impl Service {
                     self.commit(&st)?
                 }
             }
-            if let Some(map) = st["_upgrades"].as_object_mut() {
+            if qb.available()
+                && let Some(map) = st["_upgrades"].as_object_mut()
+            {
                 for j in map.values_mut() {
                     let _ = quality::update(j, &tasks);
                 }
@@ -681,8 +771,36 @@ impl Service {
             if st != self.read() {
                 self.commit(&st)?
             }
+            for (key, receipts) in entries(&st["history"]) {
+                for (ep, r) in entries(receipts) {
+                    if r != &start["history"][key][ep] {
+                        published.extend(r["path"].as_str().map(std::path::PathBuf::from));
+                    }
+                }
+            }
         }
-        crate::recovery::tick(self, &qb, &tasks)?;
+        Ok(Some(Round {
+            qb,
+            tasks,
+            published,
+        }))
+    }
+
+    pub fn recover(&self, round: &Round) -> Result<()> {
+        if round.qb.available() {
+            crate::recovery::tick(self, &round.qb, &round.tasks)?;
+        }
+        Ok(())
+    }
+
+    pub fn discover_due(&self, mut accept: impl FnMut(Offer) -> Result<()>) -> Result<()> {
+        self.collect_due(&mut accept)
+    }
+    fn collect_due(&self, accept: &mut dyn FnMut(Offer) -> Result<()>) -> Result<()> {
+        let start = self.read();
+        if self.preview || start["live"] != true {
+            return Ok(());
+        }
         let interval = num(&start["interval"]).clamp(1, 1440) * 60;
         let personal = self.personal.lock().unwrap().clone();
         if personal["connected"] == true
@@ -732,7 +850,8 @@ impl Service {
             let extra = prev["backfillPending"] == true
                 || !rows(&prev["gaps"]).is_empty()
                     && now() - num(&prev["backfillAt"]).max(num(&prev["at"])) >= 900;
-            if !extra && now() - num(&prev["at"]) < interval {
+            let retry = prev["retryAt"].as_i64().is_some_and(|t| t <= now());
+            if !extra && !retry && now() - num(&prev["at"]) < interval {
                 continue;
             }
             let kind = s(&v["kind"]);
@@ -761,6 +880,7 @@ impl Service {
             let mut r = match result {
                 Ok(r) => r,
                 Err(e) => {
+                    crate::remove(&mut st["status"][k], "retryAt");
                     merge(&mut st["status"][k], json!({"at":now(),"errors":[e]}));
                     self.commit(&st)?;
                     continue;
@@ -787,6 +907,21 @@ impl Service {
                     }
                 }
             }
+            // Keep the audit trail, but do not let a missing receipt mark
+            // an episode in a fresh pack as already published.
+            if kind != "anime" && busy(&st, k).is_empty() {
+                let gone = entries(&st["history"][k])
+                    .filter(|(ep, _)| {
+                        ep.parse::<i64>()
+                            .is_ok_and(|n| !rows(&r.info["have"]).contains(&json!(n)))
+                    })
+                    .map(|(ep, _)| ep.clone())
+                    .collect::<Vec<_>>();
+                for ep in gone {
+                    st["_lost"][k][&ep] = st["history"][k][&ep].take();
+                    crate::remove(&mut st["history"][k], &ep);
+                }
+            }
             st["status"][k] = r.info;
             st["shows"][k]["total"] = json!(r.total);
             if kind == "anime" {
@@ -794,7 +929,16 @@ impl Service {
             }
             finish(&mut st, k);
             self.commit(&st)?;
-            self.submit_picks(&qb, &mut st, k, v, r.picks, &tasks)?;
+            if !r.picks.is_empty() {
+                let offer = Offer {
+                    key: k.clone(),
+                    show: st["shows"][k].clone(),
+                    status: st["status"][k].clone(),
+                    picks: r.picks,
+                };
+                drop(_guard);
+                accept(offer)?;
+            }
         }
         Ok(())
     }
@@ -834,8 +978,28 @@ impl Service {
         }
         Ok(())
     }
-    // Called under the writer lock, after recording the review. The library
+    // Acquire the writer lock only after preparing metadata. The library
     // and job list may have changed while public sources were queried.
+    pub fn submit(&self, round: &Round, offer: Offer, metadata: Option<Value>) -> Result<()> {
+        let _guard = self.writer.lock().unwrap();
+        let mut st = self.read();
+        let Offer {
+            key,
+            show,
+            status,
+            mut picks,
+        } = offer;
+        if st["live"] != true || st["shows"][&key] != show || st["status"][&key] != status {
+            return Ok(());
+        }
+        if let Some(fields) = metadata {
+            for row in picks.values_mut() {
+                row["_metadata"] = fields.clone();
+            }
+        }
+        self.submit_picks(&round.qb, &mut st, &key, &show, picks, &round.tasks)
+    }
+
     fn submit_picks(
         &self,
         qb: &Qb,
@@ -852,10 +1016,22 @@ impl Service {
         {
             return Ok(());
         }
-        delivery::guard(kind)?;
-        let have = delivery::inventory(v)?;
+        let have = match delivery::guard(kind).and_then(|_| delivery::inventory(v)) {
+            Ok(have) => have,
+            Err(e) => {
+                st["status"][k]["errors"] = json!([e]);
+                return self.commit(st);
+            }
+        };
         for (n, row) in picks {
-            if self.stopping() || !crate::recovery::capacity(st) {
+            if self.stopping() {
+                break;
+            }
+            if !crate::recovery::slots(st, tasks, qb.available()) {
+                if st["live"] == true {
+                    st["status"][k]["retryAt"] = json!(now() + 30);
+                    self.commit(st)?;
+                }
                 break;
             }
             if row["_pack"].is_object()
@@ -870,6 +1046,10 @@ impl Service {
             }
             if let Err(e) = qb.submit(self, st, k, row, tasks) {
                 st["status"][k]["errors"] = json!([e]);
+                if e == "等待可用下载器" || e == "迅雷拒绝任务，等待可用下载器"
+                {
+                    st["status"][k]["retryAt"] = json!(now() + 30);
+                }
                 self.commit(st)?;
             }
         }

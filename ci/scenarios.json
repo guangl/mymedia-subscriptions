@@ -1,5 +1,18 @@
 {
   "service": [
+    "commands::tests::seasons_and_receipt_queries_handle_missing_proofs_and_repeat_requests",
+    "scheduler::tests::delayed_offers_require_the_same_status_and_show_and_capacity",
+    "downloads::tests::offline_and_rejected_requests_are_distinct_from_unknown_submissions",
+    "commands::tests::explicit_subscription_rechecks_finished_work_but_not_a_manual_pause",
+    "scheduler::tests::receipts_validate_relative_mount_identity_and_file_type",
+    "scheduler::tests::offline_downloader_defers_work_without_creating_a_job_or_persisting_metadata",
+    "scheduler::tests::host_checks_relocated_receipts_and_only_requeues_verified_losses",
+    "scheduler::tests::invalid_container_is_rechecked_before_reselection_and_manual_pause_is_respected",
+    "scheduler::tests::prepares_only_selected_work_and_rechecks_pause_before_committing_metadata",
+    "scheduler::tests::a_missing_file_reopens_demand_but_an_offline_mount_does_not",
+    "scheduler::tests::rejects_invalid_audio_and_persists_exclusion_before_requesting_another_release",
+    "scheduler::tests::unavailable_qb_and_anime_root_do_not_block_xunlei_receipts",
+    "recovery::tests::load_limited_submissions_reuse_finished_slots_without_replaying_unknown_adds",
     "season_packs::backup::tests::replacements_retain_sidecars_for_disjoint_gaps_and_skip_a_finished_season",
     "recovery::tests::restores_the_bound_xunlei_task_and_cancels_a_standby_before_manual_control",
     "recovery::tests::rechecks_manual_requests_and_forgets_observations_on_disconnect",

@@ -106,16 +106,14 @@ pub fn root(kind: &str) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn guard(kind: &str) -> Result<()> {
-    for k in ["anime", "stage", kind] {
-        let d = statvfs(root(k)?).map_err(|_| IO)?;
-        if d.f_bavail.saturating_mul(d.f_frsize)
-            < var("MIN_GIB")
-                .parse::<u64>()
-                .unwrap_or(5)
-                .saturating_mul(1 << 30)
-        {
-            return Err("磁盘空间不足");
-        }
+    let d = statvfs(root(kind)?).map_err(|_| IO)?;
+    if d.f_bavail.saturating_mul(d.f_frsize)
+        < var("MIN_GIB")
+            .parse::<u64>()
+            .unwrap_or(5)
+            .saturating_mul(1 << 30)
+    {
+        return Err("磁盘空间不足");
     }
     Ok(())
 }
@@ -301,6 +299,37 @@ fn organized_movie(show: &Value, path: &Path, title: &str) -> bool {
         .is_some_and(|stamp| data[..len] == *stamp.as_bytes())
 }
 
+// A receipt with no location is a legacy record. Only a verified missing
+// path is evidence of loss. Never turn permission or mount errors into gaps.
+pub(crate) fn present(kind: &str, receipt: &Value) -> Result<bool> {
+    let Some(raw) = receipt["path"].as_str() else {
+        return Ok(true);
+    };
+    let base = root(kind)?;
+    let remapped = receipt["_organized"].as_str().map(|name| base.join(name));
+    let path = remapped.as_deref().unwrap_or_else(|| Path::new(raw));
+    if !path.starts_with(&base)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("交付路径与当前媒体库不符");
+    }
+    checked(path.parent().ok_or(IO)?)?;
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() && m.len() > 0 => {
+            let actual = metadata_identity(&m);
+            Ok(
+                !receipt["identity"].is_array()
+                    || rows(&actual)[1..] == *rows(&receipt["identity"]),
+            )
+        }
+        Ok(_) => Err("请核对已交付文件"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(IO),
+    }
+}
+
 pub fn inventory(show: &Value) -> Result<BTreeSet<i64>> {
     let kind = s(&show["kind"]);
     let base = root(kind)?;
@@ -375,11 +404,11 @@ pub fn probe(p: &Path) -> Result<Value> {
 fn inspect(p: &Path, require_audio: bool) -> Result<Value> {
     let before = identity(p)?;
     let err = "视频检测失败";
-    let output=crate::playback::run(Command::new("ffprobe").args(["-v","error","-protocol_whitelist","file","-show_entries","stream=codec_type,codec_name,width,height,pix_fmt,color_transfer,channels:stream_disposition=attached_pic:stream_tags=language:format=duration","-of","json"]).arg(p),90)?;
+    let output=crate::playback::run_checked(Command::new("ffprobe").args(["-v","error","-protocol_whitelist","file","-show_entries","stream=codec_type,codec_name,width,height,pix_fmt,color_transfer,channels:stream_disposition=attached_pic:stream_tags=language:format=duration","-of","json"]).arg(p),90,"正片无法解析");
     if identity(p)? != before {
         return Err(err);
     }
-    let data: Value = serde_json::from_slice(&output).map_err(|_| err)?;
+    let data: Value = serde_json::from_slice(&output?).map_err(|_| err)?;
     let streams = rows(&data["streams"]);
     let duration = s(&data["format"]["duration"])
         .parse::<f64>()
@@ -397,7 +426,10 @@ fn inspect(p: &Path, require_audio: bool) -> Result<Value> {
         .filter(|v| v["codec_type"] == "subtitle")
         .map(|v| v["tags"]["language"].as_str().unwrap_or("und"))
         .collect();
-    if videos.len() != 1
+    if videos.len() > 1 {
+        return Err("视频包含多个画面轨道，请人工确认");
+    }
+    if videos.is_empty()
         || !duration.is_finite()
         || duration <= 0.0
         || require_audio && audio.is_empty()
@@ -751,7 +783,23 @@ fn publish_upgrade(tmp: NamedTempFile, dest: &Path, backup: &str, old: &Value) -
     tmp.persist(dest).map_err(|_| IO)?;
     Ok(())
 }
+#[cfg(test)]
 pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) -> Result<Value> {
+    install_with(
+        |work, root, n, source, subs| work.organize(root, n, source, subs),
+        show,
+        j,
+        old,
+        ready,
+    )
+}
+pub fn install_with(
+    organize: crate::Organizer,
+    show: &Value,
+    j: &Value,
+    old: &Value,
+    ready: Option<Prepared>,
+) -> Result<Value> {
     let kind = s(&show["kind"]);
     guard(kind)?;
     let (source, original, prepared, files) = if let Some(work) = ready {
@@ -776,14 +824,16 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
     }
     let n = num(&j["n"]);
     let library = root(kind)?;
-    let plan = work(show).organize(
+    let plan = organize(
+        &work(show),
         &library,
         n,
         &src,
         files
             .iter()
             .filter(|p| matches!(ext(p).as_str(), "ass" | "srt" | "ssa" | "vtt" | "sup"))
-            .map(PathBuf::as_path),
+            .map(PathBuf::as_path)
+            .collect(),
     )?;
     let dest = plan.video;
     let folder = dest.parent().ok_or(IO)?.to_owned();

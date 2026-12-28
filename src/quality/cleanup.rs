@@ -335,7 +335,9 @@ fn process(service: &Service, st: &mut Value, qb: &Qb, tag: &str) -> Result<bool
 // One receipt per cycle. Retry independently of the scan and its upgrade slot.
 pub(crate) fn tick(service: &Service, qb: &Qb, st: &mut Value) -> Result<()> {
     let Some(tag) = entries(&st["_quality"]["cleanup"])
-        .find(|(_, r)| num(&r["retry"]) <= now())
+        .find(|(tag, r)| {
+            num(&r["retry"]) <= now() && (qb.available() || st["jobs"][*tag]["_xl"].is_object())
+        })
         .map(|(k, _)| k.clone())
     else {
         return Ok(());

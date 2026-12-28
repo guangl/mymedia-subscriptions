@@ -27,6 +27,13 @@ fn media_io(_: io::Error) -> &'static str {
     BAD
 }
 pub fn run(cmd: &mut Command, seconds: u64) -> Result<Vec<u8>> {
+    run_checked(cmd, seconds, BAD)
+}
+pub(crate) fn run_checked(
+    cmd: &mut Command,
+    seconds: u64,
+    rejected: &'static str,
+) -> Result<Vec<u8>> {
     #[cfg(test)]
     tests::configure(cmd);
     let out = tempfile().map_err(media_io)?;
@@ -40,6 +47,7 @@ pub fn run(cmd: &mut Command, seconds: u64) -> Result<Vec<u8>> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) if status.code() == Some(1) => return Err(rejected),
             Ok(None)
                 if Instant::now() < deadline
                     && out.metadata().is_ok_and(|m| m.len() < 8_388_608) =>

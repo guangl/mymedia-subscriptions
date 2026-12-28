@@ -217,6 +217,10 @@ fn probe_validates_source_streams_duration_and_color_metadata() {
         assert_eq!(probe(&src), Err("视频检测失败"));
         tool(base, "ffprobe", "echo bad");
         assert!(probe(&src).is_err());
+        let mut multi = metadata(1080, "10");
+        multi["streams"][1]["codec_type"] = json!("video");
+        prober(base, &multi);
+        assert_eq!(probe(&src), Err("视频包含多个画面轨道，请人工确认"));
         for duration in ["unknown", "NaN", "0"] {
             prober(base, &metadata(1080, duration));
             assert!(probe(&src).is_err());

@@ -715,3 +715,84 @@ fn disables_unwanted_files_and_rechecks_priorities_before_starting() {
         }
     });
 }
+
+#[test]
+fn offline_and_rejected_requests_are_distinct_from_unknown_submissions() {
+    mounted(|service, _| {
+        let mut st = service.read();
+        st["shows"]["s"] = json!({"kind":"movie","enabled":true});
+        let (offline, _) = with_env(&[("QB_URL", "")], Qb::poll);
+        assert!(offline.add(&json!({}), None, false).is_err());
+        let job = json!({"n":1,"url":format!("magnet:?xt=urn:btih:{HASH}")});
+        let qb = Qb::connect(1).unwrap();
+        with_http(
+            |_| raw("Fails."),
+            || {
+                assert_eq!(
+                    qb.submit(&service, &mut st, "s", job.clone(), &[]),
+                    Err("下载器拒绝任务")
+                );
+            },
+        );
+        assert_eq!(
+            qb.submit(&service, &mut st, "s", job.clone(), &[]),
+            Err(super::DUPLICATE)
+        );
+        let upgrade = json!({"movieId":"m","url":format!("magnet:?xt=urn:btih:{SECOND}")});
+        with_http(
+            |_| raw("Fails."),
+            || {
+                assert_eq!(
+                    qb.submit(&service, &mut st, "m", upgrade, &[]),
+                    Err("下载器拒绝任务")
+                );
+                assert_eq!(st["_upgrades"]["m"]["state"], "异常");
+            },
+        );
+        st["jobs"]["other"] = json!({"key":"s","n":1,"_tried":[SECOND]});
+        assert!(super::rejected(&st, "s", 1, "", Some(SECOND)));
+        with_env(&[("QB_URL", ""), ("XUNLEI_PRIMARY", "1")], || {
+            assert!(guard_start(&st).is_ok());
+            st["shows"]["anime"] = json!({"kind":"anime","enabled":true});
+            assert!(guard_start(&st).is_err());
+        });
+        let tag = format!("af-{}", "0".repeat(32));
+        let mut xl = job;
+        merge(
+            &mut xl,
+            json!({"kind":"movie","_expected":HASH,"tag":tag,"_xl":{"digest":HASH,"dest":"d"}}),
+        );
+        with_env(&[("XUNLEI_API_KEY", "test")], || {
+            for engine in [&offline, &qb] {
+                st["jobs"][&tag] = xl.clone();
+                with_env(&[("STAGE", "/missing")], || {
+                    with_http(
+                        |_| reply(json!({"operation":{"status":"failed"}})),
+                        || {
+                            let transfer = super::Transfer {
+                                service: &service,
+                                qb: engine,
+                                state: &mut st,
+                                section: "jobs",
+                                index: &tag,
+                                payload: None,
+                            };
+                            assert!(transfer.try_xunlei().is_err());
+                            assert!(st["jobs"][&tag].is_null());
+                        },
+                    )
+                });
+            }
+            st["jobs"][&tag] = xl;
+            let transfer = super::Transfer {
+                service: &service,
+                qb: &qb,
+                state: &mut st,
+                section: "jobs",
+                index: &tag,
+                payload: None,
+            };
+            assert_eq!(transfer.qbittorrent(), Err("迅雷任务尚未确认"));
+        });
+    });
+}

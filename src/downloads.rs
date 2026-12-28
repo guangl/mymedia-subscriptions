@@ -178,12 +178,97 @@ pub fn completed(t: &Value) -> bool {
             "uploading" | "stalledUP" | "pausedUP" | "stoppedUP" | "forcedUP" | "queuedUP"
         )
 }
+pub(crate) fn rejected(st: &Value, key: &str, n: i64, url: &str, hash: Option<&str>) -> bool {
+    entries(&st["jobs"]).any(|(_, j)| {
+        j["key"] == key
+            && num(&j["n"]) == n
+            && (j["_rejected"] == true
+                && (j["url"] == url || hash.is_some_and(|h| j["_expected"] == h))
+                || hash.is_some_and(|h| crate::rows(&j["_tried"]).iter().any(|x| x == h)))
+    })
+}
+
+pub(crate) fn reject(st: &mut Value, tag: &str, reason: &str) {
+    let job = &mut st["jobs"][tag];
+    let key = s(&job["key"]).to_owned();
+    let n = num(&job["n"]);
+    merge(
+        job,
+        json!({"state":"取消","error":reason,"_rejected":true,"speed":0}),
+    );
+    st["status"][&key]["retryAt"] = json!(now());
+    crate::commands::event(
+        st,
+        &key,
+        &format!("第 {n} 集资源不可用，重新选源 · {reason}"),
+        false,
+    );
+}
+
+/// Single-use downloader capability. A timeout consumes the capability.
+/// Only a confirmed refusal can give the host a second submission path.
+pub struct Transfer<'a> {
+    service: &'a Service,
+    qb: &'a Qb,
+    state: &'a mut Value,
+    section: &'a str,
+    index: &'a str,
+    payload: Option<Vec<u8>>,
+}
+
+impl Transfer<'_> {
+    pub fn try_xunlei(self) -> Result<Option<Self>> {
+        let job = &mut self.state[self.section][self.index];
+        if !job["_xl"].is_object() {
+            return Ok(Some(self));
+        }
+        if crate::xunlei::create(job)? {
+            return Ok(None);
+        }
+        if !self.qb.available() || delivery::guard("stage").is_err() {
+            remove(&mut self.state[self.section], self.index);
+            self.service.commit(self.state)?;
+            return Err("迅雷拒绝任务，等待可用下载器");
+        }
+        remove(job, "_xl");
+        self.service.commit(self.state)?;
+        Ok(Some(self))
+    }
+    pub fn qbittorrent(self) -> Result<()> {
+        let job = &self.state[self.section][self.index];
+        if job["_xl"].is_object() {
+            return Err("迅雷任务尚未确认");
+        }
+        self.qb.add(job, self.payload, false)
+    }
+}
+
 pub struct Qb {
     http: Client,
     base: String,
     cookie: String,
 }
 impl Qb {
+    pub(crate) fn available(&self) -> bool {
+        !self.base.is_empty()
+    }
+
+    pub(crate) fn poll() -> (Self, Vec<Value>) {
+        if let Ok(qb) = Self::connect(10)
+            && let Ok(tasks) = qb.tasks()
+        {
+            return (qb, tasks);
+        }
+        (
+            Self {
+                http: network::client().clone(),
+                base: String::new(),
+                cookie: String::new(),
+            },
+            vec![],
+        )
+    }
+
     pub fn connect(timeout: u64) -> Result<Self> {
         Self::connect_with(network::builder(timeout))
     }
@@ -255,6 +340,10 @@ impl Qb {
             .is_ok_and(|v| matches!(s(&v["connection_status"]), "connected" | "firewalled"))
     }
     pub fn add(&self, job: &Value, payload: Option<Vec<u8>>, standby: bool) -> Result<()> {
+        if !self.available() {
+            return Err("qBittorrent 不可用");
+        }
+        delivery::guard("stage")?;
         let tag = s(&job["tag"]);
         let select = job["_selectFeature"].is_object();
         let stopped = if standby || job["_file"].is_object() || select && payload.is_some() {
@@ -324,6 +413,9 @@ impl Qb {
         {
             return Err(DUPLICATE);
         }
+        if job.get("movieId").is_none() && rejected(st, key, num(&job["n"]), url, Some(&hash)) {
+            return Err(DUPLICATE);
+        }
         crate::season_packs::check_submission(&job, &hash)?;
         if job["_disc"] == true {
             crate::archive::space(&job)?
@@ -360,27 +452,36 @@ impl Qb {
         if let Some(xl) = crate::xunlei::prepare(&job) {
             job["_xl"] = xl;
         }
+        if !job["_xl"].is_object() {
+            if !self.available() {
+                return Err("等待可用下载器");
+            }
+            delivery::guard("stage")?;
+        }
+        if let Some(fields) = job.as_object_mut().and_then(|m| m.remove("_metadata")) {
+            st["_metadata"][key] = fields;
+        }
         st[section][index] = job.clone();
         service.commit(st)?;
-        let result = if job["_xl"].is_object() {
-            match crate::xunlei::create(&mut st[section][index]) {
-                Ok(true) => Ok(()),
-                Ok(false) => {
-                    remove(&mut st[section][index], "_xl");
-                    service.commit(st)?;
-                    self.add(&job, payload, false)
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            self.add(&job, payload, false)
-        };
+        let result = (service.download)(Transfer {
+            service,
+            qb: self,
+            state: st,
+            section,
+            index,
+            payload,
+        });
+        if st[section][index].is_null() {
+            return result;
+        }
         st[section][index]["state"] = json!(if result.is_ok() {
             "等待下载器确认"
         } else {
             "异常"
         });
-        if result.is_err() {
+        if result == Err("下载器拒绝任务") && !upgrade && num(&job["n"]) > 0 {
+            reject(st, index, "下载器拒绝任务");
+        } else if result.is_err() {
             st[section][index]["error"] = json!("任务提交结果未知，请核实下载器")
         }
         service.commit(st)?;
@@ -412,9 +513,19 @@ pub fn status(service: &Service) -> Value {
     cache.1.clone()
 }
 pub fn guard_start(st: &Value) -> Result<()> {
-    delivery::guard("anime")?;
     let own: BTreeSet<_> = entries(&st["jobs"]).map(|(tag, _)| tag.as_str()).collect();
-    for t in Qb::connect(15)?.tasks()? {
+    let tasks = match Qb::connect(15).and_then(|qb| qb.tasks()) {
+        Ok(tasks) => tasks,
+        Err(_)
+            if var("XUNLEI_PRIMARY") == "1"
+                && !entries(&st["shows"])
+                    .any(|(_, v)| v["kind"] == "anime" && v["enabled"] == true) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    for t in tasks {
         if !tags(&t).any(|k| own.contains(k))
             && format!("{}/", s(&t["save_path"])).contains("/番剧/")
             && t["progress"].as_f64() != Some(1.0)

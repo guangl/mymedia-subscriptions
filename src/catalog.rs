@@ -575,10 +575,7 @@ pub fn original(input: &Value) -> Result<Value> {
     })
 }
 
-fn resolve_original(
-    input: &Value,
-    mut search: impl FnMut(&Value) -> Result<Value>,
-) -> Result<Value> {
+fn resolve_original(input: &Value, search: fn(&Value) -> Result<Value>) -> Result<Value> {
     let title = s(&input["originalTitle"]).trim();
     if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
         return Err("请输入作品原名");

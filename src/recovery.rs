@@ -78,6 +78,7 @@ fn missing(st: &Value, j: &Value) -> bool {
         && pending
             .iter()
             .all(|ep| busy.iter().filter(|n| *n == ep).count() == 1)
+        && delivery::guard("stage").is_ok()
         && delivery::guard(s(&v["kind"])).is_ok()
         && delivery::inventory(v).is_ok_and(|have| pending.iter().all(|n| !have.contains(n)))
 }
@@ -129,15 +130,46 @@ fn control(qb: &Qb, job: &Value, task: &Value, action: &str) -> Result<()> {
     )
 }
 
-pub fn capacity(st: &Value) -> bool {
+// A successful delivery frees a slot immediately. Uncertain submissions,
+// rejected releases and standby offers still count towards the burst limit.
+pub(crate) fn slots(st: &Value, tasks: &[Value], qb: bool) -> bool {
+    let max = var("DOWNLOAD_CONCURRENCY")
+        .parse::<usize>()
+        .unwrap_or(5)
+        .clamp(1, 64);
+    let owned = entries(&st["jobs"])
+        .filter(|(_, j)| active(j) && j["_manual"] != true && (qb || j["_xl"].is_object()))
+        .count();
+    let external = tasks
+        .iter()
+        .filter(|t| {
+            (downloading(t) || t["state"] == "queuedDL")
+                && !crate::s(&t["tags"])
+                    .split(',')
+                    .any(|tag| st["jobs"][tag.trim()].is_object())
+        })
+        .count();
+    owned + external < max && recent(st, false, qb) < max
+}
+
+fn recent(st: &Value, include_finished: bool, qb: bool) -> usize {
     entries(&st["jobs"])
-        .filter(|(_, j)| j["_parentTag"].is_null() || j["state"] != "完成")
+        .filter(|(_, j)| {
+            (qb || j["_xl"].is_object())
+                && (j["state"] != "完成" || include_finished && j["_parentTag"].is_null())
+        })
         .map(|(_, j)| {
             usize::from(num(&j["at"]) > now() - 900)
                 + usize::from(num(&j["_swap"]["next"]["at"]) > now() - 900)
         })
         .sum::<usize>()
-        < 5
+}
+pub fn capacity(st: &Value) -> bool {
+    recent(st, true, true)
+        < var("DOWNLOAD_CONCURRENCY")
+            .parse::<usize>()
+            .unwrap_or(5)
+            .clamp(1, 64)
 }
 pub(crate) fn observe(j: &mut Value, t: &Value, window: i64, time: i64) -> bool {
     let watch = j["_watch"].take();

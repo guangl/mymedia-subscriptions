@@ -110,6 +110,7 @@ fn suppresses_replacement_for_paused_protected_or_duplicate_episodes() {
         changed["jobs"]["duplicate"] = j.clone();
         assert!(!missing(&changed, j));
         with_env(&[("STAGE", "/missing")], || assert!(!missing(&st, j)));
+        with_env(&[("LIBRARY", "/missing")], || assert!(!missing(&st, j)));
     });
 }
 
@@ -801,5 +802,28 @@ fn restores_the_bound_xunlei_task_and_cancels_a_standby_before_manual_control() 
                 },
             );
         });
+    });
+}
+
+#[test]
+fn load_limited_submissions_reuse_finished_slots_without_replaying_unknown_adds() {
+    with_env(&[("DOWNLOAD_CONCURRENCY", "2")], || {
+        let mut st = json!({"jobs":{"first":{"at":now(),"state":"完成"},"second":{"at":now(),"state":"提交中"}}});
+        assert!(super::slots(&st, &[], true));
+        let mut tagged = old("queuedDL");
+        tagged["tags"] = json!("second");
+        assert!(super::slots(&st, &[tagged, old("pausedDL")], true));
+        assert!(!super::slots(&st, &[old("queuedDL")], true));
+        st["jobs"]["second"]["_manual"] = json!(true);
+        assert!(super::slots(&st, &[old("downloading")], true));
+        st["jobs"]["second"]["_manual"] = json!(false);
+        assert!(!super::slots(&st, &[old("downloading")], true));
+        st["jobs"]["first"]["state"] = json!("等待下载器确认");
+        assert!(!super::slots(&st, &[], true));
+        assert!(super::slots(&st, &[], false));
+        st["jobs"]["first"]["_xl"] = json!({});
+        assert!(super::slots(&st, &[], false));
+        st["jobs"]["second"]["_xl"] = json!({});
+        assert!(!super::slots(&st, &[], false));
     });
 }

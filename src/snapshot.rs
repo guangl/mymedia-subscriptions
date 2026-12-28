@@ -86,6 +86,17 @@ pub(crate) fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, previ
         _ => format!("已入库 {count} 集"),
     };
     let mut row = json!({"id":key,"kind":kind,"typeName":label,"title":title,"image":s(&show["image"]),"progress":progress,"updated":show["updated"],"status":status,"enabled":show["enabled"]});
+    if let Some(at) = info["retryAt"].as_i64() {
+        let reason = rows(&info["errors"])
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or("等待下载空位");
+        row["hint"] = json!(format!(
+            "{reason}，{} 秒后重新检查",
+            (at - crate::now()).max(0)
+        ));
+        return row;
+    }
     let numbers = |n| {
         gaps.iter()
             .take(n)

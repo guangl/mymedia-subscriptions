@@ -88,6 +88,7 @@ pub(crate) fn prepare(job: &Value) -> Option<Value> {
     }
     let hash = public_hash(job)?;
     let tag = s(&job["tag"]);
+    delivery::guard("xunlei").ok()?;
     let stage = delivery::root("xunlei").ok()?;
     let device = request(Method::GET, "device", "", Value::Null).ok()?;
     if device["logged_in"] != true || device["online"] != true {

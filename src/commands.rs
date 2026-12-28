@@ -70,7 +70,7 @@ impl Service {
                 .retain(|_, j| j["key"] != key);
         }
         people::remember(st, &show);
-        for k in ["shows", "seen", "status"] {
+        for k in ["shows", "seen", "status", "_metadata"] {
             remove(&mut st[k], key)
         }
         Ok(())
@@ -131,6 +131,10 @@ impl Service {
             let key = if let Some(key) = existing {
                 // Recheck local and in-flight episodes before requesting gaps.
                 // An explicit pause or ignored episode remains authoritative.
+                if st["status"][&key]["finished"] == true {
+                    st["shows"][&key]["enabled"] = json!(true);
+                    remove(&mut st["status"][&key], "finished");
+                }
                 if st["shows"][&key]["enabled"] == true {
                     queue_refresh(&mut st, &key)?;
                     remove(&mut st["status"][&key], "backfillPending");

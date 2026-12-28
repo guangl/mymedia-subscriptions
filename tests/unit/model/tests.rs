@@ -40,6 +40,14 @@ fn normalizes_codes_and_rejects_media_labels_or_impossible_dates() {
 
 #[test]
 fn normalizes_seasons_filenames_and_feeds_without_overwriting_other_origins() {
+    let mut invalid = anime("Original", 1);
+    invalid["title"] = json!("unsafe/title");
+    assert!(validate(&invalid).is_err());
+    let mut st = json!({"shows":{"old":{"title":"Example","kind":"movie","season":1,"year":2020,"ref":"tmdb:1"}}});
+    for year in [2020, 2022] {
+        let v = json!({"title":"Example","kind":"movie","season":1,"year":year,"ref":"tmdb:2"});
+        assert_eq!(insert(&mut st, "", v).is_ok(), year == 2022);
+    }
     for (title, season) in [("第 三 季", 3), ("第7季", 7), ("A Season 12", 12)] {
         assert_eq!(anime(title, 1)["season"], season)
     }

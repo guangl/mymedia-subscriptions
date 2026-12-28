@@ -13,6 +13,10 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+[[bin]]
+name = "mymedia-subscriptions"
+test = false
+
 [dependencies]
 subscription-core = { path = "core" }
 media-organizer-core = { path = "../organizer/core" }

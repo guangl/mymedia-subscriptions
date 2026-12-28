@@ -893,7 +893,7 @@ fn private_mode_refreshes_private_rules_without_publishing_their_errors() {
 
 #[test]
 fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
-    for outcome in ["confirmed", "failed", "timeout"] {
+    for outcome in ["confirmed", "failed", "timeout", "offline"] {
         mounted(|service, root| {
             let stage = root.join("xl");
             fs::create_dir(&stage).unwrap();
@@ -903,7 +903,11 @@ fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
             st["shows"]["k"] = json!({"kind":"movie","title":"Test","enabled":true});
             let job = json!({"n":1,"url":format!("magnet:?xt=urn:btih:{HASH}")});
             let path = stage.clone();
-            let qb = Qb::connect(1).unwrap();
+            let qb = if outcome == "offline" {
+                with_env(&[("QB_URL", "")], || Qb::poll().0)
+            } else {
+                Qb::connect(1).unwrap()
+            };
             let disk = root.join("state");
             let mut polls = 0;
             with_env(
@@ -957,7 +961,7 @@ fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
                                         return Err("timeout");
                                     }
                                     reply(
-                                        json!({"operation":{"status":outcome,"result":{"id":"task"}}}),
+                                        json!({"operation":{"status":if outcome=="offline"{"failed"}else{outcome},"result":{"id":"task"}}}),
                                     )
                                 }
                                 ("POST", "/api/v2/torrents/add") => {
@@ -981,6 +985,26 @@ fn public_download_falls_back_only_on_explicit_refusal_and_keeps_one_owner() {
                             }
                         },
                         || {
+                            if outcome == "offline" {
+                                let show = st["shows"]["k"].clone();
+                                service
+                                    .submit_picks(
+                                        &qb,
+                                        &mut st,
+                                        "k",
+                                        &show,
+                                        BTreeMap::from([(1, job)]),
+                                        &[],
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    st["status"]["k"]["errors"][0],
+                                    "迅雷拒绝任务，等待可用下载器"
+                                );
+                                assert!(num(&st["status"]["k"]["retryAt"]) >= now());
+                                assert_eq!(service.read()["jobs"], json!({}));
+                                return;
+                            }
                             let result = qb.submit(&service, &mut st, "k", job, &[]);
                             assert_eq!(result.is_err(), outcome == "timeout");
                             let tag = st["jobs"]
@@ -1205,6 +1229,13 @@ fn resumes_early_owner_receipts_and_defers_cleanup_until_the_last_report() {
         st["history"]["s"]["1"] = json!({"path":"first"});
         st["status"]["s"]["have"] = json!([1]);
         merge(&mut st["jobs"]["j"], json!({"path":"first","_copies":[]}));
+        let mut unusable = st.clone();
+        tool(base, "ffprobe", "exit 1");
+        unusable["jobs"]["j"]["_deliveryRetries"] = json!(2);
+        with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
+            assert_eq!(run(&mut unusable, &done), Err("正片无法解析"));
+        });
+        assert!(unusable["jobs"]["j"]["_rejected"].is_null());
         // An XL error can arrive between saving an episode and resuming the owner.
         // Preserve that receipt and only recover the missing episode.
         let mut queued = st.clone();
@@ -1270,4 +1301,388 @@ fn resumes_early_owner_receipts_and_defers_cleanup_until_the_last_report() {
             );
         });
     });
+}
+
+#[test]
+fn unavailable_qb_and_anime_root_do_not_block_xunlei_receipts() {
+    mounted(|service, _| {
+        let mut st = service.read();
+        st["live"] = json!(true);
+        st["shows"]["m"] = movie();
+        st["status"]["m"]["at"] = json!(now());
+        let tag = format!("af-{}", "a".repeat(32));
+        let url = format!("magnet:?xt=urn:btih:{HASH}");
+        st["jobs"][&tag] = json!({"tag":tag,"kind":"movie","key":"m","n":1,"_expected":HASH,"url":url,
+          "_xl":{"id":"task","digest":HASH,"dest":"d"}});
+        st["jobs"]["other"] = json!({"tag":"other","key":"m","state":"queuedDL","n":2});
+        service.commit(&st).unwrap();
+        with_env(
+            &[
+                ("LIBRARY", "/missing"),
+                ("STAGE", "/missing"),
+                ("XUNLEI_API_KEY", "01234567890123456789012345678901"),
+            ],
+            || {
+                assert!(crate::delivery::guard("movie").is_ok());
+                with_http(
+                    move |req| match req.url().path() {
+                        "/api/v2/torrents/info" => Err("offline"),
+                        "/v1/tasks/task" => reply(
+                            json!({"id":"task","destination_id":"d","url":url,"status":"running","progress":75,"speed_bytes_per_second":1000}),
+                        ),
+                        other => panic!("{other}"),
+                    },
+                    || service.cycle().unwrap(),
+                );
+            },
+        );
+        let after = service.read();
+        assert_eq!(
+            after["jobs"][&tag]["progress"], 0.75,
+            "{}",
+            after["jobs"][&tag]
+        );
+        assert_eq!(after["jobs"]["other"], st["jobs"]["other"]);
+    });
+}
+
+#[test]
+fn rejects_invalid_audio_and_persists_exclusion_before_requesting_another_release() {
+    mounted(|app, base| {
+        let mut st = initial(&app);
+        st["jobs"]["j"]["_expected"] = json!(HASH);
+        st["jobs"]["j"]["url"] = json!(format!("magnet:?xt=urn:btih:{HASH}"));
+        let path = base.join("STAGE/j");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("Show S01E01.mkv"), b"video").unwrap();
+        tool(
+            base,
+            "ffprobe",
+            r#"echo '{"format":{"duration":"600"},"streams":[{"codec_type":"video","width":1920,"height":1080}]}'"#,
+        );
+        app.commit(&st).unwrap();
+        with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
+            with_http(|_| reply(json!([completed()])), || app.poll().unwrap());
+        });
+        let saved: Value = serde_json::from_slice(&fs::read(&app.path).unwrap()).unwrap();
+        assert_eq!(
+            saved["jobs"]["j"]["_rejected"], true,
+            "{}",
+            saved["jobs"]["j"]
+        );
+        assert!(saved["status"]["s"]["retryAt"].is_number());
+        assert!(crate::downloads::rejected(
+            &saved,
+            "s",
+            1,
+            "other",
+            Some(HASH)
+        ));
+        assert!(!crate::downloads::rejected(
+            &saved,
+            "s",
+            2,
+            "other",
+            Some(HASH)
+        ));
+        with_http(
+            |_| {
+                raw(rss(&[
+                    (1, "Show 1 2160p", HASH),
+                    (1, "Show 1 1080p", SECOND),
+                ]))
+            },
+            || {
+                let r = review(&app, &saved, "s", &anime()).unwrap();
+                assert!(s(&r.picks[&1]["url"]).contains(SECOND));
+            },
+        );
+        assert!(path.join("Show S01E01.mkv").exists());
+    });
+}
+
+#[test]
+fn a_missing_file_reopens_demand_but_an_offline_mount_does_not() {
+    mounted(|app, base| {
+        let mut st = app.read();
+        let path = base.join("MOVIE_LIBRARY/custom-name.mkv");
+        fs::write(&path, b"file").unwrap();
+        st["history"]["s"]["1"] = json!({"path":path});
+        assert_eq!(
+            review(&app, &st, "s", &movie()).unwrap().info["available"],
+            true
+        );
+        fs::remove_file(path).unwrap();
+        with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
+            let r = review(&app, &st, "s", &movie()).unwrap();
+            assert!(!r.picks.is_empty());
+            assert_eq!(r.info["available"], false);
+        });
+        st["history"]["s"]["invalid"] = json!({});
+        fs::write(base.join("MOVIE_LIBRARY/Test (2025).mkv"), b"file").unwrap();
+        assert_eq!(
+            review(&app, &st, "s", &movie()).unwrap().info["available"],
+            true
+        );
+        fs::remove_file(base.join("MOVIE_LIBRARY/.media-subscriptions-root")).unwrap();
+        assert!(review(&app, &st, "s", &movie()).is_err());
+    });
+}
+
+#[test]
+fn prepares_only_selected_work_and_rechecks_pause_before_committing_metadata() {
+    mounted(|service, _| {
+        let mut st = service.read();
+        st["live"] = json!(true);
+        st["shows"]["s"] = anime();
+        service.commit(&st).unwrap();
+        with_http(
+            |req| match req.url().path() {
+                "/api/v2/torrents/info" => reply(json!([])),
+                "/feed" => raw(rss(&[(1, "Show 1 1080p", HASH)])),
+                "/api/v2/torrents/add" => raw("Ok."),
+                path => panic!("{path}"),
+            },
+            || {
+                let round = service.poll().unwrap().unwrap();
+                let mut pending = None;
+                service
+                    .discover_due(|offer| {
+                        pending = Some(offer);
+                        Ok(())
+                    })
+                    .unwrap();
+                let offer = pending.unwrap();
+                assert_eq!(offer.resources().count(), 1);
+                assert_eq!(offer.work()["title"], "Show");
+                let mut before = service.read();
+                assert!(before["_metadata"].is_null());
+                before["live"] = json!(false);
+                service.commit(&before).unwrap();
+                service
+                    .submit(&round, offer, Some(json!({"title":"stale"})))
+                    .unwrap();
+                assert_eq!(service.read(), before);
+                service.commit(&st).unwrap();
+                service
+                    .discover_due(|offer| {
+                        service.submit(&round, offer, Some(json!({"title":"Show"})))
+                    })
+                    .unwrap();
+                assert_eq!(service.read()["_metadata"]["s"]["title"], "Show");
+            },
+        );
+    });
+}
+
+#[test]
+fn invalid_container_is_rechecked_before_reselection_and_manual_pause_is_respected() {
+    mounted(|app, base| {
+        let mut st = initial(&app);
+        let path = base.join("STAGE/j");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("Show S01E01.mkv"), b"video").unwrap();
+        tool(base, "ffprobe", "exit 1");
+        with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
+            let qb = Qb::connect(1).unwrap();
+            for expected in 1..=2 {
+                advance(&app, &qb, &mut st, "j", &[completed()]).unwrap();
+                assert_eq!(st["jobs"]["j"]["_deliveryRetries"], expected);
+            }
+            for field in ["skip", "locked"] {
+                st["shows"]["s"][field] = json!([1]);
+                assert!(advance(&app, &qb, &mut st, "j", &[completed()]).is_err());
+                st["shows"]["s"][field] = json!([]);
+            }
+            st["jobs"]["j"]["_manual"] = json!(true);
+            advance(&app, &qb, &mut st, "j", &[completed()]).unwrap();
+            assert!(st["jobs"]["j"]["_rejected"].is_null());
+            st["jobs"]["j"]["_manual"] = json!(false);
+            advance(&app, &qb, &mut st, "j", &[completed()]).unwrap();
+            assert_eq!(st["jobs"]["j"]["_rejected"], true);
+        });
+    });
+}
+
+#[test]
+fn host_checks_relocated_receipts_and_only_requeues_verified_losses() {
+    mounted(|_, root| {
+        let (service, _) = Service::hosted(
+            root.join("host.json"),
+            |work, root, n, file, tracks| work.organize(root, n, file, tracks),
+            |transfer| transfer.qbittorrent(),
+            |r| Ok(r["moved"] == true),
+        )
+        .unwrap();
+        let mut st = service.read();
+        st["live"] = json!(true);
+        st["shows"]["s"] = movie();
+        st["shows"]["a"] = json!({"kind":"av"});
+        st["_metadata"]["s"] = json!({"summary":"stored"});
+        st["history"]["s"]["1"] =
+            json!({"path":root.join("MOVIE_LIBRARY/missing.mkv"),"moved":true});
+        service.commit(&st).unwrap();
+        assert_eq!(
+            service.saved_details(&movie()).unwrap()["summary"],
+            "stored"
+        );
+        assert!(service.saved_details(&anime()).is_none());
+        service.discover_due(|_| panic!("already moved")).unwrap();
+        assert_eq!(service.read()["status"]["s"]["finished"], true);
+        st["history"]["s"]["1"]["moved"] = json!(false);
+        let mut pending = st.clone();
+        pending["jobs"]["j"] = json!({"key":"s","n":1,"state":"下载中"});
+        service.commit(&pending).unwrap();
+        with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
+            service.discover_due(|_| panic!("in flight")).unwrap();
+        });
+        assert!(service.read()["history"]["s"]["1"].is_object());
+        service.commit(&st).unwrap();
+        let mut requested = 0;
+        with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
+            service
+                .discover_due(|_| {
+                    requested += 1;
+                    Ok(())
+                })
+                .unwrap()
+        });
+        assert_eq!(requested, 1);
+        assert!(service.read()["_lost"]["s"]["1"]["path"].is_string());
+        assert!(service.read()["history"]["s"]["1"].is_null());
+        service.shutdown();
+        assert!(service.stopping());
+    });
+}
+
+#[test]
+fn offline_downloader_defers_work_without_creating_a_job_or_persisting_metadata() {
+    assert!(!crate::worker_enabled(true));
+    assert!(!crate::worker_enabled(false));
+    with_env(&[("XUNLEI_PRIMARY", "1")], || {
+        assert!(crate::worker_enabled(false))
+    });
+    crate::report_cycle(Err("offline"));
+    mounted(|app, base| {
+        let mut st = app.read();
+        app.discover_due(|_| panic!()).unwrap();
+        st["live"] = json!(true);
+        st["shows"]["s"] = anime();
+        app.commit(&st).unwrap();
+        with_env(&[("QB_URL", "")], || {
+            let round = app.poll().unwrap().unwrap();
+            let mut offer = None;
+            with_http(
+                |_| raw(rss(&[(1, "Show 1 1080p", HASH)])),
+                || {
+                    app.discover_due(|value| {
+                        offer = Some(value);
+                        Ok(())
+                    })
+                    .unwrap()
+                },
+            );
+            app.submit(&round, offer.unwrap(), Some(json!({"title":"Show"})))
+                .unwrap();
+            let saved = app.read();
+            assert!(saved["_metadata"].is_null());
+            assert!(saved["jobs"].as_object().unwrap().is_empty());
+            assert!(num(&saved["status"]["s"]["retryAt"]) >= now());
+            let view = app.snapshot(&json!({}));
+            assert!(s(&view["items"][0]["hint"]).contains("等待可用下载器"));
+            let mut updated = saved.clone();
+            updated["status"]["s"]["retryAt"] = json!(now());
+            app.commit(&updated).unwrap();
+            with_http(
+                |_| raw(rss(&[(1, "Show 1 1080p", HASH)])),
+                || {
+                    app.discover_due(|offer| {
+                        fs::remove_file(base.join("LIBRARY/.media-subscriptions-root")).unwrap();
+                        app.submit(&round, offer, None)
+                    })
+                    .unwrap()
+                },
+            );
+            assert_eq!(
+                app.read()["status"]["s"]["errors"][0],
+                "挂载标记缺失或目录无效"
+            );
+        });
+    });
+}
+
+#[test]
+fn receipts_validate_relative_mount_identity_and_file_type() {
+    mounted(|_, base| {
+        let root = base.join("MOVIE_LIBRARY");
+        let path = root.join("movie.mkv");
+        let check = |r: Value| crate::delivery::present("movie", &r);
+        assert!(check(json!({"path":"/unrelated/file.mkv"})).is_err());
+        assert!(check(json!({"path":root.join("../wrong")})).is_err());
+        fs::write(&path, b"").unwrap();
+        assert!(check(json!({"path":path})).is_err());
+        fs::write(&path, b"film").unwrap();
+        let data = crate::delivery::identity(&path).unwrap();
+        let receipt = json!({"path":"/old/movie.mkv","_organized":"movie.mkv","identity":[data[1],data[2],data[3]]});
+        assert_eq!(check(receipt.clone()), Ok(true));
+        fs::write(&path, b"replacement").unwrap();
+        assert_eq!(check(receipt), Ok(false));
+        assert!(check(json!({"path":root.join(".")})).is_err());
+        assert!(check(json!({"path":root.join("a".repeat(512))})).is_err());
+    });
+}
+
+#[test]
+fn delayed_offers_require_the_same_status_and_show_and_capacity() {
+    mounted(|service, _| {
+        let mut st = initial(&service);
+        st["jobs"] = json!({});
+        st["status"]["s"] = json!({"at":now()});
+        service.commit(&st).unwrap();
+        let qb = Qb::connect(1).unwrap();
+        let round = super::Round {
+            qb,
+            tasks: vec![],
+            published: vec![],
+        };
+        let make = || super::Offer {
+            show: st["shows"]["s"].clone(),
+            key: "s".into(),
+            status: st["status"]["s"].clone(),
+            picks: BTreeMap::new(),
+        };
+        for which in ["show", "status", "empty"] {
+            let mut offer = make();
+            match which {
+                "show" => offer.show["title"] = json!("Updated"),
+                "status" => offer.status["at"] = json!(0),
+                _ => {}
+            }
+            service.submit(&round, offer, None).unwrap();
+            assert_eq!(service.read(), st);
+        }
+        let mut offer = make();
+        offer.picks.insert(1, json!({"n":1}));
+        with_env(&[("DOWNLOAD_CONCURRENCY", "1")], || {
+            let busy = super::Round {
+                qb: Qb::connect(1).unwrap(),
+                tasks: vec![local_task("unrelated", HASH, "queuedDL")],
+                published: vec![],
+            };
+            service.submit(&busy, offer, None).unwrap();
+        });
+        assert!(service.read()["status"]["s"]["retryAt"].is_number());
+        let mut saved = service.read();
+        saved["history"]["s"] = json!({"1":{"path":"old"},"unknown":{}});
+        saved["_quality"]["cleanup"] = json!({"q":{"retry":0},"xl":{"retry":0}});
+        saved["jobs"]["xl"] = json!({"state":"完成","_xl":{}});
+        service.commit(&saved).unwrap();
+        with_env(&[("QB_URL", "")], || {
+            assert!(service.poll().unwrap().unwrap().published.is_empty())
+        });
+        assert!(service.read()["_quality"]["cleanup"]["q"]["attempts"].is_null());
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let preview = service(&temp, true, false);
+    preview.discover_due(|_| panic!()).unwrap();
 }
