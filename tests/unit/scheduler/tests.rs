@@ -1207,6 +1207,9 @@ fn resumes_early_owner_receipts_and_defers_cleanup_until_the_last_report() {
         merge(&mut st["jobs"]["j"], json!({"path":"first","_copies":[]}));
         // An XL error can arrive between saving an episode and resuming the owner.
         // Preserve that receipt and only recover the missing episode.
+        let mut queued = st.clone();
+        run(&mut queued, &local_task("j", s(&hash), "queuedDL")).unwrap();
+        assert_eq!(queued["jobs"]["j"]["n"], 1);
         let tag = "af-0123456789abcdef0123456789abcdef";
         let mut xl = st.clone();
         let mut owner = xl["jobs"]["j"].take();
@@ -1225,13 +1228,19 @@ fn resumes_early_owner_receipts_and_defers_cleanup_until_the_last_report() {
                 ("XUNLEI_API_KEY", "test"),
             ],
             || {
+                let mut paused = true;
                 with_http(
                     move |_| {
+                        let status = if paused { "paused" } else { "error" };
+                        paused = false;
                         reply(
-                            json!({"id":"task1","destination_id":"dest","status":"error","progress":91,"speed_bytes_per_second":0,"url":format!("magnet:?xt=urn:btih:{digest}")}),
+                            json!({"id":"task1","destination_id":"dest","status":status,"progress":91,"speed_bytes_per_second":0,"url":format!("magnet:?xt=urn:btih:{digest}")}),
                         )
                     },
                     || {
+                        advance(&app, &qb, &mut xl, tag, &[]).unwrap();
+                        assert_eq!(xl["jobs"][tag]["state"], "pausedDL");
+                        assert_eq!(xl["jobs"][tag]["n"], 1);
                         assert_eq!(
                             advance(&app, &qb, &mut xl, tag, &[]),
                             Err(crate::xunlei::DOWNLOAD_FAILED)
