@@ -78,6 +78,21 @@ fn validates_metadata_origin_before_authorizing() {
         )
     };
     check();
+    assert!(remote("unknown", &Value::Null).is_err());
+    with_env(
+        &[
+            ("MYMEDIA_METADATA_TOKEN", "demo"),
+            ("MYMEDIA_METADATA_URL", "https://fixture.invalid"),
+        ],
+        || {
+            for envelope in [json!({}), json!({"resultJson":"invalid"})] {
+                with_http(
+                    move |_| reply(envelope.clone()),
+                    || assert_eq!(remote("search", &Value::Null), Err("元数据响应无效")),
+                );
+            }
+        },
+    );
     for url in [
         "ftp://host",
         "https://user@host",

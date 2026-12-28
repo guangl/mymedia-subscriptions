@@ -377,5 +377,5 @@ pub fn releases(service: &Service, show: &Value) -> (Vec<Value>, Vec<String>) {
 }
 
 #[cfg(test)]
-#[path = "feeds/tests.rs"]
+#[path = "../tests/unit/feeds/tests.rs"]
 mod tests;

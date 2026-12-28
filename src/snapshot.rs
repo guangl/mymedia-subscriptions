@@ -15,7 +15,7 @@ pub fn av_mode(st: &Value) -> String {
         mode => mode.into(),
     }
 }
-fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, preview: bool) -> Value {
+pub(crate) fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, preview: bool) -> Value {
     let kind = s(&show["kind"]);
     let (label, title) = match kind {
         "movie" if num(&show["year"]) > 0 => {
@@ -148,6 +148,35 @@ fn summary(key: &str, show: &Value, info: &Value, jobs: &Value, preview: bool) -
     };
     row["hint"] = json!(hint);
     row
+}
+
+pub(super) fn receipt(st: &Value, tag: &str, j: &Value) -> Option<[u64; 4]> {
+    let key = s(&j["key"]);
+    let owner = &st["shows"][key]["kind"];
+    let kind = s(&j["kind"]);
+    let r = &st["history"][key][j["n"].to_string()];
+    let parts = rows(&r["identity"]);
+    if j["state"] == "完成"
+        && j["tag"] == tag
+        && matches!(kind, "movie" | "series")
+        && j["kind"] == *owner
+        && !s(&r["path"]).is_empty()
+        && j["path"] == r["path"]
+        && !s(&r["url"]).is_empty()
+        && j["url"] == r["url"]
+        && r["device"].is_u64()
+        && parts.len() == 3
+        && parts.iter().all(|x| x.as_u64().is_some_and(|i| i > 0))
+    {
+        Some([
+            r["device"].as_u64()?,
+            parts[0].as_u64()?,
+            parts[1].as_u64()?,
+            parts[2].as_u64()?,
+        ])
+    } else {
+        None
+    }
 }
 
 impl Service {
@@ -283,22 +312,10 @@ impl Service {
                 }
             }
             out["jobs"][tag] = job;
-            let r = &st["history"][key][j["n"].to_string()];
-            let parts = rows(&r["identity"]);
             if b["_readiness"] == true
-                && j["state"] == "完成"
-                && j["tag"] == *tag
-                && matches!(kind, "movie" | "series")
-                && j["kind"] == *owner
-                && !s(&r["path"]).is_empty()
-                && j["path"] == r["path"]
-                && !s(&r["url"]).is_empty()
-                && j["url"] == r["url"]
-                && r["device"].is_u64()
-                && parts.len() == 3
-                && parts.iter().all(|x| x.as_u64().is_some_and(|i| i > 0))
+                && let Some(identity) = receipt(&st, tag, j)
             {
-                out["_deliveries"][tag] = json!([r["device"], parts[0], parts[1], parts[2]])
+                out["_deliveries"][tag] = json!(identity);
             }
         }
         quality::snapshot(&st, &mut out);
@@ -307,4 +324,5 @@ impl Service {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/snapshot/tests.rs"]
 mod tests;

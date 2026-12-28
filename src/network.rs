@@ -5,7 +5,7 @@ use reqwest::{
     blocking::{Client, ClientBuilder, RequestBuilder, Response},
     redirect::Policy,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
@@ -118,27 +118,62 @@ pub fn read(req: RequestBuilder) -> Result<Value> {
 pub fn text(req: RequestBuilder) -> Result<String> {
     String::from_utf8(bytes(req)?).map_err(|_| "来源内容无效")
 }
-pub fn remote(action: &str, b: &Value) -> Result<Value> {
-    let url = var("MYMEDIA_METADATA_URL");
-    let token = var("MYMEDIA_METADATA_TOKEN");
+fn rpc(base: &str, token: &str, method: &str) -> Option<RequestBuilder> {
+    let url = Url::parse(base).ok()?;
     if token.is_empty()
-        || !Url::parse(&url).is_ok_and(|u| {
-            matches!(u.scheme(), "https" | "http")
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.path() == "/"
-                && u.query().is_none()
-                && u.fragment().is_none()
-        })
+        || !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
     {
-        return Err("请检查元数据服务地址和令牌");
+        return None;
     }
-    read(
+    Some(
         client()
-            .post(format!("{}/v1/{action}", url.trim_end_matches('/')))
-            .bearer_auth(token)
-            .json(b),
+            .post(format!("{url}{method}"))
+            .header("connect-protocol-version", "1")
+            .bearer_auth(token),
     )
+}
+
+pub fn translate(batch: &[&String]) -> Result<Value> {
+    let req = rpc(
+        &var("MYMEDIA_TRANSLATION_URL"),
+        &var("MYMEDIA_TRANSLATION_TOKEN"),
+        "mymedia.translation.v1.TranslationService/Translate",
+    )
+    .ok_or("请检查翻译服务地址和令牌")?;
+    read(
+        req.json(
+            &json!({"targetLanguage":"zh-CN","texts":batch,"fields":vec!["title";batch.len()]}),
+        ),
+    )
+}
+
+pub fn remote(action: &str, b: &Value) -> Result<Value> {
+    let (method, body) = match action {
+        "search" => ("Search", b.clone()),
+        "subscriptions" => (
+            "Subscription",
+            serde_json::json!({"queryJson":b.to_string()}),
+        ),
+        "document" => (
+            "Document",
+            serde_json::json!({"provider":b["provider"],"movie":b["movie"],"language":b["language"],"operationJson":b["operation"].to_string()}),
+        ),
+        _ => return Err("不支持的元数据方法"),
+    };
+    let req = rpc(
+        &var("MYMEDIA_METADATA_URL"),
+        &var("MYMEDIA_METADATA_TOKEN"),
+        &format!("mymedia.metadata.v1.MetadataService/{method}"),
+    )
+    .ok_or("请检查元数据服务地址和令牌")?;
+    let envelope = read(req.json(&body))?;
+    serde_json::from_str(envelope["resultJson"].as_str().ok_or("元数据响应无效")?)
+        .map_err(|_| "元数据响应无效")
 }
 pub fn lookup(op: Value, req: RequestBuilder) -> Result<Value> {
     if var("MYMEDIA_METADATA_URL").is_empty() {
@@ -179,4 +214,5 @@ pub fn notify(message: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/network/tests.rs"]
 mod tests;

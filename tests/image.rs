@@ -83,8 +83,11 @@ fn rust_image_has_media_tools_and_serves_authenticated_preview() {
         .unwrap();
     let request = || {
         client
-            .post(format!("http://{address}/api/state"))
-            .json(&json!({"compact":true}))
+            .post(format!(
+                "http://{address}/mymedia.subscriptions.v1.SubscriptionsService/Execute"
+            ))
+            .header("connect-protocol-version", "1")
+            .json(&json!({"action":"state","parametersJson":json!({"compact":true}).to_string()}))
     };
     assert!(request().send().unwrap().status().is_client_error());
     let state: Value = request()
@@ -95,6 +98,7 @@ fn rust_image_has_media_tools_and_serves_authenticated_preview() {
         .unwrap()
         .json()
         .unwrap();
+    let state: Value = serde_json::from_str(state["resultJson"].as_str().unwrap()).unwrap();
     assert_eq!(state["preview"], true);
     assert_eq!(state["live"], false);
     assert_eq!(state["shows"], json!({}));

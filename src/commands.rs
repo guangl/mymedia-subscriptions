@@ -47,97 +47,169 @@ fn keys(st: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 impl Service {
+    fn delete(&self, st: &mut Value, key: &str) -> Result<()> {
+        let show = st["shows"][key].clone();
+        if !show.is_object() {
+            return Err("订阅不存在");
+        }
+        if !busy(st, key).is_empty() {
+            return Err("仍有未结束的任务");
+        }
+        if num(&show["bgm"]) > 0 && self.personal.lock().unwrap()["connected"] == true {
+            let mut ignored = rows(&st["anibtIgnored"]).to_vec();
+            if !ignored.contains(&show["bgm"]) {
+                ignored.push(show["bgm"].clone())
+            }
+            st["anibtIgnored"] = json!(ignored)
+        }
+        if show["kind"] == "av" {
+            remove(&mut st["history"], key);
+            st["jobs"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, j| j["key"] != key);
+        }
+        people::remember(st, &show);
+        for k in ["shows", "seen", "status"] {
+            remove(&mut st[k], key)
+        }
+        Ok(())
+    }
+
     pub fn command(&self, action: &str, b: &Value) -> Result<Value> {
-        let mut key = s(&b["key"]).to_owned();
-        let ok = json!({"ok":true});
-        if self.preview
-            && !matches!(
-                action,
-                "state"
-                    | "save"
-                    | "seasons"
-                    | "saveSeasons"
-                    | "import"
-                    | "delete"
-                    | "toggle"
-                    | "preview"
-                    | "template"
-                    | "discover"
-                    | "people"
-                    | "anibt"
-                    | "torrent"
-                    | "interval"
-                    | "refresh"
-            )
-        {
+        if self.preview && !preview_allowed(action) {
             return Err("验收副本禁止调度和下载");
         }
+        let key = s(&b["key"]);
         match action {
-            "state" => return Ok(self.snapshot(b)),
-            "seasons" => return Ok(json!({"seasons":catalog::seasons(s(&b["ref"]))?})),
-            "saveSeasons" => {
-                if b["show"]["kind"] != "series" {
-                    return Err("请选择电视剧");
-                }
-                let numbers = catalog::seasons(s(&b["show"]["ref"]))?;
-                if numbers.is_empty() || b["seasons"] != json!(numbers) {
-                    return Err("季数已变化，请重新打开作品资料");
-                }
-                let _guard = self.writer.lock().unwrap();
-                let mut st = self.read();
-                let mut added = 0;
-                for n in numbers {
-                    let mut v = b["show"].clone();
-                    v["season"] = json!(n);
-                    let show = model::build(&v, false, false)?;
-                    if entries(&st["shows"]).any(|(_, x)| {
-                        x["kind"] == "series" && x["ref"] == show["ref"] && x["season"] == n
-                    }) {
-                        continue;
-                    }
-                    model::insert(&mut st, "", show)?;
-                    added += 1;
-                }
-                if added > 0 {
-                    event(&mut st, "", &format!("新增 {added} 季订阅"), false);
-                    self.commit(&st)?;
-                    let _ = self.wake.try_send(());
-                }
-                return Ok(json!({"ok":true,"added":added}));
-            }
-            "discover" => return catalog::discover(b),
-            "torrent" => return feeds::torrent(s(&b["source"]).trim()),
-            "preview" => {
-                let show = model::build(
-                    &b["show"],
-                    b["show"]["kind"] == "anime" || b["show"]["kind"].is_null(),
-                    self.private,
-                )?;
-                let result = scheduler::review(self, &self.read(), &key, &show)?;
-                return Ok(
-                    json!({"rows":result.public,"errors":result.info["errors"],"have":result.info["have"]}),
-                );
-            }
-            "people" => return people::command(self, b, false),
+            "state" => Ok(self.snapshot(b)),
+            "collection" => self.collection(b),
+            "previewDelete" => self.preview_delete(b),
+            "seasons" => Ok(json!({"seasons":catalog::seasons(s(&b["ref"]))?})),
+            "saveSeasons" => self.save_seasons(b),
+            "discover" => catalog::discover(b),
+            "torrent" => feeds::torrent(s(&b["source"]).trim()),
+            "preview" => self.preview_show(key, b),
+            "people" => people::command(self, b, false),
             "anibt" => {
                 feeds::sync(self, b)?;
-                return Ok(ok);
+                Ok(json!({"ok":true}))
             }
-            "refresh" => {
-                if self.personal.lock().unwrap()["connected"] == true
-                    && (key.is_empty() || self.read()["shows"][&key]["kind"] == "anime")
-                {
-                    feeds::sync(self, &json!({}))?;
-                }
-                if self.preview {
-                    return scheduler::preview(self, &key);
-                }
-            }
-            _ => {}
+            "refresh" => self.refresh(key, b),
+            _ => self.change(action, key, b),
         }
+    }
+    fn save_seasons(&self, b: &Value) -> Result<Value> {
+        if b["show"]["kind"] != "series" {
+            return Err("请选择电视剧");
+        }
+        let numbers = catalog::seasons(s(&b["show"]["ref"]))?;
+        if numbers.is_empty() || b["seasons"] != json!(numbers) {
+            return Err("季数已变化，请重新打开作品资料");
+        }
+        let _guard = self.writer.lock().unwrap();
+        let mut st = self.read();
+        let mut added = 0;
+        for n in numbers {
+            let mut v = b["show"].clone();
+            v["season"] = json!(n);
+            let show = model::build(&v, false, false)?;
+            if entries(&st["shows"])
+                .any(|(_, x)| x["kind"] == "series" && x["ref"] == show["ref"] && x["season"] == n)
+            {
+                continue;
+            }
+            model::insert(&mut st, "", show)?;
+            added += 1;
+        }
+        if added > 0 {
+            event(&mut st, "", &format!("新增 {added} 季订阅"), false);
+            self.commit(&st)?;
+            let _ = self.wake.try_send(());
+        }
+        Ok(json!({"ok":true,"added":added}))
+    }
+    fn preview_show(&self, key: &str, b: &Value) -> Result<Value> {
+        let show = model::build(
+            &b["show"],
+            b["show"]["kind"] == "anime" || b["show"]["kind"].is_null(),
+            self.private,
+        )?;
+        let result = scheduler::review(self, &self.read(), key, &show)?;
+        Ok(json!({"rows":result.public,"errors":result.info["errors"],"have":result.info["have"]}))
+    }
+    fn refresh(&self, key: &str, b: &Value) -> Result<Value> {
+        if self.personal.lock().unwrap()["connected"] == true
+            && (key.is_empty() || self.read()["shows"][key]["kind"] == "anime")
+        {
+            feeds::sync(self, &json!({}))?;
+        }
+        if self.preview {
+            return scheduler::preview(self, key);
+        }
+
+        self.change("refresh", key, b)
+    }
+    fn delete_confirmed(&self, st: &mut Value, b: &Value) -> Result<()> {
+        let expected = b["expected"]
+            .as_object()
+            .filter(|v| !v.is_empty())
+            .ok_or("请选择订阅")?;
+        for (key, identity) in expected {
+            let show = &st["shows"][key];
+            let current = crate::removal::identity(show);
+            if identity != &current {
+                return Err("关联订阅已变化");
+            }
+            self.delete(st, key)?;
+            event(st, key, "delete", false);
+        }
+
+        Ok(())
+    }
+    fn load_shows(&self, st: &mut Value, action: &str, b: &Value) -> Result<()> {
+        if matches!(action, "preflight" | "cutover")
+            && (st["live"] == true
+                || ["shows", "jobs", "people"]
+                    .iter()
+                    .any(|k| entries(&st[*k]).next().is_some()))
+        {
+            return Err("切换仅适用于空实例");
+        }
+        if action == "import" && st["live"] == true {
+            return Err("先暂停调度");
+        }
+        if action != "start" {
+            for r in b["rows"].as_array().ok_or("订阅备份格式不正确")? {
+                let v = model::migrate(r, &b["exclude"], self.private)?;
+                if action != "import" && v["kind"] != "anime" {
+                    return Err("无效的番剧订阅");
+                }
+                model::insert(st, "", v).map_err(|_| "存在重复订阅，未导入")?;
+            }
+            if action != "import" && rows(&b["rows"]).is_empty() {
+                return Err("空订阅");
+            }
+        }
+
+        Ok(())
+    }
+    fn preflight(&self, st: &Value, b: &Value) -> Result<Value> {
+        let mut plan = json!({});
+        for (k, v) in entries(&st["shows"]).filter(|(_, v)| v["enabled"] == true) {
+            let r = scheduler::review(self, st, k, v)?;
+            if !rows(&r.info["errors"]).is_empty() {
+                return Err("来源检查失败");
+            }
+            plan[format!("{} S{}", s(&v["title"]), v["season"])] = json!({"library":rows(&r.info["have"]).len(),"candidates":r.picks.keys().collect::<Vec<_>>()});
+        }
+        Ok(json!({"count":rows(&b["rows"]).len(),"plan":plan}))
+    }
+    fn change(&self, action: &str, key: &str, b: &Value) -> Result<Value> {
+        let mut key = key.to_owned();
         let _guard = self.writer.lock().map_err(|_| "订阅写入不可用")?;
         let mut st = self.read();
-        let mut result = ok;
+        let mut result = json!({"ok":true});
         let mut log = true;
         let mut msg = action;
         match action {
@@ -147,49 +219,12 @@ impl Service {
                 reset(&mut st, &key);
                 msg = "保存订阅";
             }
-            "delete" => {
-                let show = st["shows"][&key].clone();
-                if !show.is_object() {
-                    return Err("订阅不存在");
-                }
-                if !busy(&st, &key).is_empty() {
-                    return Err("仍有未结束的任务");
-                }
-                if num(&show["bgm"]) > 0 && self.personal.lock().unwrap()["connected"] == true {
-                    let mut ignored = rows(&st["anibtIgnored"]).to_vec();
-                    if !ignored.contains(&show["bgm"]) {
-                        ignored.push(show["bgm"].clone())
-                    }
-                    st["anibtIgnored"] = json!(ignored)
-                }
-                if show["kind"] == "av" {
-                    remove(&mut st["history"], &key);
-                    st["jobs"]
-                        .as_object_mut()
-                        .unwrap()
-                        .retain(|_, j| j["key"] != key);
-                }
-                people::remember(&mut st, &show);
-                for k in ["shows", "seen", "status"] {
-                    remove(&mut st[k], &key)
-                }
+            "delete" => self.delete(&mut st, &key)?,
+            "deleteConfirmed" => {
+                self.delete_confirmed(&mut st, b)?;
+                log = false;
             }
-            "toggle" => {
-                let enabled = b["enabled"].as_bool().ok_or("请指定是否启用订阅")?;
-                for k in b["keys"].as_array().ok_or("订阅不存在")? {
-                    let k = s(k);
-                    if st["shows"][k].is_null() {
-                        return Err("订阅不存在");
-                    }
-                    st["shows"][k]["enabled"] = json!(enabled);
-                    reset(&mut st, k);
-                    if !st["status"][k].is_null() {
-                        for field in ["backfillPending", "finished", "localCheck"] {
-                            remove(&mut st["status"][k], field)
-                        }
-                    }
-                }
-            }
+            "toggle" => toggle(&mut st, b)?,
             "interval" if b.get("avSource").is_some() => return Err("请使用电影来源设置"),
             "interval" => {
                 st["interval"] = json!(
@@ -208,43 +243,13 @@ impl Service {
                     project(&v, model::RULES);
             }
             "import" | "preflight" | "cutover" | "start" => {
-                if matches!(action, "preflight" | "cutover")
-                    && (st["live"] == true
-                        || ["shows", "jobs", "people"]
-                            .iter()
-                            .any(|k| entries(&st[*k]).next().is_some()))
-                {
-                    return Err("切换仅适用于空实例");
-                }
-                if action == "import" && st["live"] == true {
-                    return Err("先暂停调度");
-                }
-                if action != "start" {
-                    for r in b["rows"].as_array().ok_or("订阅备份格式不正确")? {
-                        let v = model::migrate(r, &b["exclude"], self.private)?;
-                        if action != "import" && v["kind"] != "anime" {
-                            return Err("无效的番剧订阅");
-                        }
-                        model::insert(&mut st, "", v).map_err(|_| "存在重复订阅，未导入")?;
-                    }
-                    if action != "import" && rows(&b["rows"]).is_empty() {
-                        return Err("空订阅");
-                    }
-                }
+                self.load_shows(&mut st, action, b)?;
                 if action == "import" {
                     msg = "导入订阅"
                 } else {
                     downloads::guard_start(&st)?;
                     if action == "preflight" {
-                        let mut plan = json!({});
-                        for (k, v) in entries(&st["shows"]).filter(|(_, v)| v["enabled"] == true) {
-                            let r = scheduler::review(self, &st, k, v)?;
-                            if !rows(&r.info["errors"]).is_empty() {
-                                return Err("来源检查失败");
-                            }
-                            plan[format!("{} S{}", s(&v["title"]), v["season"])] = json!({"library":rows(&r.info["have"]).len(),"candidates":r.picks.keys().collect::<Vec<_>>()});
-                        }
-                        return Ok(json!({"count":rows(&b["rows"]).len(),"plan":plan}));
+                        return self.preflight(&st, b);
                     }
                     if b["stopped"] != true {
                         return Err("请先停用原调度器");
@@ -267,47 +272,9 @@ impl Service {
                 reset(&mut st, "");
                 msg = "暂停调度"
             }
-            "refresh" => {
-                if key.is_empty() {
-                    for rule in st["people"].as_object_mut().unwrap().values_mut() {
-                        if rule["enabled"] == true {
-                            rule["at"] = json!(0)
-                        }
-                    }
-                }
-                for k in keys(&st, &key)? {
-                    let info = &mut st["status"][&k];
-                    info["at"] = json!(0);
-                    remove(info, "localCheck");
-                    remove(info, "metadata")
-                }
-            }
+            "refresh" => queue_refresh(&mut st, &key)?,
             "backfill" => {
-                if st["live"] != true {
-                    return Err("请先恢复自动调度");
-                }
-                if key.is_empty() && b["all"] != true {
-                    return Err("请选择待补齐的订阅");
-                }
-                let mut count = 0;
-                for k in keys(&st, &key)? {
-                    if st["shows"][&k]["enabled"] == true
-                        && matches!(s(&st["shows"][&k]["kind"]), "anime" | "series")
-                        && st["status"][&k]["finished"] != true
-                        && rows(&st["status"][&k]["errors"]).is_empty()
-                        && busy(&st, &k).is_empty()
-                        && rows(&st["status"][&k]["gaps"])
-                            .iter()
-                            .any(|n| !rows(&st["shows"][&k]["skip"]).contains(n))
-                    {
-                        st["status"][&k]["backfillPending"] = json!(true);
-                        count += 1;
-                    }
-                }
-                if count == 0 {
-                    return Err("当前没有可补齐的订阅");
-                }
-                result["count"] = json!(count);
+                result["count"] = json!(backfill(&mut st, &key, b)?);
                 log = false;
             }
             "rollback" => {
@@ -340,5 +307,94 @@ impl Service {
     }
 }
 
+fn preview_allowed(action: &str) -> bool {
+    matches!(
+        action,
+        "state"
+            | "collection"
+            | "save"
+            | "seasons"
+            | "saveSeasons"
+            | "import"
+            | "delete"
+            | "previewDelete"
+            | "deleteConfirmed"
+            | "toggle"
+            | "preview"
+            | "template"
+            | "discover"
+            | "people"
+            | "anibt"
+            | "torrent"
+            | "interval"
+            | "refresh"
+    )
+}
+
+fn toggle(st: &mut Value, b: &Value) -> Result<()> {
+    let enabled = b["enabled"].as_bool().ok_or("请指定是否启用订阅")?;
+    for k in b["keys"].as_array().ok_or("订阅不存在")? {
+        let k = s(k);
+        if st["shows"][k].is_null() {
+            return Err("订阅不存在");
+        }
+        st["shows"][k]["enabled"] = json!(enabled);
+        reset(st, k);
+        if !st["status"][k].is_null() {
+            for field in ["backfillPending", "finished", "localCheck"] {
+                remove(&mut st["status"][k], field)
+            }
+        }
+    }
+
+    Ok(())
+}
+fn queue_refresh(st: &mut Value, key: &str) -> Result<()> {
+    if key.is_empty() {
+        for rule in st["people"].as_object_mut().unwrap().values_mut() {
+            if rule["enabled"] == true {
+                rule["at"] = json!(0)
+            }
+        }
+    }
+    for k in keys(st, key)? {
+        let info = &mut st["status"][&k];
+        info["at"] = json!(0);
+        remove(info, "localCheck");
+        remove(info, "metadata")
+    }
+
+    Ok(())
+}
+fn backfill(st: &mut Value, key: &str, b: &Value) -> Result<usize> {
+    if st["live"] != true {
+        return Err("请先恢复自动调度");
+    }
+    if key.is_empty() && b["all"] != true {
+        return Err("请选择待补齐的订阅");
+    }
+    let mut count = 0;
+    for k in keys(st, key)? {
+        if st["shows"][&k]["enabled"] == true
+            && matches!(s(&st["shows"][&k]["kind"]), "anime" | "series")
+            && st["status"][&k]["finished"] != true
+            && rows(&st["status"][&k]["errors"]).is_empty()
+            && busy(st, &k).is_empty()
+            && rows(&st["status"][&k]["gaps"])
+                .iter()
+                .any(|n| !rows(&st["shows"][&k]["skip"]).contains(n))
+        {
+            st["status"][&k]["backfillPending"] = json!(true);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err("当前没有可补齐的订阅");
+    }
+
+    Ok(count)
+}
+
 #[cfg(test)]
+#[path = "../tests/unit/commands/tests.rs"]
 mod tests;

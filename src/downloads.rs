@@ -515,5 +515,5 @@ pub fn submission_url(j: &Value, config: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-#[path = "downloads/tests.rs"]
+#[path = "../tests/unit/downloads/tests.rs"]
 pub(crate) mod tests;

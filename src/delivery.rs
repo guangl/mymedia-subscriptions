@@ -819,4 +819,5 @@ pub fn rollback(st: &mut Value, key: &str, n: i64) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/delivery/tests.rs"]
 mod tests;

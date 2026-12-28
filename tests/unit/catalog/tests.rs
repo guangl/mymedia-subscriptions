@@ -12,7 +12,17 @@ const REMOTE: &[(&str, &str)] = &[
     ("MYMEDIA_METADATA_TOKEN", "secret"),
 ];
 fn responding<T>(value: Value, body: impl FnOnce() -> T) -> T {
-    with_http(move |_| reply(value.clone()), body)
+    with_http(
+        move |r| {
+            if r.url().host_str() == Some("metadata.test") {
+                assert_eq!(r.headers()["connect-protocol-version"], "1");
+                reply(json!({"resultJson":value.to_string()}))
+            } else {
+                reply(value.clone())
+            }
+        },
+        body,
+    )
 }
 
 #[test]
@@ -209,18 +219,25 @@ fn aliases(items: Vec<Value>, responses: Vec<Value>) -> Vec<Value> {
             move |r| {
                 let body: Value =
                     serde_json::from_slice(r.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(
+                    r.url().path(),
+                    "/mymedia.metadata.v1.MetadataService/Subscription"
+                );
+                let body: Value =
+                    serde_json::from_str(body["queryJson"].as_str().unwrap()).unwrap();
+                let result = |v: Value| reply(json!({"resultJson":v.to_string()}));
                 match body["op"].as_str().unwrap() {
-                    "wiki_series" => reply(json!({"query":{"search":search}})),
+                    "wiki_series" => result(json!({"query":{"search":search}})),
                     "wiki_entities" => {
                         assert_eq!(body["aliases"], true);
-                        reply(json!({"entities":entities}))
+                        result(json!({"entities":entities}))
                     }
                     "maze_show" | "maze_lookup" | "maze_shows" => {
                         let value = responses.next().expect("excess TVmaze request");
                         if value.is_null() {
                             Err("offline")
                         } else {
-                            reply(value)
+                            result(value)
                         }
                     }
                     _ => panic!("{body}"),

@@ -271,3 +271,34 @@ fn version_rollback_replaces_file_and_locks_episode() {
         assert!(!backup.exists());
     });
 }
+
+#[test]
+fn confirmed_deletion_rechecks_all_identities_and_active_jobs_before_commit() {
+    let temp = tempdir().unwrap();
+    let app = service(&temp, true, false);
+    let mut st = app.read();
+    let identity =
+        json!({"kind":"movie","title":"Movie","ref":"tmdb:2","year":2026,"season":1,"bgm":0});
+    let second = json!({"kind":"anime","title":"Anime","ref":null,"year":null,"season":3,"bgm":4});
+    st["shows"] = json!({"a":identity,"b":second,"other":anime()});
+    app.commit(&st).unwrap();
+    let mut batch = json!({"expected":{"a":identity,"b":second}});
+    batch["expected"]["b"]["season"] = json!(2);
+    assert_eq!(
+        app.command("deleteConfirmed", &batch),
+        Err("关联订阅已变化")
+    );
+    assert_eq!(app.read(), st);
+    batch["expected"]["b"]["season"] = json!(3);
+    st["jobs"]["j"] = json!({"key":"b","n":2,"state":"下载中"});
+    app.commit(&st).unwrap();
+    assert_eq!(
+        app.command("deleteConfirmed", &batch),
+        Err("仍有未结束的任务")
+    );
+    assert_eq!(app.read(), st);
+    st["jobs"]["j"]["state"] = json!("完成");
+    app.commit(&st).unwrap();
+    assert_eq!(app.command("deleteConfirmed", &batch).unwrap()["ok"], true);
+    assert_eq!(app.read()["shows"], json!({"other":anime()}));
+}

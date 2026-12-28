@@ -144,7 +144,7 @@ impl Index {
 
 fn metadata(path: &str, body: &[u8]) -> Value {
     let input: Value = serde_json::from_slice(body).unwrap();
-    if path == "/v1/search" {
+    if path == "/mymedia.metadata.v1.MetadataService/Search" {
         let (id, title, original, year) = match input["kind"].as_str().unwrap() {
             "movie" => ("701", "灯塔", "Demo Beacon", 2026),
             "series" => ("702", "试播剧", "Demo Orbit", 2025),
@@ -152,7 +152,8 @@ fn metadata(path: &str, body: &[u8]) -> Value {
         };
         return json!({"candidates":[{"provider":"tmdb","id":id,"title":title,"original_title":original,"year":year}],"notes":[]});
     }
-    assert_eq!(path, "/v1/subscriptions");
+    assert_eq!(path, "/mymedia.metadata.v1.MetadataService/Subscription");
+    let input: Value = serde_json::from_str(input["queryJson"].as_str().unwrap()).unwrap();
     assert_eq!(input["op"], "tmdb_season");
     let seasons = (0..=2)
         .map(|n| json!({"season_number":n,"id":n+1,"episode_count":1}))
@@ -197,7 +198,8 @@ async fn handle(
         }
         (Method::POST, path) => {
             assert_eq!(headers["Authorization"], "Bearer fixture-metadata");
-            metadata(path, &body)
+            assert_eq!(headers["connect-protocol-version"], "1");
+            json!({"resultJson":metadata(path,&body).to_string()})
         }
         (method, path) => panic!("unexpected route {method} {path}"),
     };

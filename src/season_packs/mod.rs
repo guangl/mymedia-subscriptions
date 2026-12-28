@@ -18,6 +18,7 @@ pub(crate) use backup::replacement;
 mod backup;
 mod manifest;
 #[cfg(test)]
+#[path = "../../tests/unit/season_packs/tests.rs"]
 pub(crate) mod tests;
 
 pub fn enabled() -> bool {

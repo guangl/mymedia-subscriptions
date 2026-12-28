@@ -201,7 +201,11 @@ fn central_tmdb_filters_adult_movies_and_rejects_invalid_tokens_before_lookup() 
     let before = metadata.upstream.count();
     let denied = metadata
         .client()
-        .post(format!("{}/v1/search", metadata.url))
+        .post(format!(
+            "{}/mymedia.metadata.v1.MetadataService/Search",
+            metadata.url
+        ))
+        .header("connect-protocol-version", "1")
         .bearer_auth("wrong")
         .json(&json!({"kind":"movie","query":"Orbit","provider":"tmdb","language":"zh-CN"}))
         .send()
@@ -222,16 +226,21 @@ fn bangumi_calendar_and_scheduler_renew_the_next_tv_season() {
     // local metadata endpoints here to keep this test independent of public DNS.
     let client = metadata.client();
     let query = |body: Value| {
-        client
-            .post(format!("{}/v1/subscriptions", metadata.url))
+        let result = client
+            .post(format!(
+                "{}/mymedia.metadata.v1.MetadataService/Subscription",
+                metadata.url
+            ))
             .bearer_auth(TOKEN)
-            .json(&body)
+            .header("connect-protocol-version", "1")
+            .json(&json!({"queryJson":body.to_string()}))
             .send()
             .unwrap()
             .error_for_status()
             .unwrap()
             .json::<Value>()
-            .unwrap()
+            .unwrap();
+        serde_json::from_str::<Value>(result["resultJson"].as_str().unwrap()).unwrap()
     };
     let result = query(json!({"op":"bangumi_search","query":"Orbit"}));
     assert_eq!(result["list"][0]["id"], 37);
@@ -309,5 +318,5 @@ fn subscription_search_sends_only_internal_credentials_and_stops_at_redirects() 
     let service = Service::start(&vars);
     service.expect("discover", json!({"kind":"movie","q":"Orbit"}), 400);
     assert_eq!(upstream.count(), 1);
-    upstream.verify(&["/v1/search"]);
+    upstream.verify(&["/mymedia.metadata.v1.MetadataService/Search"]);
 }

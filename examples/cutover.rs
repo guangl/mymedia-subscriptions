@@ -13,7 +13,7 @@ use std::{
 };
 
 #[cfg(test)]
-#[path = "cutover/tests.rs"]
+#[path = "../tests/unit/examples/cutover/tests.rs"]
 mod tests;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -56,12 +56,19 @@ impl Host for DockerHost {
             .redirect(Policy::none())
             .no_proxy()
             .build()?
-            .post(format!("{}/api/{action}", self.url.trim_end_matches('/')))
+            .post(format!(
+                "{}/mymedia.subscriptions.v1.SubscriptionsService/Execute",
+                self.url.trim_end_matches('/')
+            ))
             .bearer_auth(token)
-            .json(body)
+            .header("connect-protocol-version", "1")
+            .json(&json!({"action":action,"parametersJson":body.to_string()}))
             .send()?
             .error_for_status()?;
-        Ok(response.json()?)
+        let result: Value = response.json()?;
+        Ok(serde_json::from_str(
+            result["resultJson"].as_str().ok_or("订阅响应无效")?,
+        )?)
     }
 }
 

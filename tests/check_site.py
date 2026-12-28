@@ -37,12 +37,11 @@ for link in guide.links:
     if link.startswith("#"):
         assert link[1:] in guide.ids, link
     elif not link.startswith("https://"):
-        assert link in ("style.css", "site.js", "openapi.json"), link
-        assert (Path(link) if link == "openapi.json" else Path("docs", link)).is_file()
-if Path("openapi.json").exists():
-    spec = json.loads(Path("openapi.json").read_text())
-    assert "openapi.json" in guide.links and spec["info"]["version"] == version
-    for path, methods in spec["paths"].items():
-        assert spec["servers"][0]["url"] + path in text
-        example = methods["post"]["requestBody"]["content"]["application/json"]["example"]
-        assert json.dumps(example, ensure_ascii=False) in text, path
+        assert link in ("style.css", "site.js", "rpc.proto"), link
+        assert Path("src" if link == "rpc.proto" else "docs", link).is_file()
+assert "rpc.proto" in guide.links
+assert text.count("/mymedia.subscriptions.v1.SubscriptionsService/Execute") == 2
+examples = [json.loads(line.strip()[8:-1]) for line in text.splitlines()
+            if line.strip().startswith("--json '")]
+assert [e["action"] for e in examples] == ["state", "people"]
+assert all(isinstance(json.loads(e["parametersJson"]), dict) for e in examples)

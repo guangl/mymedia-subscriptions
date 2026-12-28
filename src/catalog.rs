@@ -788,5 +788,5 @@ pub fn seasons(reference: &str) -> Result<Vec<i64>> {
 }
 
 #[cfg(test)]
-#[path = "catalog/tests.rs"]
+#[path = "../tests/unit/catalog/tests.rs"]
 mod tests;

@@ -1,11 +1,13 @@
 //! Independent subscription service. Keep state readers off the writer queue.
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::post,
+    Router,
+    extract::Request,
+    http::{HeaderValue, header},
+    middleware::{self, Next},
+    response::Response as HttpResponse,
 };
+use connectrpc::{ConnectError, Limits, RequestContext, Response, ServiceRequest, ServiceResult};
+use mymedia::subscriptions::v1::{ExecuteRequest, ExecuteResponse, SubscriptionsService};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -31,9 +33,11 @@ use std::env::var as config;
 #[cfg(test)]
 use support::config;
 
+connectrpc::include_generated!();
 mod anime;
 mod archive;
 mod catalog;
+mod collection;
 mod commands;
 mod delivery;
 mod downloads;
@@ -47,13 +51,15 @@ mod preview;
 mod quality;
 mod recovery;
 mod releases;
+mod removal;
 mod scheduler;
 mod season_packs;
 mod snapshot;
 #[cfg(test)]
-#[path = "support/tests.rs"]
+#[path = "../tests/unit/support/tests.rs"]
 mod support;
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;
 mod xunlei;
 
@@ -227,46 +233,74 @@ impl Service {
     }
 }
 
-async fn api(
-    State(service): State<Arc<Service>>,
-    Path(action): Path<String>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let auth = headers
-        .get("authorization")
-        .map(|x| x.as_bytes())
-        .unwrap_or_default();
-    let (status, result) = if service.token.chars().count() < 16
-        || !bool::from(auth.ct_eq(format!("Bearer {}", service.token).as_bytes()))
-    {
-        (
-            StatusCode::UNAUTHORIZED,
-            json!({"detail":"请输入至少 16 位的服务令牌"}),
-        )
-    } else if let Ok(b @ Value::Object(_)) = serde_json::from_slice(&body) {
-        match spawn_blocking(move || service.command(&action, &b)).await {
-            Ok(Ok(v)) => (StatusCode::OK, v),
-            Ok(Err(e)) => (StatusCode::BAD_REQUEST, json!({"detail":e})),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"detail":"订阅操作失败"}),
-            ),
+struct Gateway(Arc<Service>);
+impl Gateway {
+    async fn dispatch(
+        &self,
+        action: String,
+        parameters: &str,
+    ) -> std::result::Result<Value, ConnectError> {
+        let Ok(body @ Value::Object(_)) = serde_json::from_str(parameters) else {
+            return Err(ConnectError::invalid_argument("订阅参数必须为对象"));
+        };
+        let service = self.0.clone();
+        spawn_blocking(move || service.command(&action, &body))
+            .await
+            .map_err(|_| ConnectError::internal("订阅操作失败"))?
+            .map_err(ConnectError::invalid_argument)
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl SubscriptionsService for Gateway {
+    async fn execute(
+        &self,
+        ctx: RequestContext,
+        r: ServiceRequest<'_, ExecuteRequest>,
+    ) -> ServiceResult<ExecuteResponse> {
+        let auth = ctx
+            .header("authorization")
+            .map(|h| h.as_bytes())
+            .unwrap_or_default();
+        if self.0.token.chars().count() < 16
+            || !bool::from(auth.ct_eq(format!("Bearer {}", self.0.token).as_bytes()))
+        {
+            return Err(ConnectError::unauthenticated("请输入至少 16 位的服务令牌"));
         }
-    } else {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"detail":[{"type":"dict_type","loc":["body"],"msg":"Input should be a valid dictionary"}]}),
-        )
-    };
-    (status,[("cache-control","no-store"),("content-security-policy","default-src 'self'; img-src 'self' https:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")],Json(result)).into_response()
+        let query = r.to_owned_message();
+        let result = self.dispatch(query.action, &query.parameters_json).await?;
+        Response::ok(ExecuteResponse {
+            result_json: result.to_string(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn prevent_cache(req: Request, next: Next) -> HttpResponse {
+    let mut reply = next.run(req).await;
+    reply
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    reply
 }
 
 fn router(service: Arc<Service>) -> Router {
+    let limit = 16 * 1024 * 1024;
+    let rpc = connectrpc::Router::new()
+        .add_service(Arc::new(Gateway(service)))
+        .with_route_limits(
+            "/mymedia.subscriptions.v1.SubscriptionsService/Execute",
+            Limits::default()
+                .with_max_request_body_size(limit)
+                .with_max_message_size(limit),
+        )
+        .into_axum_service();
     Router::new()
-        .route("/api/{action}", post(api))
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
-        .with_state(service)
+        .route_service(
+            "/mymedia.subscriptions.v1.SubscriptionsService/{method}",
+            rpc,
+        )
+        .layer(middleware::from_fn(prevent_cache))
 }
 
 type Startup = std::result::Result<(), Box<dyn std::error::Error>>;

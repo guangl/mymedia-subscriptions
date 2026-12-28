@@ -724,5 +724,5 @@ pub fn resolve(st: &mut Value, b: &Value, private: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "people/tests.rs"]
+#[path = "../tests/unit/people/tests.rs"]
 mod tests;

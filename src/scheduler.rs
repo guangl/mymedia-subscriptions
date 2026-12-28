@@ -732,5 +732,5 @@ impl Service {
 }
 
 #[cfg(test)]
-#[path = "scheduler/tests.rs"]
+#[path = "../tests/unit/scheduler/tests.rs"]
 mod tests;

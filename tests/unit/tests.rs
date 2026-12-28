@@ -360,24 +360,10 @@ async fn request_worker_failure_returns_sanitized_error() {
         .join()
         .is_err()
     );
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        "authorization",
-        format!("Bearer {}", service.token).parse().unwrap(),
-    );
-    let response = crate::api(
-        axum::extract::State(service),
-        axum::extract::Path("state".into()),
-        headers,
-        "{}".into(),
-    )
-    .await;
-    assert_eq!(response.status(), 500);
-    let data = axum::body::to_bytes(response.into_body(), 1024)
+    let error = crate::Gateway(service)
+        .dispatch("state".into(), "{}")
         .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&data).unwrap(),
-        json!({"detail":"订阅操作失败"})
-    );
+        .unwrap_err();
+    assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+    assert_eq!(error.message.as_deref(), Some("订阅操作失败"));
 }

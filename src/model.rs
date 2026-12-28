@@ -395,4 +395,5 @@ pub fn insert(st: &mut Value, key: &str, v: Value) -> Result<String> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/model/tests.rs"]
 mod tests;

@@ -411,4 +411,5 @@ impl Disc {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/playback/disc/tests.rs"]
 mod tests;

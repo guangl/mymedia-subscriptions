@@ -42,5 +42,5 @@ for format in text lcov; do
   extension=json
   if [[ "$format" == lcov ]]; then extension=lcov; fi
   "$llvm/llvm-cov" export -format="$format" -instr-profile=coverage/subscriptions.profdata \
-    -ignore-filename-regex='/tests\.rs$' "$service" -object "$cutover" "$PWD/src" "$PWD/examples" > "coverage/subscriptions.$extension"
+    -ignore-filename-regex='/tests/' "$service" -object "$cutover" "$PWD/src" "$PWD/examples" > "coverage/subscriptions.$extension"
 done

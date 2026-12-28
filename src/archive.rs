@@ -20,7 +20,7 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
-#[path = "archive/tests.rs"]
+#[path = "../tests/unit/archive/tests.rs"]
 pub(crate) mod tests;
 
 const INVALID: &str = "无法核实公开档案";

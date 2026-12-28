@@ -1,7 +1,7 @@
 //! Calendar, title localization and periodic episode metadata.
 use crate::{
     Result, catalog, merge, model,
-    network::{client, lookup, read, remote, text},
+    network::{client, lookup, read, remote, text, translate},
     now, num, rows, s, var,
 };
 use chrono::{Duration, Utc};
@@ -153,14 +153,9 @@ pub fn localize(items: &mut [Value]) {
             pending.entry(raw).or_default().push(i)
         }
     }
-    let url = var("MYMEDIA_TRANSLATION_URL");
-    let token = var("MYMEDIA_TRANSLATION_TOKEN");
-    if url.is_empty() || token.is_empty() {
-        return;
-    }
     let names = pending.keys().collect::<Vec<_>>();
     for batch in names.chunks(24) {
-        let Ok(v)=read(client().post(format!("{}/translate",url.trim_end_matches('/'))).bearer_auth(&token).json(&json!({"target_language":"zh-CN","texts":batch,"fields":vec!["title";batch.len()]})))else{break};
+        let Ok(v) = translate(batch) else { break };
         let translations = rows(&v["translations"]);
         if translations.len() != batch.len() {
             break;
@@ -180,7 +175,7 @@ fn subject(id: i64) -> Result<Value> {
         read(client().get(format!("https://api.bgm.tv/v0/subjects/{id}")))
     } else {
         remote(
-            "work/document",
+            "document",
             &json!({"provider":"bangumi","movie":false,"language":"zh-CN","operation":{"work":{"id":id.to_string(),"basic":true}}}),
         )
     }
@@ -255,5 +250,5 @@ pub fn metadata(show: &mut Value, info: &mut Value) -> Result<Vec<Value>> {
 }
 
 #[cfg(test)]
-#[path = "anime/tests.rs"]
+#[path = "../tests/unit/anime/tests.rs"]
 mod tests;

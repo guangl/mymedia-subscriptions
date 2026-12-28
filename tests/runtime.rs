@@ -1,4 +1,4 @@
-//! End-to-end tests through the HTTP contract, persisted state and media files.
+//! End-to-end tests through ConnectRPC, persisted state and media files.
 use chrono::Utc;
 use serde_json::{Value, json};
 use site::{Site, stem};
@@ -142,8 +142,8 @@ fn verify_startup(config: &Environment, root: &Path) {
         preview.insert("AV_PREVIEW".into(), private.into());
         preview.insert("AV_LIBRARY".into(), String::new());
         let app = Service::start(&preview);
-        assert_eq!(app.post("state", json!({}))["preview"], true);
-        app.expect("state", json!(["invalid"]), 422);
+        assert_eq!(app.expect("state", json!({}), 200)["preview"], true);
+        app.expect("state", json!(["invalid"]), 400);
         app.expect("start", json!({}), 400);
     }
     let mut short = config.clone();

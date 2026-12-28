@@ -6,9 +6,12 @@ use crate::{
     entries, feeds, id, merge, model, now, num, project, releases, remove, rows, s,
 };
 use regex::Regex;
+#[cfg(not(test))]
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use tests::statvfs;
 
 pub fn public(job: &Value) -> Value {
     let mut v = project(
@@ -582,5 +585,5 @@ pub fn command(service: &Service, st: &mut Value, b: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "quality/tests.rs"]
+#[path = "../tests/unit/quality/tests.rs"]
 mod tests;

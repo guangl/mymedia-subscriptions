@@ -358,5 +358,5 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "recovery/tests.rs"]
+#[path = "../tests/unit/recovery/tests.rs"]
 mod tests;

@@ -38,7 +38,10 @@ impl Upstream {
     pub fn start() -> Self {
         let calls = Calls::default();
         let router = Router::new()
-            .route("/v1/search", post(redirect_search))
+            .route(
+                "/mymedia.metadata.v1.MetadataService/Search",
+                post(redirect_search),
+            )
             .fallback(get(provider))
             .with_state(calls.clone());
         let runtime = Builder::new_multi_thread()

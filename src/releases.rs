@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
-#[path = "releases/tests.rs"]
+#[path = "../tests/unit/releases/tests.rs"]
 mod tests;
 
 pub fn label() -> &'static str {

@@ -7,7 +7,7 @@ on:
       - 'tests/check_site.py'
       - '.github/workflows/pages.yml'
       - 'Cargo.toml'
-      - 'openapi.json'
+      - 'src/rpc.proto'
   pull_request:
     paths: *inputs
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
           python3 tests/check_site.py
           mkdir site
           cp docs/{index.html,style.css,site.js} site/
-          if test -f openapi.json; then cp openapi.json site/; fi
+          cp src/rpc.proto site/
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:

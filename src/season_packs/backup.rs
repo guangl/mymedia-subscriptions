@@ -110,5 +110,5 @@ pub fn replacement(show: &Value, st: &Value, key: &str, tasks: &[Value]) -> Resu
 }
 
 #[cfg(test)]
-#[path = "backup/tests.rs"]
+#[path = "../../tests/unit/season_packs/backup/tests.rs"]
 mod tests;

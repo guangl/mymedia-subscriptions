@@ -312,9 +312,11 @@ fn request_adapter_posts_authenticated_json_and_rejects_bad_responses() {
     host.url = format!("http://{}/", socket.local_addr().unwrap());
     let server = thread::spawn(move || {
         for (status, body) in [
-            ("200 OK", r#"{"live":true}"#),
+            ("200 OK", r#"{"resultJson":"{\"live\":true}"}"#),
             ("500 Error", "{}"),
             ("200 OK", "bad"),
+            ("200 OK", "{}"),
+            ("200 OK", r#"{"resultJson":"invalid"}"#),
         ] {
             let (mut stream, _) = socket.accept().unwrap();
             stream
@@ -323,7 +325,10 @@ fn request_adapter_posts_authenticated_json_and_rejects_bad_responses() {
             let mut reader = BufReader::new(&stream);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert_eq!(line, "POST /api/state HTTP/1.1\r\n");
+            assert_eq!(
+                line,
+                "POST /mymedia.subscriptions.v1.SubscriptionsService/Execute HTTP/1.1\r\n"
+            );
             let mut headers = String::new();
             loop {
                 line.clear();
@@ -336,9 +341,11 @@ fn request_adapter_posts_authenticated_json_and_rejects_bad_responses() {
             }
             assert!(headers.contains("authorization: bearer unit-test\r\n"));
             assert!(headers.contains("content-type: application/json\r\n"));
-            let mut request = [0; 2];
+            assert!(headers.contains("connect-protocol-version: 1\r\n"));
+            let expected = json!({"action":"state","parametersJson":"{}"}).to_string();
+            let mut request = vec![0; expected.len()];
             reader.read_exact(&mut request).unwrap();
-            assert_eq!(&request, b"{}");
+            assert_eq!(request, expected.as_bytes());
             write!(
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -351,8 +358,9 @@ fn request_adapter_posts_authenticated_json_and_rejects_bad_responses() {
         host.request("state", &json!({})).unwrap(),
         json!({"live":true})
     );
-    assert!(host.request("state", &json!({})).is_err());
-    assert!(host.request("state", &json!({})).is_err());
+    for _ in 0..4 {
+        assert!(host.request("state", &json!({})).is_err());
+    }
     server.join().unwrap();
 }
 

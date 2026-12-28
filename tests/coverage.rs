@@ -17,9 +17,7 @@ fn collect_sources(dir: &Path, sources: &mut BTreeSet<PathBuf>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             collect_sources(&path, sources);
-        } else if path.extension().is_some_and(|ext| ext == "rs")
-            && path.file_name().unwrap() != "tests.rs"
-        {
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
             sources.insert(path.canonicalize().unwrap());
         }
     }

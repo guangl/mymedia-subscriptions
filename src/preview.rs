@@ -5,6 +5,7 @@ use std::{ffi::OsString, fs, io::Read, path::Path};
 use tempfile::NamedTempFile;
 
 #[cfg(test)]
+#[path = "../tests/unit/preview/tests.rs"]
 mod tests;
 
 fn files(root: &Path, show: &Value) -> std::io::Result<Vec<String>> {

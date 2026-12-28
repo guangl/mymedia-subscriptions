@@ -8,9 +8,21 @@ use crate::{
     entries, merge, now, num, rows, s,
     support::{reply, with_env, with_http},
 };
+use rustix::fs::StatVfs;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, process::Command, sync::Arc};
 use tempfile::TempDir;
+
+// Keep the real statvfs error path while giving simulated downloads a
+// deterministic volume. Parallel builds can consume the host's 10% reserve.
+pub(super) fn statvfs(path: &Path) -> rustix::io::Result<StatVfs> {
+    let mut disk = rustix::fs::statvfs(path)?;
+    if crate::support::config("TEST_QUALITY_DISK").is_ok() {
+        disk.f_blocks = (100_u64 << 30) / disk.f_frsize;
+        disk.f_bavail = disk.f_blocks / 2;
+    }
+    Ok(disk)
+}
 
 fn service(dir: &TempDir) -> Arc<Service> {
     Service::open(
@@ -306,6 +318,7 @@ fn with_media(test: impl FnOnce(&Service, &Path, Value)) {
         ("SERIES_LIBRARY", mount("series")),
         ("AV_LIBRARY", mount(".private-video")),
         ("MIN_GIB", "0".into()),
+        ("TEST_QUALITY_DISK", "1".into()),
         ("QB_URL", "http://localhost:8080".into()),
         ("QB_STAGE", "/stage".into()),
     ];

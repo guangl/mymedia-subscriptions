@@ -19,7 +19,7 @@ for file in LICENSE NOTICE THIRD_PARTY.md; do
 done
 url="http://$(docker port "$id" 8879/tcp)"
 request=(curl -sS --max-time 10 --retry 5 --retry-connrefused)
-"${request[@]}" -f --json '{"compact":true}' -H 'Authorization: Bearer fixture-only-preview-token' "$url/api/state" | jq -e 'type == "object"' >/dev/null
+"${request[@]}" -f -H 'Connect-Protocol-Version: 1' --json '{"action":"state","parametersJson":"{\"compact\":true}"}' -H 'Authorization: Bearer fixture-only-preview-token' "$url/mymedia.subscriptions.v1.SubscriptionsService/Execute" | jq -e '.resultJson | fromjson | .preview and (.live == false)' >/dev/null
 docker exec "$id" subscriptions-healthcheck
 
 mkdir -p dist

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::{io::Read, time::Duration};
 
 #[cfg(test)]
+#[path = "../../tests/unit/xunlei/tests.rs"]
 mod tests;
 
 const ERROR: &str = "迅雷任务未确认，请核对下载器";

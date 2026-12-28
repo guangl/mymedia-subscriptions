@@ -18,6 +18,7 @@ use unicode_normalization::UnicodeNormalization;
 
 mod disc;
 #[cfg(test)]
+#[path = "../../tests/unit/playback/tests.rs"]
 pub(crate) mod tests;
 
 const BAD: &str = "媒体核验失败，保留原始文件";

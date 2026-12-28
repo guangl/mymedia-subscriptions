@@ -20,8 +20,8 @@
   <a href="#install">启动容器</a>
   <a href="#auth">接入片屿</a>
   <strong>接口与示例</strong>
-  <a href="#api"><span class="verb post">POST</span> /api/state</a>
-  <a href="#people"><span class="verb post">POST</span> /api/people</a>
+  <a href="#api"><span class="verb post">RPC</span> Execute · state</a>
+  <a href="#people"><span class="verb post">RPC</span> Execute · people</a>
   <a href="#anime">番剧与缺集</a>
   <a href="#deploy">正式部署与迁移</a>
   <strong>维护</strong>
@@ -31,7 +31,7 @@
 </nav>
 <main>
 <section id="start">
-  <div class="eyebrow">HTTP API <span>/</span> v1.0.0</div>
+  <div class="eyebrow">ConnectRPC <span>/</span> v1.0.0</div>
   <h1>订阅服务</h1>
   <p class="lead">跟踪番剧、电影和电视剧的更新，核对缺集和下载状态，将通过检查的文件交付到片库。</p>
   <div class="actions"><a class="primary" href="#install">快速开始 <span>↓</span></a><a href="#api">查看请求示例 →</a></div>
@@ -48,16 +48,16 @@ docker run --rm -d --name mymedia-subscriptions --cap-drop ALL \
 <section id="auth">
   <h2>接入片屿</h2>
   <p>在片屿设置 <code>MYMEDIA_SUBSCRIPTIONS_URL=http://127.0.0.1:8879</code> 和 <code>MYMEDIA_SUBSCRIPTIONS_TOKEN</code>。后者与容器的 <code>TOKEN</code> 一致，至少 16 个字符。跨容器访问时请使用内部服务地址，跨主机请使用 HTTPS。</p>
-  <p>客户端通过片屿管理订阅。独立服务提供 HTTP 接口，访问根地址不会打开网页。下载器凭据只保存在订阅端。</p>
+  <p>客户端通过片屿管理订阅。独立服务使用 <a href="rpc.proto">SubscriptionsService.Execute</a>。片屿网关通过 Connect Protobuf 调用，下方使用 Connect JSON 调试同一个方法。升级时请同步更新各服务。下载器凭据只保存在订阅端。</p>
 </section>
 <section id="api">
-  <h2><span class="verb post">POST</span> /api/state</h2>
+  <h2><span class="verb post">RPC</span> Execute · state</h2>
   <p>保持启动时的终端环境，读取精简状态。请求使用 Bearer 令牌和 JSON 对象。状态接口可用于检查容器是否就绪。</p>
-  <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/api/state \
+  <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/mymedia.subscriptions.v1.SubscriptionsService/Execute \
   -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  --data '{"compact": true}'</code></pre></div>
-  <p>预期返回 HTTP 200。先确认 <code>preview</code> 为 true，再查看各项内容。</p>
+  -H 'Connect-Protocol-Version: 1' \
+  --json '{"action":"state","parametersJson":"{\"compact\":true}"}'</code></pre></div>
+  <p>将返回对象的 <code>resultJson</code> 字符串解析为 JSON。先确认 <code>preview</code> 为 true，再查看各项内容。</p>
   <dl>
   <div><dt><code>shows / jobs</code></dt><dd>订阅与下载任务。新预览容器中均为空对象。</dd></div>
   <div><dt><code>people</code></dt><dd>已订阅的人物规则。</dd></div>
@@ -66,12 +66,12 @@ docker run --rm -d --name mymedia-subscriptions --cap-drop ALL \
 </dl>
 </section>
 <section id="people">
-  <h2><span class="verb post">POST</span> /api/people</h2>
+  <h2><span class="verb post">RPC</span> Execute · people</h2>
   <p>按姓名检索导演。此请求会访问已配置的公共来源。检查结果中的来源编号和作品后，再决定是否添加人物规则。</p>
-  <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/api/people \
+  <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/mymedia.subscriptions.v1.SubscriptionsService/Execute \
   -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  --data '{"op": "search", "kind": "movie", "role": "director", "q": "示例"}'</code></pre></div>
+  -H 'Connect-Protocol-Version: 1' \
+  --json '{"action":"people","parametersJson":"{\"op\":\"search\",\"kind\":\"movie\",\"role\":\"director\",\"q\":\"示例\"}"}'</code></pre></div>
   <p>支持电影导演、电影演员和剧集演员。查看作品使用 <code>op=works</code>，需要提供选定的 <code>ref</code>。片屿网关对应路径是 <code>/api/subscriptions/people</code>。</p>
 </section>
 <section id="anime">

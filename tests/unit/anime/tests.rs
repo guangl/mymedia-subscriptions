@@ -111,10 +111,15 @@ fn localization_deduplicates_and_validates_translations() {
     with_env(TRANSLATION, || {
         with_http(
             |req| {
-                assert_eq!(req.url().as_str(), "https://translation.test/translate");
+                assert_eq!(
+                    req.url().as_str(),
+                    "https://translation.test/mymedia.translation.v1.TranslationService/Translate"
+                );
                 assert_eq!(req.headers()["authorization"], "Bearer secret");
                 let body: Value =
                     serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(req.headers()["connect-protocol-version"], "1");
+                assert_eq!(body["targetLanguage"], "zh-CN");
                 assert_eq!(body["texts"], json!(["A / あ", "B", "C"]));
                 reply(json!({"translations":[" 動畫 ","日本語の","长".repeat(200)]}))
             },
@@ -217,10 +222,12 @@ fn metadata_requires_episode_array_and_skips_unreliable_totals() {
         || {
             with_http(
                 |r| match r.url().path() {
-                    "/v1/work/document" => {
-                        reply(json!({"eps":5001,"images":{"common":"http://image.test"}}))
+                    "/mymedia.metadata.v1.MetadataService/Document" => reply(
+                        json!({"resultJson":json!({"eps":5001,"images":{"common":"http://image.test"}}).to_string()}),
+                    ),
+                    "/mymedia.metadata.v1.MetadataService/Subscription" => {
+                        reply(json!({"resultJson":json!({"data":[]}).to_string()}))
                     }
-                    "/v1/subscriptions" => reply(json!({"data":[]})),
                     _ => panic!("{}", r.url()),
                 },
                 || {

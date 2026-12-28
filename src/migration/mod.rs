@@ -83,4 +83,5 @@ pub(super) fn park(state: &mut Value) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/migration/tests.rs"]
 mod tests;

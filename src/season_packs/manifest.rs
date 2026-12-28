@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[cfg(test)]
-#[path = "manifest/tests.rs"]
+#[path = "../../tests/unit/season_packs/manifest/tests.rs"]
 mod tests;
 
 pub(super) const INVALID: &str = "整季种子或分集清单不匹配";

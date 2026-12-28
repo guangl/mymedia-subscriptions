@@ -1,6 +1,8 @@
 //! Run an isolated service process on a kernel-assigned loopback port.
+use buffa::Message;
+use mymedia::subscriptions::v1::{ExecuteRequest, ExecuteResponse};
 use reqwest::{blocking::Client, redirect::Policy};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env,
@@ -11,6 +13,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+connectrpc::include_generated!();
 
 pub struct Service {
     process: Child,
@@ -79,12 +83,31 @@ impl Service {
             .parse()
             .unwrap();
         assert!(address.ip().is_loopback() && address.port() > 0);
-        service.base = format!("http://{address}/api");
+        service.base =
+            format!("http://{address}/mymedia.subscriptions.v1.SubscriptionsService/Execute");
         service
     }
 
     pub fn post(&self, action: &str, body: Value) -> Value {
-        self.expect(action, body, 200)
+        let request = ExecuteRequest {
+            action: action.to_owned(),
+            parameters_json: body.to_string(),
+            ..Default::default()
+        };
+        let response = self
+            .http
+            .post(&self.base)
+            .bearer_auth(&self.token)
+            .header("connect-protocol-version", "1")
+            .header("content-type", "application/proto")
+            .body(request.encode_to_vec())
+            .send()
+            .unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.status(), 200, "{action}: {response:?}");
+        assert_eq!(response.headers()["content-type"], "application/proto");
+        let result = ExecuteResponse::decode_from_slice(&response.bytes().unwrap()).unwrap();
+        serde_json::from_str(&result.result_json).unwrap()
     }
 
     pub fn expect(&self, action: &str, body: Value, status: u16) -> Value {
@@ -94,16 +117,21 @@ impl Service {
     pub fn auth(&self, action: &str, body: Value, status: u16, token: &str) -> Value {
         let response = self
             .http
-            .post(format!("{}/{action}", self.base))
+            .post(&self.base)
             .bearer_auth(token)
-            .json(&body)
+            .header("connect-protocol-version", "1")
+            .json(&json!({"action":action,"parametersJson":body.to_string()}))
             .send()
             .unwrap();
         let actual = response.status().as_u16();
         assert_eq!(response.headers()["cache-control"], "no-store");
         let result: Value = response.json().unwrap();
         assert_eq!(actual, status, "{action}: {result}");
-        result
+        if status == 200 {
+            serde_json::from_str(result["resultJson"].as_str().unwrap()).unwrap()
+        } else {
+            json!({"detail":result["message"]})
+        }
     }
 }
 
