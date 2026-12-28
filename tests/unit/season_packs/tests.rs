@@ -1,8 +1,15 @@
-use super::{aliases, check_space, check_submission, links, manifest, search, select};
+use super::{aliases, check_space, check_submission, links, manifest, ready, search, select};
 use crate::support::{reply, with_env, with_http};
-use crate::{downloads::torrent_hash, model::busy, recovery, rows, s};
+use crate::{
+    downloads::{Qb, tests::mounted, torrent_hash},
+    model::busy,
+    recovery, rows, s,
+};
 use serde_json::{Value, json};
-use std::fs::{self, File};
+use std::{
+    fs::{self, File},
+    time::{Duration, SystemTime},
+};
 
 pub(crate) fn show() -> Value {
     json!({"kind":"series","ref":"tvmaze:42","title":"12.3","year":2018,"season":2,"total":2})
@@ -220,4 +227,183 @@ fn rejects_changed_parent_missing_files_and_incomplete_or_duplicate_episodes() {
         .unwrap()
         .remove(names[1]);
     rejects(&incomplete, vec![one]);
+}
+
+#[test]
+fn xunlei_requires_stable_final_names_and_all_sidecars_for_each_episode() {
+    mounted(|_, base| {
+        let names = [
+            "12.3.Some.Name.S02EP01.mkv",
+            "12.3.Some.Name.S02EP02.mkv",
+            "12.3.Some.Name.S02EP01.Cht.srt",
+        ];
+        let pack = parse(&names).unwrap();
+        let job = json!({"tag":"j","_xl":{},"_pack":pack,"n":1,"_episodes":[1,2],"hash":pack["digest"],"_partial":true});
+        let stage = base.join("xl");
+        let dir = stage.join("j/Season");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(stage.join(".media-subscriptions-root"), []).unwrap();
+        let stamp = SystemTime::now() - Duration::from_secs(30);
+        let write = |name: &str| {
+            let file = File::create(dir.join(name)).unwrap();
+            file.set_len(1048576).unwrap();
+            file.set_modified(stamp).unwrap();
+        };
+        with_env(&[("XUNLEI_STAGE", stage.to_str().unwrap())], || {
+            let qb = Qb::connect(1).unwrap();
+            let check = || {
+                ready(&show(), &job, &qb)
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            };
+            write(names[0]);
+            let temporary = format!("{}.xltd", names[1]);
+            write(&temporary);
+            assert!(check().is_empty());
+            write(names[2]);
+            assert_eq!(check(), [1]);
+            let mut paths = vec![dir.join(names[0]), dir.join(names[2]), dir.join(&temporary)];
+            select(&show(), &job, &stage.join("j"), &mut paths).unwrap();
+            assert_eq!(paths, [dir.join(names[0]), dir.join(names[2])]);
+            write(names[1]);
+            assert_eq!(check(), [1]);
+            fs::remove_file(dir.join(temporary)).unwrap();
+            assert_eq!(check(), [1, 2]);
+            File::create(dir.join(names[0]))
+                .unwrap()
+                .set_len(1)
+                .unwrap();
+            assert_eq!(check(), [2]);
+            assert!(select(&show(), &job, &stage.join("j"), &mut paths).is_err());
+        });
+    });
+}
+
+#[test]
+fn filtered_replacement_validates_the_whole_manifest_but_needs_only_the_gap() {
+    let names = [
+        "12.3.Some.Name.S02EP01.mkv",
+        "12.3.Some.Name.S02EP02.mkv",
+        "12.3.Some.Name.S02EP02.Cht.srt",
+    ];
+    let pack = parse(&names).unwrap();
+    let mut job = json!({"_pack":pack,"n":2,"_episodes":[2],"hash":pack["digest"]});
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("Season");
+    fs::create_dir_all(&dir).unwrap();
+    let mut paths = vec![dir.join(names[1]), dir.join(names[2])];
+    for file in &paths {
+        File::create(file).unwrap().set_len(1048576).unwrap();
+    }
+    assert!(select(&show(), &job, temp.path(), &mut paths).is_err());
+    job["_wanted"] = json!([
+        [format!("Season/{}", names[1]), 1048576],
+        [format!("Season/{}", names[2]), 1048576]
+    ]);
+    select(&show(), &job, temp.path(), &mut paths).unwrap();
+    assert_eq!(paths.len(), 2);
+    job["n"] = json!(1);
+    assert!(select(&show(), &job, temp.path(), &mut paths).is_err());
+    job["n"] = json!(2);
+    job["_episodes"] = json!([2, 2]);
+    assert!(select(&show(), &job, temp.path(), &mut paths).is_err());
+}
+
+#[test]
+fn reject_changed_manifest_names_and_stale_qb_file_tables() {
+    let names = ["12.3.Some.Name.S02EP01.mkv", "12.3.Some.Name.S02EP02.mkv"];
+    let pack = parse(&names).unwrap();
+    for (name, size) in [
+        ("../x", 1),
+        ("x", 0),
+        ("12.3.Some.Name.S02EP01.mp4", 100),
+        ("12.3.Some.Name.S02EP01.exe", 1),
+    ] {
+        let mut bad = pack.clone();
+        bad["sizes"][name] = json!(size);
+        assert!(super::groups(&show(), &bad).is_err());
+    }
+    let mut ambiguous = pack.clone();
+    ambiguous["sizes"].as_object_mut().unwrap().remove(names[1]);
+    ambiguous["sizes"]["12.3.Some.Name.S02EP01.S02EP02.mkv"] = json!(1);
+    assert!(super::groups(&show(), &ambiguous).is_err());
+    let job = json!({"tag":"j","_pack":pack,"n":1,"_episodes":[1,2],"hash":pack["digest"]});
+    mounted(|_, base| {
+        let qb = Qb::connect(1).unwrap();
+        assert!(ready(&show(), &job, &qb).unwrap().is_empty());
+        fs::create_dir_all(base.join("STAGE/j/Season")).unwrap();
+        let row =
+            json!({"name":format!("Season/{}",names[0]),"size":1048576,"progress":1,"priority":0});
+        for list in [
+            json!([row]),
+            json!([row, row]),
+            json!([{"name":"Wrong/a"}]),
+            json!([{"name":row["name"]}]),
+            json!([{"name":row["name"],"size":1}]),
+        ] {
+            with_http(
+                move |_| reply(list.clone()),
+                || assert!(ready(&show(), &job, &qb).is_err()),
+            );
+        }
+        fs::create_dir(base.join("STAGE/j/Season").join(names[0])).unwrap();
+        let list = json!([row,{"name":format!("Season/{}", names[1]),"size":1048576}]);
+        with_http(
+            move |_| reply(list.clone()),
+            || assert!(ready(&show(), &job, &qb).unwrap().is_empty()),
+        );
+        for patch in [
+            json!({"_episodes":[]}),
+            json!({"_episodes":[0]}),
+            json!({"_episodes":[1],"_xl":{}}),
+        ] {
+            let mut invalid = job.clone();
+            invalid["_wanted"] = json!([]);
+            crate::merge(&mut invalid, patch);
+            assert!(manifest::verify(&show(), &invalid).is_err());
+        }
+    });
+}
+
+#[test]
+fn refuses_mismatched_standby_before_changing_priorities() {
+    mounted(|_, _| {
+        let qb = Qb::connect(1).unwrap();
+        let files = ["12.3.Some.Name.S02EP01.mkv", "12.3.Some.Name.S02EP02.mkv"];
+        let pack = parse(&files).unwrap();
+        let hash = s(&pack["digest"]);
+        let job = json!({"_pack":pack,"_expected":hash,"_selectFeature":show(),"tag":"j","n":2,"_episodes":[2]});
+        for change in [
+            "missing", "digest", "ref", "season", "first", "range", "folder", "length",
+        ] {
+            let mut bad = job.clone();
+            let mut list = json!([{"index":5,"priority":1,"name":format!("Season/{}",files[0]),"size":1048576},{"index":2,"priority":1,"name":format!("Season/{}",files[1]),"size":1048576}]);
+            match change {
+                "missing" => {
+                    list.as_array_mut().unwrap().pop();
+                }
+                "digest" => bad["_pack"]["digest"] = json!("wrong"),
+                "ref" | "season" => bad["_pack"][change] = json!("wrong"),
+                "first" => bad["n"] = json!(1),
+                "range" => bad["_episodes"] = json!([2, 3]),
+                "folder" => list[0]["name"] = json!("Other/file.mkv"),
+                _ => list[0]["size"] = json!(7),
+            }
+            let stopped = crate::downloads::tests::local_task("j", hash, "stoppedDL");
+            with_http(
+                move |r| match r.url().path() {
+                    "/api/v2/torrents/info" => reply(json!([stopped])),
+                    "/api/v2/torrents/files" => reply(list.clone()),
+                    path => panic!("unexpected mutation {path}"),
+                },
+                || {
+                    assert!(
+                        crate::downloads::selection::prepare(&qb, &mut bad).is_err(),
+                        "{change}"
+                    )
+                },
+            );
+        }
+    });
 }

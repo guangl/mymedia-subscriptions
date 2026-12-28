@@ -445,7 +445,11 @@ pub fn control(st: &mut Value, action: &str, tag: &str) -> Result<()> {
         return Err("请先重新核对下载文件");
     }
     if j["_xl"].is_object() {
-        crate::xunlei::control(j, action)?;
+        if j["_swap"].is_object() {
+            let qb = Qb::connect(15)?;
+            crate::recovery::cancel(st, &qb, tag, &qb.tasks()?)?;
+        }
+        crate::xunlei::control(&mut st["jobs"][tag], action)?;
     } else {
         let qb = Qb::connect(15)?;
         let tasks = qb.tasks()?;
@@ -481,6 +485,7 @@ pub fn control(st: &mut Value, action: &str, tag: &str) -> Result<()> {
     }
     let j = &mut st["jobs"][tag];
     remove(j, "_watch");
+    remove(j, "_switchRequested");
     remove(j, "_starting");
     match action {
         "stop" => j["_manual"] = json!(true),

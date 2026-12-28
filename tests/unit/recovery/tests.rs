@@ -7,10 +7,14 @@ use crate::{
         torrent_hash,
     },
     merge, now, s,
+    season_packs::tests as packs,
     support::{reply, with_env, with_http},
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+};
 #[test]
 fn progress_or_a_long_poll_gap_resets_the_window() {
     let mut j = json!({});
@@ -554,5 +558,214 @@ fn standby_selects_the_feature_before_or_after_metadata_arrives() {
                 );
             }
         }
+    });
+}
+
+#[test]
+fn a_stalled_xunlei_pack_switches_only_the_unpublished_episode() {
+    mounted(|app, base| {
+        let tag = "af-0123456789abcdef0123456789abcdef";
+        let root = base.join("xl");
+        fs::create_dir_all(root.join(tag)).unwrap();
+        fs::write(root.join(".media-subscriptions-root"), []).unwrap();
+        let mut show = packs::show();
+        show["enabled"] = json!(true);
+        let old = json!({"key":"s","tag":tag,"kind":"series","state":"downloading","speed":0,"n":1,"hash":HASH,"_expected":HASH,"url":format!("https://share.xfsub.org/torrent/2025/01/01/{HASH}.torrent"),"_pack":{"digest":HASH},"_episodes":[1,2],"_xl":{"id":"task1","dest":"dest","digest":HASH}});
+        let mut st = initial(&app);
+        st["jobs"] = json!({tag:old});
+        st["shows"]["s"] = show;
+        st["status"]["s"] = json!({"aired":[1,2]});
+        st["history"]["s"]["1"] = json!({"path":"first.mkv"});
+        assert!(missing(&st, &old));
+        app.commit(&st).unwrap();
+        let bytes = packs::sample();
+        let hash = torrent_hash(&bytes).unwrap();
+        let html = format!(
+            r#"<table><tr><td><a title="12.3 Some Name S02" href="magnet:?xt=urn:btih:{hash}">Link</a></td><td title="987 Bytes">Size</td><td>Date</td><td>2</td></tr></table>"#
+        );
+        let service = app.clone();
+        let mut added = false;
+        let mut filtered = false;
+        let mut paused = false;
+        let mut started = false;
+        with_env(
+            &[
+                ("XUNLEI_STAGE", root.to_str().unwrap()),
+                ("XUNLEI_API_KEY", "key"),
+                ("VIDEO_SEASON_PACKS", "1"),
+            ],
+            || {
+                with_http(
+                    move |r| match r.url().path() {
+                        "/v1/device" => reply(json!({"online":true,"logged_in":true})),
+                        "/v1/tasks/task1" => reply(
+                            json!({"id":"task1","destination_id":"dest","status":if paused {"paused"}else{"running"},"speed_bytes_per_second":0,"progress":91,"url":format!("magnet:?xt=urn:btih:{HASH}")}),
+                        ),
+                        "/v1/tasks/task1/pause" => {
+                            assert!(filtered && !started);
+                            paused = true;
+                            reply(json!({"operation":{"status":"confirmed"}}))
+                        }
+                        "/shows/42" => reply(packs::doc()),
+                        "/search/Some%20Name/0/1/seeders" => raw(html.clone()),
+                        path if path.ends_with(".torrent") => raw(bytes.clone()),
+                        "/api/v2/transfer/info" => reply(json!({"connection_status":"connected"})),
+                        "/api/v2/torrents/info" => {
+                            let mut tasks = vec![local_task(tag, HASH, "stoppedDL")];
+                            if added {
+                                let st = service.read();
+                                let next = &st["jobs"][tag]["_swap"]["next"];
+                                assert_eq!(next["_episodes"], json!([2]));
+                                tasks.push(local_task(
+                                    s(&next["tag"]),
+                                    &hash,
+                                    if started { "downloading" } else { "stoppedDL" },
+                                ));
+                            }
+                            reply(json!(tasks))
+                        }
+                        "/api/v2/torrents/add" => {
+                            assert!(!added && !paused);
+                            added = true;
+                            raw("Ok.")
+                        }
+                        "/api/v2/torrents/files" => reply(json!([
+                            {"index":9,"name":"Season/12.3.Some.Name.S02EP01.mkv","size":1048576,"priority":if filtered{0}else{1}},
+                            {"index":3,"name":"Season/12.3.Some.Name.S02EP02.mp4","size":1048576,"priority":1}
+                        ])),
+                        "/api/v2/torrents/filePrio" => {
+                            let body = r.body().unwrap().as_bytes().unwrap();
+                            assert_eq!(body, format!("hash={hash}&id=9&priority=0").as_bytes());
+                            filtered = true;
+                            raw("")
+                        }
+                        "/api/v2/torrents/start" => {
+                            assert!(filtered && paused);
+                            started = true;
+                            raw("")
+                        }
+                        other => panic!("unexpected {other}"),
+                    },
+                    || {
+                        let qb = Qb::connect(1).unwrap();
+                        tick(&app, &qb, &[]).unwrap();
+                        let mut st = app.read();
+                        assert!(st["jobs"][tag]["_watch"].is_object());
+                        st["jobs"][tag]["_watch"]["since"] = json!(now() - 901);
+                        let mut inconsistent = st.clone();
+                        inconsistent["jobs"][tag]["_episodes"] = json!([2, 3]);
+                        app.commit(&inconsistent).unwrap();
+                        tick(&app, &qb, &[]).unwrap();
+                        assert!(app.read()["jobs"][tag]["_swap"].is_null());
+                        app.commit(&st).unwrap();
+                        tick(&app, &qb, &[]).unwrap();
+                        let st = app.read();
+                        let next = &st["jobs"][s(&st["jobs"][tag]["_replaced"])];
+                        assert_eq!(st["jobs"][tag]["state"], "取消");
+                        assert_eq!(st["history"]["s"]["1"]["path"], "first.mkv");
+                        assert_eq!(next["n"], 2);
+                        assert_eq!(next["size"], 1048576);
+                        assert_eq!(
+                            next["_wanted"],
+                            json!([["Season/12.3.Some.Name.S02EP02.mp4", 1048576]])
+                        );
+                        assert!(next["_xl"].is_null());
+                    },
+                );
+            },
+        );
+    });
+}
+
+#[test]
+fn manual_switch_requires_an_eligible_stalled_job_and_cancels_on_progress() {
+    mounted(|app, _| {
+        let mut st = initial(&app);
+        let request = || app.command("switchSource", &json!({"tag":"old"}));
+        app.commit(&st).unwrap();
+        assert!(request().is_err());
+        merge(
+            &mut st["jobs"]["old"],
+            json!({"state":"downloading","speed":0,"_xl":{}}),
+        );
+        app.commit(&st).unwrap();
+        assert!(request().is_ok());
+        let mut st = app.read();
+        assert!(st["jobs"]["old"]["_switchRequested"].is_number());
+        st["jobs"]["old"]["speed"] = json!(300);
+        app.commit(&st).unwrap();
+        tick(&app, &Qb::connect(1).unwrap(), &[]).unwrap();
+        assert!(app.read()["jobs"]["old"]["_switchRequested"].is_null());
+        assert!(request().is_err());
+    });
+}
+
+#[test]
+fn rechecks_manual_requests_and_forgets_observations_on_disconnect() {
+    mounted(|app, _| {
+        let mut st = initial(&app);
+        merge(
+            &mut st["jobs"]["old"],
+            json!({"state":"downloading","speed":0}),
+        );
+        for patch in [
+            json!({"tag":"different"}),
+            json!({"_manual":true}),
+            json!({"_switches":2}),
+            json!({"_swap":{}}),
+        ] {
+            let mut bad = st.clone();
+            merge(&mut bad["jobs"]["old"], patch);
+            assert!(super::request(&mut bad, "old").is_err());
+        }
+        super::request(&mut st, "old").unwrap();
+        let qb = Qb::connect(1).unwrap();
+        app.commit(&st).unwrap();
+        with_http(
+            |_| reply(json!({"connection_status":"connected"})),
+            || tick(&app, &qb, &[old("stalledDL")]).unwrap(),
+        );
+        let mut st = app.read();
+        assert!(st["jobs"]["old"]["_watch"].is_object());
+        st["jobs"]["old"]["_xl"] = json!({});
+        app.commit(&st).unwrap();
+        tick(&app, &qb, &[]).unwrap();
+        assert!(app.read()["jobs"]["old"]["_watch"].is_null());
+        tick(&app, &qb, &[]).unwrap();
+        assert!(app.read()["jobs"]["old"]["_watch"].is_null());
+        st["jobs"]["old"]["speed"] = json!(200);
+        app.commit(&st).unwrap();
+        tick(&app, &qb, &[]).unwrap();
+        assert!(app.read()["jobs"]["old"]["_watch"].is_null());
+    });
+}
+
+#[test]
+fn restores_the_bound_xunlei_task_and_cancels_a_standby_before_manual_control() {
+    mounted(|app, _| {
+        let tag = "af-0123456789abcdef0123456789abcdef";
+        let mut st = initial(&app);
+        let j = json!({"tag":tag,"kind":"movie","url":format!("magnet:?xt=urn:btih:{HASH}"),"hash":HASH,"_xl":{"digest":HASH,"id":"task","dest":"d"},"_swap":{"next":{"tag":"new","_expected":SECOND}}});
+        st["jobs"] = json!({tag:j});
+        with_env(&[("XUNLEI_API_KEY", "key")], || {
+            with_http(
+                move |r| match r.url().path() {
+                    "/api/v2/torrents/info" => reply(json!([])),
+                    "/v1/tasks/task" => reply(
+                        json!({"id":"task","url":format!("magnet:?xt=urn:btih:{HASH}"),"destination_id":"d","status":"paused"}),
+                    ),
+                    "/v1/tasks/task/resume" | "/v1/tasks/task/pause" => {
+                        reply(json!({"operation":{"status":"confirmed"}}))
+                    }
+                    other => panic!("{other}"),
+                },
+                || {
+                    super::control(&Qb::connect(1).unwrap(), &j, &Value::Null, "start").unwrap();
+                    crate::downloads::control(&mut st, "stop", tag).unwrap();
+                    assert_eq!(st["jobs"]["new"]["state"], "取消");
+                    assert_eq!(st["jobs"][tag]["_manual"], true);
+                },
+            );
+        });
     });
 }

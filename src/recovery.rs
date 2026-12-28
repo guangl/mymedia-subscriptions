@@ -43,31 +43,86 @@ pub(crate) fn stalled(t: &Value) -> bool {
             .as_f64()
             .is_some_and(|n| (0.0..1.0).contains(&n))
 }
+fn pending(st: &Value, j: &Value) -> Vec<i64> {
+    let history = &st["history"][s(&j["key"])];
+    let episodes = if j["_pack"].is_object() {
+        rows(&j["_episodes"])
+    } else {
+        std::slice::from_ref(&j["n"])
+    };
+    episodes
+        .iter()
+        .map(num)
+        .filter(|n| history[n.to_string()].is_null())
+        .collect()
+}
+
 fn enabled(st: &Value, j: &Value) -> bool {
-    let k = s(&j["key"]);
-    let v = &st["shows"][k];
+    let v = &st["shows"][s(&j["key"])];
+    let pending = pending(st, j);
     st["live"] == true
         && v["enabled"] == true
         && j["_manual"] != true
         && active(j)
-        && !rows(&v["locked"]).contains(&j["n"])
-        && !rows(&v["skip"]).contains(&j["n"])
-        && st["history"][k][j["n"].to_string()].is_null()
+        && !pending.is_empty()
+        && pending.iter().all(|n| {
+            !rows(&v["locked"]).contains(&json!(n)) && !rows(&v["skip"]).contains(&json!(n))
+        })
 }
 fn missing(st: &Value, j: &Value) -> bool {
     let k = s(&j["key"]);
     let v = &st["shows"][k];
+    let busy = busy(st, k);
+    let pending = pending(st, j);
     enabled(st, j)
-        && busy(st, k).iter().filter(|n| **n == num(&j["n"])).count() == 1
+        && pending
+            .iter()
+            .all(|ep| busy.iter().filter(|n| *n == ep).count() == 1)
         && delivery::guard(s(&v["kind"])).is_ok()
-        && delivery::inventory(v).is_ok_and(|have| {
-            if j["_pack"].is_object() {
-                have.is_empty()
-            } else {
-                !have.contains(&num(&j["n"]))
-            }
-        })
+        && delivery::inventory(v).is_ok_and(|have| pending.iter().all(|n| !have.contains(n)))
 }
+
+// Manual retry shortens only the observation window. All ownership, zero-speed,
+// inventory and fresh progress checks still apply.
+pub(crate) fn request(st: &mut Value, tag: &str) -> Result<()> {
+    let job = &st["jobs"][tag];
+    if job["tag"] != tag
+        || job["_swap"].is_object()
+        || !enabled(st, job)
+        || num(&job["_switches"]) >= 2
+        || !downloading(job)
+        || job["speed"] != 0
+    {
+        return Err("当前任务不符合停滞换源条件");
+    }
+    st["jobs"][tag]["_switchRequested"] = json!(now());
+    Ok(())
+}
+
+fn source(tasks: &[Value], job: &Value) -> Result<Option<Value>> {
+    if job["_xl"].is_object() {
+        crate::xunlei::observed(job).map(Some)
+    } else {
+        Ok(task(tasks, job)?.cloned())
+    }
+}
+
+fn control(qb: &Qb, job: &Value, task: &Value, action: &str) -> Result<()> {
+    if !job["_xl"].is_object() {
+        return qb.action(action, task);
+    }
+    let mut original = job.clone();
+    remove(&mut original, "_swap");
+    crate::xunlei::control(
+        &mut original,
+        if action == "stop" {
+            "stop"
+        } else {
+            "startTask"
+        },
+    )
+}
+
 pub fn capacity(st: &Value) -> bool {
     entries(&st["jobs"])
         .filter(|(_, j)| j["_parentTag"].is_null() || j["state"] != "完成")
@@ -139,7 +194,8 @@ fn reconcile(service: &Service, st: &mut Value, tag: &str, qb: &Qb) -> Result<()
         let swap = &j["_swap"];
         let next = &swap["next"];
         let tasks = qb.tasks()?;
-        let old = task(&tasks, &j)?;
+        let original = source(&tasks, &j)?;
+        let old = original.as_ref();
         let new = task(&tasks, next)?;
         let expired = now() - num(&swap["at"]) >= 180;
         let phase = |st: &mut Value, name: &str| {
@@ -191,7 +247,7 @@ fn reconcile(service: &Service, st: &mut Value, tag: &str, qb: &Qb) -> Result<()
                     return Ok(());
                 };
                 phase(st, "stop")?;
-                qb.action("stop", t)?
+                control(qb, &j, t, "stop")?
             }
             "stop" => {
                 let paused = matches!(s(&swap["reason"]), "idle" | "error");
@@ -248,7 +304,7 @@ fn reconcile(service: &Service, st: &mut Value, tag: &str, qb: &Qb) -> Result<()
                     && matches!(s(&swap["reason"]), "idle" | "error")
                 {
                     phase(st, "restoring")?;
-                    qb.action("start", t)?
+                    control(qb, &j, t, "start")?
                 } else {
                     close(st, tag, false);
                     return Ok(());
@@ -273,7 +329,7 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
     for (tag, j) in entries(&initial["jobs"]).filter(|(_, j)| active(j)) {
         let guard = service.writer.lock().unwrap();
         let mut st = service.read();
-        if j["_xl"].is_object() || st["jobs"][tag] != *j || st["live"] != true {
+        if st["jobs"][tag] != *j || st["live"] != true {
             continue;
         }
         if j["_swap"].is_object() {
@@ -282,11 +338,31 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
             result?;
             continue;
         }
-        let Ok(Some(t)) = task(tasks, j) else {
+        // The scheduler already polled Xunlei. Never interpret a missing
+        // receipt, a manual pause or a pending submission as zero speed.
+        if j["_xl"].is_object() && (!downloading(j) || j["speed"] != 0) {
+            if j["_watch"].is_object() || j["_switchRequested"].is_number() {
+                remove(&mut st["jobs"][tag], "_watch");
+                remove(&mut st["jobs"][tag], "_switchRequested");
+                service.commit(&st)?;
+            }
+            continue;
+        }
+        let requested = (0..=120).contains(&(now() - num(&j["_switchRequested"])));
+        let window = if requested {
+            5
+        } else {
+            seconds("QB_STALL_SECONDS")
+        };
+        let Ok(Some(ref t)) = source(tasks, j) else {
+            if j["_xl"].is_object() && j["_watch"].is_object() {
+                remove(&mut st["jobs"][tag], "_watch");
+                service.commit(&st)?;
+            }
             continue;
         };
         let eligible = enabled(&st, j)
-            && seconds("QB_STALL_SECONDS") > 0
+            && window > 0
             && (stalled(t) || t["state"] == "error")
             && *online.get_or_insert_with(|| qb.online());
         if !eligible {
@@ -296,9 +372,12 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
             }
             continue;
         }
-        let due =
-            observe(&mut st["jobs"][tag], t, seconds("QB_STALL_SECONDS"), now()) && capacity(&st);
+        if requested {
+            remove(&mut st["jobs"][tag], "_retryAfter");
+        }
+        let due = observe(&mut st["jobs"][tag], t, window, now()) && capacity(&st);
         if due {
+            remove(&mut st["jobs"][tag], "_switchRequested");
             st["jobs"][tag]["_retryAfter"] = json!(now() + seconds("QB_RETRY_SECONDS"))
         }
         service.commit(&st)?;
@@ -323,6 +402,9 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
         let Some(mut next) = next else {
             continue;
         };
+        if j["_pack"].is_object() && !rows(&next["_episodes"]).iter().map(num).eq(pending(&st, j)) {
+            continue;
+        }
         let url = s(&next["url"]);
         let (hash, data) = if let Some(hash) = downloads::magnet(url) {
             (hash, None)
@@ -347,7 +429,7 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
             continue;
         }
         let fresh = qb.tasks()?;
-        if !task(&fresh, j)?.is_some_and(|current| {
+        if !source(&fresh, j)?.as_ref().is_some_and(|current| {
             point(current) == point(t)
                 && current["hash"] == t["hash"]
                 && (stalled(current) || current["state"] == "error")

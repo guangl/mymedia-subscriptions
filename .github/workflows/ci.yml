@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
           repository: guangl/mymedia-organizer
-          ref: 5c08db0d8628b7b40a266e4e2c09e0ae3e20f425a86a33b7ab0fbbc6be062022
+          ref: bbf05e532eb49c7c696072fb5126655b782076fae149d990d96ada96cd7ae01c
           path: organizer
       - uses: actions/checkout@v7
         with:
@@ -65,7 +65,7 @@ jobs:
         with:
           persist-credentials: false
           repository: guangl/mymedia-organizer
-          ref: 5c08db0d8628b7b40a266e4e2c09e0ae3e20f425a86a33b7ab0fbbc6be062022
+          ref: bbf05e532eb49c7c696072fb5126655b782076fae149d990d96ada96cd7ae01c
           path: organizer
       - uses: actions/checkout@v7
         with:
@@ -94,7 +94,7 @@ jobs:
         with:
           persist-credentials: false
           repository: guangl/mymedia-organizer
-          ref: 5c08db0d8628b7b40a266e4e2c09e0ae3e20f425a86a33b7ab0fbbc6be062022
+          ref: bbf05e532eb49c7c696072fb5126655b782076fae149d990d96ada96cd7ae01c
           path: organizer
       - uses: actions/checkout@v7
         with:

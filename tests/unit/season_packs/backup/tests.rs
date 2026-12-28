@@ -1,7 +1,7 @@
 use super::{candidates, replacement};
 use crate::{
     downloads::torrent_hash,
-    season_packs::tests::{doc, sample, show},
+    season_packs::tests::{data, doc, sample, show},
     support::{reply, with_env, with_http},
 };
 use serde_json::json;
@@ -74,5 +74,40 @@ fn replacement_tries_only_unreserved_sources_and_validates_every_manifest() {
                 assert_eq!(replacement(&row, &state, "s", &tasks), Ok(None));
             },
         )
+    });
+}
+
+#[test]
+fn replacements_retain_sidecars_for_disjoint_gaps_and_skip_a_finished_season() {
+    let bytes = data(&[
+        "12.3.Some.Name.S02EP01.mkv",
+        "12.3.Some.Name.S02EP02.mkv",
+        "12.3.Some.Name.S02EP03.mkv",
+        "12.3.Some.Name.S02EP03.Cht.srt",
+    ]);
+    let digest = torrent_hash(&bytes).unwrap();
+    let mut row = show();
+    row["total"] = json!(3);
+    let mut st = json!({"status":{"s":{"aired":[1,2,3]}},"history":{"s":{"2":{"path":"two.mkv"}}}});
+    let html = format!(
+        r#"<table><tr><td><a title="12.3 Some Name S02" href="magnet:?xt=urn:btih:{digest}">Link</a></td><td title="987 Bytes">Size</td><td>Date</td><td>1</td></tr></table>"#
+    );
+    with_env(&[("VIDEO_SEASON_PACKS", "1")], || {
+        with_http(
+            move |r| match r.url().host_str().unwrap() {
+                "api.tvmaze.com" => reply(doc()),
+                "knaben.org" => Ok(axum::http::Response::new(html.clone()).into()),
+                "itorrents.net" => Ok(axum::http::Response::new(bytes.clone()).into()),
+                host => panic!("{host}"),
+            },
+            || {
+                let next = replacement(&row, &st, "s", &[]).unwrap().unwrap();
+                assert_eq!(next["_episodes"], json!([1, 3]));
+                assert_eq!(next["size"], 3 * 1048576);
+                assert!(next["_selectFeature"].is_object());
+            },
+        );
+        st["history"]["s"] = json!({"1":{},"2":{},"3":{}});
+        assert_eq!(replacement(&row, &st, "s", &[]), Ok(None));
     });
 }

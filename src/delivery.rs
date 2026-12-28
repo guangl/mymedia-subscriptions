@@ -575,7 +575,7 @@ pub fn candidate(show: &Value, j: &Value) -> Result<(PathBuf, Vec<PathBuf>)> {
     }
     let mut paths = vec![];
     files(&base, 12, true, &mut paths)?;
-    if let Some(wanted) = j["_wanted"].as_array() {
+    if let Some(wanted) = j["_wanted"].as_array().filter(|_| j["_partial"] != true) {
         // qBittorrent can materialize partial neighbouring files for shared pieces.
         paths.retain(|p| {
             wanted

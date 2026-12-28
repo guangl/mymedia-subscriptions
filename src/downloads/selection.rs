@@ -67,6 +67,40 @@ fn choose(job: &Value, files: &Files) -> Result<BTreeSet<u64>> {
             captions.push((id, stem));
         }
     }
+    if job["_pack"].is_object() {
+        let manifest = &job["_pack"];
+        let groups = crate::season_packs::groups(show, manifest)?;
+        let expected = manifest["sizes"].as_object().ok_or(INVALID)?;
+        if files.len() != expected.len()
+            || manifest["digest"] != job["_expected"]
+            || manifest["ref"] != show["ref"]
+            || manifest["season"] != show["season"]
+        {
+            return Err(INVALID);
+        }
+        let mut wanted = BTreeSet::new();
+        let episodes = rows(&job["_episodes"]);
+        if episodes.first() != Some(&job["n"])
+            || episodes.iter().any(|n| !groups.contains_key(&num(n)))
+        {
+            return Err(INVALID);
+        }
+        for (&id, (path, size)) in files {
+            let (root, name) = path.split_once('/').ok_or(INVALID)?;
+            if root != s(&manifest["root"])
+                || expected.get(name).and_then(Value::as_u64) != Some(*size)
+            {
+                return Err(INVALID);
+            }
+            if episodes
+                .iter()
+                .any(|ep| groups[&num(ep)].iter().any(|f| f == name))
+            {
+                wanted.insert(id);
+            }
+        }
+        return Ok(wanted);
+    }
     let pack = videos.len() > 1;
     if matches!(s(&show["kind"]), "anime" | "series") {
         let target = (num(&show["season"]), num(&job["n"]));

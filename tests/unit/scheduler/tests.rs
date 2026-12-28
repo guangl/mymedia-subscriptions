@@ -1087,3 +1087,141 @@ fn paused_jobs_wait_for_metadata_and_record_the_selected_paths() {
         }
     });
 }
+
+#[test]
+fn prefers_available_4k_even_without_chinese_subtitles() {
+    let raw = json!({"title":"Show 2160p RAW","score":1,"seeders":2});
+    let translated = json!({"title":"Show 1080p CHS","score":70_000_000_000i64,"seeders":50});
+    let stalled = json!({"title":"Show 2160p","score":1,"seeders":0});
+    assert!(super::priority(&raw) > super::priority(&translated));
+    assert!(super::priority(&translated) > super::priority(&stalled));
+}
+
+#[test]
+fn delivers_the_first_episode_while_a_preallocated_sibling_is_still_downloading() {
+    mounted(|app, base| {
+        let qb = Qb::connect(1).unwrap();
+        let mut show = packs::show();
+        show["enabled"] = json!(true);
+        let r = season_results("all", || review(&app, &app.read(), "s", &show).unwrap());
+        let mut job = r.picks[&1].clone();
+        let hash = job["_pack"]["digest"].clone();
+        merge(&mut job, json!({"tag":"j","key":"s","hash":hash}));
+        let mut st = app.read();
+        st["shows"]["s"] = show;
+        st["status"]["s"] = r.info;
+        st["jobs"]["j"] = job.clone();
+        let dir = base.join("STAGE/j/Season");
+        fs::create_dir_all(&dir).unwrap();
+        let mut list = vec![];
+        for (name, size) in job["_pack"]["sizes"].as_object().unwrap() {
+            File::create(dir.join(name))
+                .unwrap()
+                .set_len(size.as_u64().unwrap())
+                .unwrap();
+            list.push(json!({"name":format!("Season/{name}"),"size":size,"priority":1,"progress":if name.ends_with("mkv"){1.0}else{0.7}}));
+        }
+        probe_stub(base);
+        let mut task = local_task("j", s(&hash), "downloading");
+        task["progress"] = json!(0.85);
+        with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
+            with_http(
+                move |_| reply(json!(list)),
+                || {
+                    advance(&app, &qb, &mut st, "j", std::slice::from_ref(&task)).unwrap();
+                    st = app.read();
+                    assert!(st["history"]["s"]["1"]["path"].is_string());
+                    assert!(st["history"]["s"]["2"].is_null());
+                    assert!(st["_quality"]["cleanup"]["j"].is_null());
+                    advance(&app, &qb, &mut st, "j", std::slice::from_ref(&task)).unwrap();
+                    assert_eq!(st["jobs"]["j"]["state"], "downloading");
+                },
+            );
+            let mut done = completed();
+            done["hash"] = hash;
+            advance(&app, &qb, &mut st, "j", &[done]).unwrap();
+            assert_eq!(st["status"]["s"]["finished"], true);
+            assert_eq!(st["jobs"].as_object().unwrap().len(), 2);
+        });
+    });
+}
+
+#[test]
+fn resumes_early_owner_receipts_and_defers_cleanup_until_the_last_report() {
+    mounted(|app, base| {
+        let qb = Qb::connect(1).unwrap();
+        let mut show = packs::show();
+        show["enabled"] = json!(true);
+        let r = season_results("all", || review(&app, &app.read(), "s", &show).unwrap());
+        let mut job = r.picks[&1].clone();
+        let hash = job["_pack"]["digest"].clone();
+        merge(&mut job, json!({"tag":"j","key":"s","hash":hash}));
+        let mut st = app.read();
+        st["shows"]["s"] = show;
+        st["shows"]["s"]["skip"] = json!([]);
+        st["status"]["s"] = r.info;
+        st["jobs"]["j"] = job.clone();
+        let dir = base.join("STAGE/j/Season");
+        fs::create_dir_all(&dir).unwrap();
+        let mut list = vec![];
+        for (name, size) in job["_pack"]["sizes"].as_object().unwrap() {
+            File::create(dir.join(name))
+                .unwrap()
+                .set_len(size.as_u64().unwrap())
+                .unwrap();
+            list.push(
+                json!({"name":format!("Season/{name}"),"size":size,"priority":1,"progress":1}),
+            );
+        }
+        let mut done = completed();
+        done["hash"] = hash.clone();
+        let run =
+            |st: &mut Value, task: &Value| advance(&app, &qb, st, "j", std::slice::from_ref(task));
+        let mut manual = st.clone();
+        manual["jobs"]["j"]["_manual"] = json!(true);
+        run(&mut manual, &done).unwrap();
+        assert!(manual["history"]["s"].is_null());
+        for (path, value) in [
+            ("/shows/s/skip", json!([2])),
+            ("/status/s/aired", json!([1])),
+        ] {
+            let mut bad = st.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(run(&mut bad, &done).is_err());
+        }
+        for patch in [json!({}), json!({"path":"wrong"}), json!({"path":"first"})] {
+            let mut bad = st.clone();
+            bad["history"]["s"]["1"] = json!({"path":"first"});
+            merge(&mut bad["jobs"]["j"], patch);
+            assert_eq!(run(&mut bad, &done), Err("整季交付回执不匹配"));
+        }
+        let mut failed = st.clone();
+        fs::remove_file(dir.join("12.3.Some.Name.S02EP02.mp4")).unwrap();
+        assert!(run(&mut failed, &done).is_err());
+        File::create(dir.join("12.3.Some.Name.S02EP02.mp4"))
+            .unwrap()
+            .set_len(1048576)
+            .unwrap();
+        st["history"]["s"]["1"] = json!({"path":"first"});
+        st["status"]["s"]["have"] = json!([1]);
+        merge(&mut st["jobs"]["j"], json!({"path":"first","_copies":[]}));
+        probe_stub(base);
+        with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
+            with_http(
+                move |_| reply(json!(list)),
+                || {
+                    let task = local_task("j", s(&hash), "downloading");
+                    run(&mut st, &task).unwrap();
+                    st = app.read();
+                    assert_eq!(st["jobs"]["j"]["n"], 2);
+                    assert_eq!(st["status"]["s"]["have"], json!([1, 2]));
+                    assert_ne!(st["jobs"]["j"]["state"], "完成");
+                    run(&mut st, &task).unwrap();
+                    run(&mut st, &done).unwrap();
+                    assert_eq!(st["jobs"]["j"]["state"], "完成");
+                    assert_eq!(st["jobs"].as_object().unwrap().len(), 2);
+                },
+            );
+        });
+    });
+}

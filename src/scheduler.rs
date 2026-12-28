@@ -17,8 +17,13 @@ pub struct Review {
     total: i64,
     seen: Value,
 }
-fn priority(v: &Value) -> (bool, i64, i64) {
-    (num(&v["seeders"]) > 0, num(&v["score"]), num(&v["seeders"]))
+fn priority(v: &Value) -> (bool, i64, i64, i64) {
+    (
+        num(&v["seeders"]) > 0,
+        releases::height(s(&v["title"])),
+        num(&v["score"]),
+        num(&v["seeders"]),
+    )
 }
 fn decide(
     v: &Value,
@@ -390,6 +395,22 @@ fn record_receipt(st: &mut Value, key: &str, n: i64, receipt: Value) {
     info["errors"] = json!([]);
     event(st, key, &format!("第 {n} 集已入库"), true)
 }
+// The original job remains the downloader owner. If its episode finishes
+// early, make that episode a completed child and point the owner at a gap.
+// This keeps playback readiness and cleanup receipts independent of order.
+fn completed_part(st: &mut Value, job: &Value, ep: i64, path: &Value, copies: Value) {
+    let key = s(&job["key"]);
+    let show = &st["shows"][key];
+    let child = format!("af-{}", crate::id());
+    st["jobs"][&child] = json!({
+        "key": key, "tag": child, "n": ep, "kind": "series", "state": "完成",
+        "progress": 1, "speed": 0, "at": now(),
+        "title": format!("{} S{:02}E{ep:02}", s(&show["title"]), num(&show["season"])),
+        "_parentTag": job["tag"], "url": job["url"], "path": path,
+        "score": job["score"], "_copies": copies
+    });
+}
+
 fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value]) -> Result<()> {
     let mut job = st["jobs"][tag].clone();
     let key = s(&job["key"]).to_owned();
@@ -449,38 +470,112 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
         &mut job,
         json!({"hash":t["hash"],"progress":t["progress"],"state":t["state"],"speed":num(&t["dlspeed"]),"error":""}),
     );
-    if downloads::completed(t) && job["_manual"] != true {
-        let n = num(&job["n"]);
-        if job["_movieLabel"][0] == v["ref"] && job["_movieLabel"][1] == v["year"] {
-            v["_english"] = job["_movieLabel"][2].clone()
-        }
-        if job["_pack"].is_object() {
-            if v["enabled"] != true
-                || !rows(&v["skip"]).is_empty()
-                || rows(&job["_episodes"]) != rows(&st["status"][&key]["aired"])
-            {
-                return Err("整季交付条件已变化，请核对订阅");
-            }
-            v["originalTitle"] = job["_pack"]["alias"].clone();
-            // Keep episode one as the parent until all sibling receipts are durable.
-            for ep in rows(&job["_episodes"])
+    let complete = downloads::completed(t);
+    let mut n = num(&job["n"]);
+    if job["_pack"].is_object()
+        && job["_manual"] != true
+        && (complete || matches!(s(&t["state"]), "downloading" | "forcedDL" | "stalledDL"))
+    {
+        if v["enabled"] != true
+            || !(2..=100).contains(&num(&v["total"]))
+            || !rows(&v["skip"]).is_empty()
+            || !rows(&st["status"][&key]["aired"])
                 .iter()
                 .map(num)
-                .filter(|&ep| ep != n)
+                .eq(1..=num(&v["total"]))
+        {
+            return Err("整季交付条件已变化，请核对订阅");
+        }
+        v["originalTitle"] = job["_pack"]["alias"].clone();
+        let ready = if complete {
+            BTreeSet::new()
+        } else {
+            crate::season_packs::ready(&v, &job, qb)?
+        };
+        let mut pending: Vec<_> = rows(&job["_episodes"])
+            .iter()
+            .map(num)
+            .filter(|ep| st["history"][&key][ep.to_string()].is_null())
+            .collect();
+        // Resume an earlier version that saved the first receipt on the owner.
+        if !pending.contains(&n) {
+            if job["path"].is_null()
+                || job["path"] != st["history"][&key][n.to_string()]["path"]
+                || !job["_copies"].is_array()
             {
-                if !st["history"][&key][ep.to_string()].is_null() {
+                return Err("整季交付回执不匹配");
+            }
+            if let Some(&next) = pending.first() {
+                let copies = job["_copies"].take();
+                completed_part(st, &job, n, &job["path"], copies);
+                crate::remove(&mut job, "path");
+                crate::remove(&mut job, "_copies");
+                n = next;
+                job["n"] = json!(n);
+                st["jobs"][tag] = job.clone();
+                service.commit(st)?;
+            } else if complete {
+                job["state"] = json!("完成");
+                job["speed"] = json!(0);
+                quality::cleanup::delivered(st, &job);
+                st["jobs"][tag] = job;
+                finish(st, &key);
+                return Ok(());
+            }
+        }
+        if !complete
+            && ready.contains(&n)
+            && let Some(&next) = pending.iter().find(|&&ep| !ready.contains(&ep))
+        {
+            n = next;
+            job["n"] = json!(n);
+        }
+        pending.retain(|&ep| ep != n && (complete || ready.contains(&ep)));
+        let mut failure = None;
+        for ep in pending {
+            let mut part = job.clone();
+            part["n"] = json!(ep);
+            part["_partial"] = json!(!complete);
+            let mut receipt = match delivery::install(&v, &part, &Value::Null, None) {
+                Ok(receipt) => receipt,
+                Err(e) => {
+                    failure = Some(e);
                     continue;
                 }
-                let mut part = job.clone();
-                part["n"] = json!(ep);
-                let mut receipt = delivery::install(&v, &part, &Value::Null, None)?;
-                let child = format!("af-{}", crate::id());
-                st["jobs"][&child] = json!({"key":key,"tag":child,"n":ep,"kind":"series","state":"完成","progress":1,"speed":0,"at":now(),"title":format!("{} S{:02}E{ep:02}",s(&v["title"]),num(&v["season"])),"_parentTag":tag,"url":job["url"],"path":receipt["path"],"score":job["score"]});
-                st["jobs"][&child]["_copies"] = receipt["_copies"].take();
-                crate::remove(&mut receipt, "_copies");
-                record_receipt(st, &key, ep, receipt);
-                service.commit(st)?;
+            };
+            let copies = receipt["_copies"].take();
+            crate::remove(&mut receipt, "_copies");
+            completed_part(st, &job, ep, &receipt["path"], copies);
+            record_receipt(st, &key, ep, receipt);
+            crate::remove(&mut job, "_watch");
+            st["jobs"][tag] = job.clone();
+            service.commit(st)?;
+            if !complete {
+                // Release the writer between large copies and poll again promptly.
+                let _ = service.wake.try_send(());
+                return Ok(());
             }
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        // All requested files may be durable before the downloader reports
+        // completion. Publish the last episode but defer cleanup until then.
+        if !complete && ready.contains(&n) && st["history"][&key][n.to_string()].is_null() {
+            let mut part = job.clone();
+            part["_partial"] = json!(true);
+            let mut receipt = delivery::install(&v, &part, &Value::Null, None)?;
+            job["path"] = receipt["path"].clone();
+            job["_copies"] = receipt["_copies"].take();
+            crate::remove(&mut receipt, "_copies");
+            record_receipt(st, &key, n, receipt);
+            st["jobs"][tag] = job;
+            return service.commit(st);
+        }
+    }
+    if complete && job["_manual"] != true {
+        if job["_movieLabel"][0] == v["ref"] && job["_movieLabel"][1] == v["year"] {
+            v["_english"] = job["_movieLabel"][2].clone()
         }
         let deliver = || {
             let prepared = if job["_file"].is_object() {

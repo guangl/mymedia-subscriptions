@@ -4,11 +4,11 @@ use crate::{
     downloads::{digest, magnet, selection},
     id,
     model::matches,
-    network, num, s, var,
+    network, s, var,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::{io::Read, time::Duration};
+use std::{io::Read, os::unix::fs::MetadataExt, time::Duration};
 
 #[cfg(test)]
 #[path = "../../tests/unit/xunlei/tests.rs"]
@@ -199,7 +199,7 @@ pub(crate) fn receipt(job: &mut Value) -> Result<Value> {
         (task["progress"].as_f64().unwrap_or_default() / 100.).clamp(0., 0.9999)
     };
     Ok(
-        json!({"state":state,"progress":progress,"hash":hash,"dlspeed":num(&task["speed_bytes_per_second"])}),
+        json!({"state":state,"progress":progress,"hash":hash,"dlspeed":task["speed_bytes_per_second"],"downloaded":task["downloaded_bytes"]}),
     )
 }
 
@@ -238,4 +238,38 @@ pub(crate) fn control(job: &mut Value, action: &str) -> Result<()> {
         Value::Null,
     )?;
     Ok(())
+}
+
+// A switch reads the original task, never the qB task that may still have
+// the same hash and tag after a downloader migration. Never create on read.
+pub(crate) fn observed(job: &Value) -> Result<Value> {
+    if !job["_xl"]["id"].is_string() {
+        return Err(ERROR);
+    }
+    let mut original = job.clone();
+    crate::remove(&mut original, "_swap");
+    let mut t = receipt(&mut original)?;
+    if t["state"] == "downloading" || t["state"] == "pausedDL" {
+        let device = request(Method::GET, "device", "", Value::Null)?;
+        if device["logged_in"] != true || device["online"] != true {
+            return Err(ERROR);
+        }
+        // Percentages are coarse and downloaded_bytes is sometimes null.
+        // Check both writes and allocation, including preallocated .xltd files.
+        let base = delivery::root("xunlei")?.join(s(&job["tag"]));
+        if base.canonicalize().map_err(|_| ERROR)? != base {
+            return Err(ERROR);
+        }
+        let mut files = Vec::new();
+        delivery::files(&base, 12, true, &mut files)?;
+        let mut blocks = 0u64;
+        let mut latest = (0, 0);
+        for path in files {
+            let stat = path.symlink_metadata().map_err(|_| ERROR)?;
+            blocks = blocks.saturating_add(stat.blocks());
+            latest = latest.max((stat.mtime(), stat.mtime_nsec()));
+        }
+        t["completed"] = json!([blocks, latest]);
+    }
+    Ok(t)
 }

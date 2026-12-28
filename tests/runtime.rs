@@ -176,7 +176,16 @@ fn subscribe(config: &Environment, site: &Site) {
             );
             app.expect("saveSeasons", json!({"show":show,"seasons":[1]}), 400);
         }
-        app.post("save", json!({"show":show}));
+        let request = if kind == "movie" {
+            json!({"originalTitle":"Demo Beacon"})
+        } else {
+            json!({"originalTitle":"Demo Orbit","season":2})
+        };
+        let saved = app.post("subscribe", request.clone());
+        assert_eq!(saved["added"], 1);
+        let again = app.post("subscribe", request);
+        assert_eq!(again["added"], 0);
+        assert_eq!(again["keys"], saved["keys"]);
         app.expect("save", json!({"show":show}), 400);
     }
     app.expect("start", json!({}), 400);
@@ -184,6 +193,20 @@ fn subscribe(config: &Environment, site: &Site) {
     let view = until(&app, |st| {
         st["jobs"].as_object().unwrap().len() == 2 && site.index().controls.len() == 2
     });
+    let selected = site.index();
+    assert!(
+        selected
+            .tasks
+            .values()
+            .any(|task| task["hash"] == "a".repeat(40))
+    );
+    assert!(
+        !selected
+            .tasks
+            .values()
+            .any(|task| task["hash"] == "e".repeat(40))
+    );
+    drop(selected);
     let tag = view["jobs"].as_object().unwrap().keys().next().unwrap();
     for action in ["stop", "startTask", "retry"] {
         app.post(action, json!({"tag":tag}));

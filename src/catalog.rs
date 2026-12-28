@@ -562,6 +562,88 @@ pub(crate) fn decimal_series(query: &str) -> Option<String> {
     Some(text[..prefix.0.len() + 1 + digits].to_owned())
 }
 
+/// Resolve an original title before acquiring the state writer. Do not use
+/// search result order to decide between remakes or different media types.
+pub fn original(input: &Value) -> Result<Value> {
+    resolve_original(input, |query| {
+        // The metadata gateway exposes original Bangumi titles directly.
+        // Calendar enrichment and title translation are unnecessary here.
+        if query["kind"] == "anime" && !var("MYMEDIA_METADATA_URL").is_empty() {
+            return bangumi(s(&query["q"])).map(Value::Array);
+        }
+        discover(query)
+    })
+}
+
+fn resolve_original(
+    input: &Value,
+    mut search: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Value> {
+    let title = s(&input["originalTitle"]).trim();
+    if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
+        return Err("请输入作品原名");
+    }
+    let kinds = match input["kind"].as_str() {
+        None if input["kind"].is_null() => vec!["movie", "series", "anime"],
+        Some(kind @ ("movie" | "series" | "anime")) => vec![kind],
+        _ => return Err("暂不支持该媒体类型"),
+    };
+    if !input["year"].is_null() && !(1870..=2199).contains(&num(&input["year"])) {
+        return Err("请核对发行年份");
+    }
+    if !input["season"].is_null() && !(1..=999).contains(&num(&input["season"])) {
+        return Err("请核对季号");
+    }
+    let canonical = |name: &str| {
+        name.nfkc()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let wanted = canonical(title);
+    let mut found = BTreeMap::new();
+    let mut failed = None;
+    for kind in kinds {
+        if !input["season"].is_null() && kind != "series" {
+            continue;
+        }
+        let query = json!({"kind":kind,"q":title,"season":input["season"]});
+        let matches = match search(&query) {
+            Ok(value) => value,
+            Err(reason) => {
+                failed = Some(reason);
+                continue;
+            }
+        };
+        for row in rows(&matches) {
+            if row["kind"] != kind
+                || canonical(first(&[&row["originalTitle"], &row["title"]])) != wanted
+            {
+                continue;
+            }
+            if !input["year"].is_null()
+                && input["year"] != row["year"]
+                && !s(&row["date"]).starts_with(&input["year"].to_string())
+            {
+                continue;
+            }
+            let id = if kind == "anime" {
+                row["bgm"].to_string()
+            } else {
+                s(&row["ref"]).to_owned()
+            };
+            found.entry((kind, id)).or_insert_with(|| row.clone());
+        }
+    }
+    match found.len() {
+        0 => Err(failed.unwrap_or("找不到原名匹配的作品")),
+        1 => Ok(found.into_values().next().unwrap()),
+        _ => Err("有多部作品使用该原名，请提供类型或年份"),
+    }
+}
+
 pub fn discover(b: &Value) -> Result<Value> {
     let kind = s(&b["kind"]);
     let q = s(&b["q"]).trim();

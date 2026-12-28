@@ -140,12 +140,12 @@ impl Index {
         assert_eq!(params["indexerIds"], "1");
         let (kind, hashes): (&str, &[&str]) = match params["categories"].as_str() {
             "2000" if self.alternate_movie => ("movie", &["a", "d"]),
-            "2000" => ("movie", &["a"]),
+            "2000" => ("movie", &["e", "a"]),
             "5000" => ("series", &["b"]),
             category => panic!("unexpected category {category}"),
         };
         Value::Array(hashes.iter().map(|hash|json!({
-            "indexerId":1,"title":stem(kind),"protocol":"torrent","infoHash":hash.repeat(40),"seeders":4
+            "indexerId":1,"title":if *hash == "e" { "Demo.Beacon.2026.720p.CHS" } else { stem(kind) },"protocol":"torrent","infoHash":hash.repeat(40),"seeders":4
         })).collect())
     }
 }
@@ -162,6 +162,10 @@ fn metadata(path: &str, body: &[u8]) -> Value {
     }
     assert_eq!(path, "/mymedia.metadata.v1.MetadataService/Subscription");
     let input: Value = serde_json::from_str(input["queryJson"].as_str().unwrap()).unwrap();
+    if input["op"] == "bangumi_search" {
+        assert_eq!(input["query"], "Demo Beacon");
+        return json!({"list":[]});
+    }
     assert_eq!(input["op"], "tmdb_season");
     let seasons = (0..=2)
         .map(|n| json!({"season_number":n,"id":n+1,"episode_count":1}))

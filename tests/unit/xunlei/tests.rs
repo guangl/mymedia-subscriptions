@@ -398,3 +398,57 @@ fn reports_bounded_progress_and_maps_only_supported_control_actions() {
         }
     })
 }
+
+#[test]
+fn observations_require_a_live_device_and_track_writes_when_bytes_are_unknown() {
+    let root = tempdir().unwrap();
+    let stage = root.path().canonicalize().unwrap();
+    fs::write(stage.join(".media-subscriptions-root"), []).unwrap();
+    let folder = stage.join(TAG);
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("episode.mkv.xltd");
+    fs::write(&file, b"data").unwrap();
+    assert!(super::observed(&reserved_job()).is_err());
+    with_env(
+        &[
+            ("XUNLEI_STAGE", stage.to_str().unwrap()),
+            ("XUNLEI_API_KEY", "test"),
+        ],
+        || {
+            for mode in ["offline", "logged_out", "running", "queued", "redirected"] {
+                if mode == "redirected" {
+                    fs::rename(&folder, stage.join("other")).unwrap();
+                    std::os::unix::fs::symlink(stage.join("other"), &folder).unwrap();
+                }
+                with_http(
+                    move |r| match r.url().path() {
+                        "/v1/device" => {
+                            reply(json!({"online":mode!="offline","logged_in":mode!="logged_out"}))
+                        }
+                        "/v1/tasks/Task_-123" => {
+                            let mut task = matching_task();
+                            task["speed_bytes_per_second"] = json!(0);
+                            if mode == "queued" {
+                                task["status"] = json!("pending");
+                            }
+                            reply(task)
+                        }
+                        other => panic!("{other}"),
+                    },
+                    || {
+                        let first = super::observed(&confirmed_job());
+                        match mode {
+                            "queued" => assert_eq!(first.unwrap()["state"], "queuedDL"),
+                            "running" => {
+                                fs::write(&file, vec![8u8; 131072]).unwrap();
+                                let second = super::observed(&confirmed_job()).unwrap();
+                                assert_ne!(first.unwrap()["completed"], second["completed"]);
+                            }
+                            _ => assert!(first.is_err()),
+                        }
+                    },
+                );
+            }
+        },
+    );
+}

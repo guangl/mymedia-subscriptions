@@ -89,6 +89,7 @@ impl Service {
             "seasons" => Ok(json!({"seasons":catalog::seasons(s(&b["ref"]))?})),
             "saveSeasons" => self.save_seasons(b),
             "discover" => catalog::discover(b),
+            "subscribe" => self.subscribe(b),
             "torrent" => feeds::torrent(s(&b["source"]).trim()),
             "preview" => self.preview_show(key, b),
             "people" => people::command(self, b, false),
@@ -100,6 +101,54 @@ impl Service {
             _ => self.change(action, key, b),
         }
     }
+    fn subscribe(&self, input: &Value) -> Result<Value> {
+        let mut show = catalog::original(input)?;
+        let seasons = if show["kind"] == "series" && input["season"].is_null() {
+            catalog::seasons(s(&show["ref"]))?
+        } else {
+            vec![show["season"].as_i64().unwrap_or(1)]
+        };
+        if seasons.is_empty() {
+            return Err("未找到可订阅的正季");
+        }
+        let _guard = self.writer.lock().map_err(|_| "订阅写入不可用")?;
+        let mut st = self.read();
+        let mut keys = Vec::new();
+        let mut added = 0;
+        for season in seasons {
+            show["season"] = json!(season);
+            let entry = model::build(&show, false, false)?;
+            let existing = entries(&st["shows"])
+                .find(|(_, row)| {
+                    row["kind"] == entry["kind"]
+                        && if row["kind"] == "anime" {
+                            row["bgm"] == entry["bgm"]
+                        } else {
+                            row["ref"] == entry["ref"] && row["season"] == entry["season"]
+                        }
+                })
+                .map(|(k, _)| k.clone());
+            let key = if let Some(key) = existing {
+                // Recheck local and in-flight episodes before requesting gaps.
+                // An explicit pause or ignored episode remains authoritative.
+                if st["shows"][&key]["enabled"] == true {
+                    queue_refresh(&mut st, &key)?;
+                    remove(&mut st["status"][&key], "backfillPending");
+                }
+                key
+            } else {
+                let key = model::insert(&mut st, "", entry)?;
+                event(&mut st, &key, "按原名订阅", false);
+                added += 1;
+                key
+            };
+            keys.push(key);
+        }
+        self.commit(&st)?;
+        let _ = self.wake.try_send(());
+        Ok(json!({"ok":true,"keys":keys,"added":added,"live":st["live"]==true}))
+    }
+
     fn save_seasons(&self, b: &Value) -> Result<Value> {
         if b["show"]["kind"] != "series" {
             return Err("请选择电视剧");
@@ -281,6 +330,10 @@ impl Service {
             "rollback" => {
                 delivery::rollback(&mut st, &key, num(&b["n"]))?;
                 msg = "已回滚并锁定版本"
+            }
+            "switchSource" => {
+                crate::recovery::request(&mut st, s(&b["tag"]))?;
+                log = false
             }
             "stop" | "startTask" | "deleteTask" | "retry" => {
                 downloads::control(&mut st, action, s(&b["tag"]))?;

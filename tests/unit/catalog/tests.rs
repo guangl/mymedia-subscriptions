@@ -673,3 +673,29 @@ fn tmdb_search_propagates_provider_outages() {
         )
     });
 }
+
+#[test]
+fn only_an_exact_unambiguous_original_can_create_a_subscription() {
+    let search = |query: &Value| {
+        if query["kind"] == "movie" {
+            Ok(json!([
+                {"kind":"movie","originalTitle":"Demo Beacon II","ref":"tmdb:3","year":2026},
+                {"kind":"movie","originalTitle":"Demo Beacon","ref":"tmdb:1","year":2026},
+                {"kind":"movie","originalTitle":"Demo Beacon","ref":"tmdb:2","year":1978}
+            ]))
+        } else {
+            Ok(json!([]))
+        }
+    };
+    assert!(super::resolve_original(&json!({"originalTitle":"Demo Beacon"}), search).is_err());
+    assert!(super::resolve_original(&json!({"originalTitle":"Demo"}), search).is_err());
+    let found = super::resolve_original(
+        &json!({"originalTitle":"ＤＥＭＯ   beacon","year":2026}),
+        search,
+    )
+    .unwrap();
+    assert_eq!(found["ref"], "tmdb:1");
+    let found =
+        super::resolve_original(&json!({"originalTitle":"Demo Beacon II"}), search).unwrap();
+    assert_eq!(found["ref"], "tmdb:3");
+}
