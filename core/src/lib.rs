@@ -7,6 +7,7 @@ use std::{
     sync::LazyLock,
 };
 
+pub mod readiness;
 #[cfg(test)]
 #[path = "../../tests/core/tests.rs"]
 mod tests;
@@ -159,4 +160,14 @@ pub fn quality_candidate(item: &mut Value) -> Option<()> {
     let genres = item.as_object_mut()?.remove("genres").unwrap_or_default();
     item["animated"] = Value::Bool(ANIMATION.is_match(genres.as_str().unwrap_or_default()));
     Some(())
+}
+
+/// Only the delivery worker's exact backup names prove an upgrade.
+pub fn upgrade_backup(name: &str) -> bool {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\.quality-upgrade-[0-9a-f]{32}\.(bak|replaced)$").unwrap());
+    NAME.is_match(name)
+}
+pub fn check_upgrade(arrived: bool, problem: &str, missing: bool) -> bool {
+    arrived && problem.is_empty() && !missing
 }

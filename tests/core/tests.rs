@@ -92,3 +92,29 @@ fn rejects_incomplete_work_and_malformed_transfer_records() {
         assert!(quality_candidate(&mut item).is_none());
     }
 }
+
+#[test]
+fn delivery_requires_current_link_and_audio() {
+    let mut v = json!({"kind":"movie","retired":false,"held":false,"problem":"","present":true,"mounted":true,"linked":true,
+        "codec":"h264","width":10,"height":10,"duration":1.5,"audio":[""]});
+    super::readiness::prepare(&mut v);
+    assert_eq!(v["available"], true);
+    assert_eq!(v["video"], true);
+    assert_eq!(v["audio"], false);
+    v["linked"] = json!(false);
+    super::readiness::prepare(&mut v);
+    assert_eq!(v["available"], false);
+}
+
+#[test]
+fn checks_only_new_healthy_replacements_and_exact_backups() {
+    assert!(super::check_upgrade(true, "", false));
+    assert!(!super::check_upgrade(true, "", true));
+    assert!(!super::check_upgrade(false, "", false));
+    assert!(super::upgrade_backup(
+        ".quality-upgrade-0123456789abcdef0123456789abcdef.replaced"
+    ));
+    assert!(!super::upgrade_backup(
+        ".quality-upgrade-0123456789abcdef.bak"
+    ));
+}
