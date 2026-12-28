@@ -8,6 +8,9 @@ on:
     paths-ignore: ['docs/**', '*.md', '.github/workflows/pages.yml']
 permissions:
   contents: read
+defaults:
+  run:
+    working-directory: subscriptions
 jobs:
   subscriptions:
     runs-on: ubuntu-latest
@@ -15,12 +18,21 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          repository: guangl/mymedia-organizer
+          ref: 5c08db0d8628b7b40a266e4e2c09e0ae3e20f425a86a33b7ab0fbbc6be062022
+          path: organizer
+      - uses: actions/checkout@v7
+        with:
+          path: subscriptions
+          persist-credentials: false
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: guangl/mymedia-metadata
-          path: .metadata
+          path: subscriptions/.metadata
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: subscriptions
       - run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg jq
@@ -35,7 +47,7 @@ jobs:
         if: always()
         with:
           name: coverage
-          path: coverage/
+          path: subscriptions/coverage/
 
   release-image:
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
@@ -52,12 +64,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          repository: guangl/mymedia-organizer
+          ref: 5c08db0d8628b7b40a266e4e2c09e0ae3e20f425a86a33b7ab0fbbc6be062022
+          path: organizer
+      - uses: actions/checkout@v7
+        with:
+          path: subscriptions
+          persist-credentials: false
       - name: Verify version and test the Linux image
         run: bash ci/release-image.sh "${{ matrix.arch }}"
       - uses: actions/upload-artifact@v7
         with:
           name: verified-${{ matrix.arch }}
-          path: dist/*-linux-${{ matrix.arch }}.tar.gz
+          path: subscriptions/dist/*-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
@@ -73,12 +92,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
+          repository: guangl/mymedia-organizer
+          ref: 5c08db0d8628b7b40a266e4e2c09e0ae3e20f425a86a33b7ab0fbbc6be062022
+          path: organizer
+      - uses: actions/checkout@v7
+        with:
+          path: subscriptions
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: verified-*
-          path: dist
+          path: subscriptions/dist
           merge-multiple: true
       - name: Publish the tested images and release archives
         env:

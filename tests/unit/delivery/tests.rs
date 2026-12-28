@@ -124,26 +124,21 @@ fn directories_support_padded_and_legacy_seasons_but_block_traversal() {
         let mut show = json!({"kind":"anime","title":"Title","season":2,"automatic":true,"bgm":12});
         let old = base.join("anime/Title/Season 2");
         let new = base.join("anime/Title/Season 02");
-        assert_eq!(
-            directory(&show).unwrap(),
-            (new.clone(), " [bangumiid=12]".to_string())
-        );
-        fs::create_dir_all(&old).unwrap();
-        assert_eq!(directory(&show).unwrap().0, old);
-        fs::create_dir_all(&new).unwrap();
-        assert_eq!(directory(&show).unwrap().0, new);
-        show["bgm"] = json!(0);
-        assert!(directory(&show).unwrap().1.is_empty());
+        assert_eq!(directory(&show).unwrap(), new);
         show["automatic"] = json!(false);
-        assert_eq!(directory(&show).unwrap().0, old);
+        assert_eq!(directory(&show).unwrap(), new);
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(directory(&show).unwrap(), old);
+        fs::create_dir_all(&new).unwrap();
+        assert!(directory(&show).is_err());
     })
 }
 #[test]
 fn anime_inventory_checks_episode_year_marker_and_inode_across_aliases() {
     sandbox(|base| {
         let show = json!({"kind":"anime","title":"Show (2023) [tmdbid=123]","season":1,"bgm":42});
-        let folder = directory(&show).unwrap().0;
-        let alternate = base.join("anime/Show/Season 01");
+        let folder = directory(&show).unwrap();
+        let alternate = base.join("anime/Show/Season 1");
         for file in [
             "Show S01E01 [tmdbid=123]",
             "Show S01E11 [tmdbid=456]",
@@ -547,6 +542,9 @@ fn anime_upgrades_and_rollback_require_exact_receipts_and_no_competing_copy() {
         prober(base, &metadata(1080, "3600"));
         let old = install(&show, &job, &Value::Null, None).unwrap();
         let dest = Path::new(s(&old["path"]));
+        assert_eq!(dest, base.join("anime/Ocean/Season 01/Ocean S01E01.mkv"));
+        assert_eq!(old["_organized"], "Ocean/Season 01/Ocean S01E01.mkv");
+        assert_eq!(fs::read(&src).unwrap(), fs::read(dest).unwrap());
         assert_eq!(fs::metadata(dest).unwrap().len(), 400);
         write(&src, 600);
         assert_eq!(install(&show, &job, &old, None), Err(CONFLICT));
@@ -565,11 +563,10 @@ fn anime_upgrades_and_rollback_require_exact_receipts_and_no_competing_copy() {
             wrong[field] = Value::Null;
             assert_eq!(install(&show, &job, &wrong, None), Err(CONFLICT));
         }
-        show["automatic"] = json!(false);
-        let legacy = directory(&show).unwrap().0;
+        let legacy = base.join("anime/Ocean/Season 1");
         fs::create_dir_all(&legacy).unwrap();
-        assert_eq!(install(&show, &job, &old, None), Err(CONFLICT));
-        show["automatic"] = json!(true);
+        assert!(install(&show, &job, &old, None).is_err());
+        fs::remove_dir(legacy).unwrap();
         let larger = metadata(2160, "3600");
         let smaller = metadata(1080, "3600");
         tool(
@@ -652,7 +649,7 @@ fn copy_and_replacement_revalidate_both_links_before_publication() {
 fn prepared_media_requires_stable_inputs_folder_and_inventory_after_staging() {
     sandbox(|base| {
         let show = json!({"kind":"anime","season":1,"title":"Ocean"});
-        let folder = directory(&show).unwrap().0;
+        let folder = directory(&show).unwrap();
         let src = base.join("stage/tag/remux.mkv");
         let original = base.join("stage/tag/file.avi");
         write(&src, 11);
@@ -903,4 +900,33 @@ fn clips_must_be_explicit_short_and_smaller_than_the_single_feature() {
             assert!(candidate(&show, &json!({"tag":"season","n":4})).is_err());
         }
     })
+}
+
+#[test]
+fn returns_the_organized_episode_and_leaves_the_download_untouched() {
+    sandbox(|base| {
+        let show = json!({
+            "kind":"series", "ref":"tmdb:123", "title":"99.9 -刑事专业律师-",
+            "originalTitle":"99.9", "season":2, "year":2016,
+        });
+        let job = json!({"tag":"job","n":1});
+        let source = base.join("stage/job/99.9 (2016) S02E01.mkv");
+        let caption = source.with_extension("zh.srt");
+        write(&source, 10000);
+        write(&caption, 10);
+        let before = identity(&source).unwrap();
+        let sub_before = identity(&caption).unwrap();
+        prober(base, &metadata(1080, "3000"));
+        let result = install(&show, &job, &Value::Null, None).unwrap();
+        let folder = base.join("series/99.9 -刑事专业律师-/Season 02");
+        let video = folder.join("99.9 -刑事专业律师- S02E01.mkv");
+        let subtitle = folder.join("Subs/99.9 -刑事专业律师- S02E01.zh.srt");
+        assert_eq!(result["path"], json!(video));
+        assert_eq!(identity(&source).unwrap(), before);
+        assert_eq!(identity(&caption).unwrap(), sub_before);
+        assert_eq!(fs::read(video).unwrap(), fs::read(source).unwrap());
+        assert_eq!(fs::read(subtitle).unwrap(), fs::read(caption).unwrap());
+        assert_eq!(inventory(&show).unwrap(), BTreeSet::from([1]));
+        assert_eq!(install(&show, &job, &Value::Null, None), Err(CONFLICT));
+    });
 }

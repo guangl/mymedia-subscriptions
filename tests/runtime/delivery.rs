@@ -68,6 +68,7 @@ pub fn season_pack(config: &Environment, sample: &Path, site: &Site) {
                 .as_str()
                 .unwrap(),
         );
+        assert!(dest.ends_with(format!("12.3/Season 02/12.3 S02E{n:02}.mkv")));
         assert_eq!(fs::read(dest).unwrap(), expected);
         let stem = dest.file_stem().unwrap().to_str().unwrap();
         let subtitle = dest

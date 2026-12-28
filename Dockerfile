@@ -1,6 +1,9 @@
 FROM rust:slim-bookworm AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake && rm -rf /var/lib/apt/lists/*
+COPY --from=organizer /Cargo.toml /organizer/Cargo.toml
+COPY --from=organizer /core/ /organizer/core/
+COPY --from=organizer /src/main.rs /organizer/src/main.rs
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY core/ core/
 COPY src/ src/

@@ -180,6 +180,28 @@ pub(super) fn receipt(st: &Value, tag: &str, j: &Value) -> Option<[u64; 4]> {
 }
 
 impl Service {
+    // Filesystems without user xattrs use the same path receipt over the
+    // private RPC. Wait for any publication already holding the writer lock.
+    pub(super) fn organized_paths(&self, keys: &Value) -> Value {
+        let _guard = self.writer.lock().unwrap();
+        let state = self.state.read().unwrap();
+        let mut paths = json!({});
+        for (_, history) in entries(&state["history"]) {
+            for (_, item) in entries(history) {
+                let Some(relative) = item["_organized"].as_str() else {
+                    continue;
+                };
+                let Some(key) = subscription_core::history_key(&item["identity"]) else {
+                    continue;
+                };
+                if keys.get(&key).is_some() {
+                    paths[key] = json!(relative);
+                }
+            }
+        }
+        paths
+    }
+
     pub fn snapshot(&self, b: &Value) -> Value {
         let st = self.read();
         let compact = b["compact"] == true;

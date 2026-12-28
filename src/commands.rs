@@ -83,6 +83,7 @@ impl Service {
         let key = s(&b["key"]);
         match action {
             "state" => Ok(self.snapshot(b)),
+            "organizedPaths" => Ok(self.organized_paths(b)),
             "collection" => self.collection(b),
             "previewDelete" => self.preview_delete(b),
             "seasons" => Ok(json!({"seasons":catalog::seasons(s(&b["ref"]))?})),

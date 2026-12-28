@@ -1,6 +1,9 @@
 services:
   media-subscriptions:
-    build: .
+    build:
+      context: .
+      additional_contexts:
+        organizer: ../organizer
     restart: unless-stopped
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     ports: ["127.0.0.1:8879:8879"]

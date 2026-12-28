@@ -44,7 +44,7 @@ fn normalizes_seasons_filenames_and_feeds_without_overwriting_other_origins() {
         assert_eq!(anime(title, 1)["season"], season)
     }
     assert_eq!(name(&json!({"kind":"anime","title":"(2024)"})), "(2024)");
-    assert_eq!(name(&json!({"title":"A/\tB","year":2023})), "A B (2023)");
+    assert_eq!(name(&json!({"title":"A/\tB","year":2023})), "");
     assert_eq!(name(&json!({"title":"..\\?"})), "");
     for url in [
         "http://example.org",

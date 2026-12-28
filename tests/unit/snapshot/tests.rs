@@ -201,8 +201,12 @@ fn readiness_needs_consistent_job_ownership_path_url_and_identity() {
     st["jobs"]["t"] =
         json!({"kind":"movie","tag":"t","key":"k","state":"完成","n":1,"path":"x","url":"url"});
     st["history"]["k"]["1"] = json!({"device":1,"identity":[2,3,4],"path":"x","url":"url"});
-    let request = json!({"_readiness":true});
+    st["history"]["k"]["1"]["_organized"] = json!("灯塔.mkv");
     app.commit(&st).unwrap();
+    let keys = json!({"2:3:0:4":true});
+    assert_eq!(app.organized_paths(&keys), json!({"2:3:0:4":"灯塔.mkv"}));
+    assert_eq!(app.organized_paths(&json!({"2:3:0:5":true})), json!({}));
+    let request = json!({"_readiness":true});
     assert_eq!(
         app.snapshot(&request)["_deliveries"]["t"],
         json!([1, 2, 3, 4])

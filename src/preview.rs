@@ -1,5 +1,6 @@
 //! Offline inventory import. Only the preview evaluator can inspect the feeds.
 use crate::{Service, Startup, config, entries, rows, s};
+use media_organizer_core::intake::Work;
 use serde_json::{Value, json};
 use std::{ffi::OsString, fs, io::Read, path::Path};
 use tempfile::NamedTempFile;
@@ -10,9 +11,13 @@ mod tests;
 
 fn files(root: &Path, show: &Value) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
-    let dir = root
-        .join(s(&show["title"]))
-        .join(format!("Season {}", show["season"]));
+    let dir = Work {
+        kind: "anime",
+        title: s(&show["title"]),
+        season: crate::num(&show["season"]) as u32,
+    }
+    .folder(root)
+    .map_err(std::io::Error::other)?;
     if !dir.exists() {
         return Ok(names);
     }

@@ -77,37 +77,9 @@ pub fn code(raw: &str) -> Result<String> {
     Ok(format!("{p}-{}", &c[2]))
 }
 pub fn name(show: &Value) -> String {
-    let title = s(&show["title"]);
-    if show["kind"] == "anime" {
-        let clean = Regex::new(r"(?i)(?:\s*[（(]\d{4}[）)]|\s*[［\[]tmdbid[=＝]\d+[］\]])+$")
-            .unwrap()
-            .replace(title, "");
-        return if clean.is_empty() {
-            title.into()
-        } else {
-            clean.into_owned()
-        };
-    }
-    let text = title
-        .nfkc()
-        .map(|ch| {
-            if ch.is_control() || "/\\:?*\"<>|".contains(ch) {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect::<String>();
-    let mut base = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches(['.', ' '])
-        .to_string();
-    if !base.is_empty() && num(&show["year"]) > 0 {
-        base.push_str(&format!(" ({})", show["year"]))
-    }
-    base
+    media_organizer_core::intake::title(s(&show["kind"]), s(&show["title"]))
+        .unwrap_or_default()
+        .to_owned()
 }
 pub fn normalize_feeds(v: &mut Value) -> Result<()> {
     let feeds = v["feeds"]
@@ -148,7 +120,6 @@ pub fn validate(v: &Value) -> Result<()> {
         || title.chars().any(char::is_control)
         || !(1..=200).contains(&title.chars().count())
         || name(v).is_empty()
-        || matches!(name(v).as_str(), "." | "..")
         || !(1..=999).contains(&num(&v["season"]))
         || !(0..=5000).contains(&num(&v["total"]))
         || !v["enabled"].is_boolean()
@@ -182,7 +153,8 @@ pub fn validate(v: &Value) -> Result<()> {
         "series" if matches(r"^(tmdb:|tvmaze:)[1-9][0-9]{0,11}$", reference) => {}
         _ => return Err("无效的影视订阅，请重新搜索"),
     }
-    if !matches!(num(&v["year"]), 0 | 1870..=2199)
+    if !title.chars().any(char::is_alphanumeric)
+        || !matches!(num(&v["year"]), 0 | 1870..=2199)
         || name(v).len() > 193
         || rows(&v["skip"])
             .iter()
@@ -370,7 +342,8 @@ pub fn insert(st: &mut Value, key: &str, v: Value) -> Result<String> {
             return Err("该作品已订阅");
         }
         if x["season"] == v["season"]
-            && (name(x).to_lowercase() == name(&v).to_lowercase()
+            && ((name(x).to_lowercase() == name(&v).to_lowercase()
+                && (v["kind"] == "anime" || num(&x["year"]) == num(&v["year"])))
                 || v["kind"] != "anime" && x["ref"] == v["ref"])
         {
             return Err("订阅已存在");

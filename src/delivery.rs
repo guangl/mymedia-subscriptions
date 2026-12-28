@@ -4,6 +4,7 @@ use crate::{
     model::{self, busy, matches},
     num, releases, remove, rows, s, var,
 };
+use media_organizer_core::intake;
 use regex::Regex;
 use rustix::fs::{XattrFlags, fsetxattr, getxattr, statvfs};
 use serde_json::{Value, json};
@@ -131,38 +132,18 @@ fn checked(path: &Path) -> Result<()> {
 fn invalid_name(name: &str) -> bool {
     name.starts_with('.') || name.contains(['/', '\\']) || name.is_empty()
 }
-fn directory(v: &Value) -> Result<(PathBuf, String)> {
-    let kind = s(&v["kind"]);
-    let mut path = root(kind)?;
-    let marker = if kind == "anime" && v["automatic"] == true && num(&v["bgm"]) > 0 {
-        format!(" [bangumiid={}]", v["bgm"])
-    } else if let Some(id) = s(&v["ref"]).strip_prefix("tmdb:") {
-        format!(" [tmdbid={id}]")
-    } else {
-        String::new()
-    };
-    let season = num(&v["season"]);
-    let name = model::name(v);
-    if invalid_name(&name) {
-        return Err("无效目录名");
+fn work(show: &Value) -> intake::Work<'_> {
+    intake::Work {
+        kind: s(&show["kind"]),
+        title: s(&show["title"]),
+        season: num(&show["season"]) as u32,
     }
-    if kind == "anime" {
-        path.push(name);
-        let old = path.join(format!("Season {season}"));
-        let padded = path.join(format!("Season {season:02}"));
-        path = if v["automatic"] == true && (padded.exists() || !old.exists()) {
-            padded
-        } else {
-            old
-        };
-    } else if kind != "av" {
-        path.push(format!("{name}{marker}"));
-        if kind == "series" {
-            path.push(format!("Season {season:02}"))
-        }
-    }
+}
+
+fn directory(show: &Value) -> Result<PathBuf> {
+    let path = work(show).folder(&root(s(&show["kind"]))?)?;
     checked(&path)?;
-    Ok((path, marker))
+    Ok(path)
 }
 pub fn ext(p: &Path) -> String {
     p.extension()
@@ -282,12 +263,12 @@ fn anime_files(folder: &Path, v: &Value) -> Result<Vec<(i64, PathBuf)>> {
 const MOVIE_REF: &str = "user.media-subscriptions-movie";
 
 fn movie_stamp(show: &Value, stat: &fs::Metadata) -> Option<String> {
-    let id = s(&show["ref"]).strip_prefix("tmdb:")?;
-    if show["kind"] != "movie" || !id.parse::<u64>().is_ok_and(|n| n > 0) {
+    let reference = s(&show["ref"]);
+    if show["kind"] != "movie" || !matches(r"^(tmdb:|wikidata:Q)[1-9][0-9]{0,11}$", reference) {
         return None;
     }
     Some(format!(
-        "tmdb:{id}:{}:{}:{}",
+        "{reference}:{}:{}:{}",
         stat.len(),
         stat.mtime(),
         stat.mtime_nsec()
@@ -306,7 +287,7 @@ pub(crate) fn mark_movie(show: &Value, file: &File) {
 }
 
 fn organized_movie(show: &Value, path: &Path, title: &str) -> bool {
-    if show["kind"] != "movie" || title != s(&show["title"]).nfkc().collect::<String>() {
+    if show["kind"] != "movie" || !title.nfkc().eq(s(&show["title"]).nfkc()) {
         return false;
     }
     let mut data = [0; 128];
@@ -322,38 +303,46 @@ fn organized_movie(show: &Value, path: &Path, title: &str) -> bool {
 
 pub fn inventory(show: &Value) -> Result<BTreeSet<i64>> {
     let kind = s(&show["kind"]);
-    let (folder, _) = directory(show)?;
-    let mut have = BTreeSet::new();
-    let mut paths = vec![];
+    let base = root(kind)?;
+    // A read-only inventory can inspect both legacy spellings. Publication
+    // always requires a unique real season directory.
     if kind == "anime" {
+        let title = intake::title(kind, s(&show["title"]))?;
+        let season = media_organizer_core::naming::Season {
+            title,
+            number: num(&show["season"]) as u32,
+            year: "",
+        };
+        let folder = season
+            .folder(&base)
+            .unwrap_or_else(|_| base.join(title).join(season.default_name()));
         return Ok(anime_files(&folder, show)?
             .into_iter()
             .map(|(n, _)| n)
             .collect());
-    } else {
-        let base = root(kind)?;
-        for entry in base.read_dir().map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            let ty = entry.file_type().map_err(io_error)?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            if ty.is_file() {
-                paths.push(entry.path())
-            } else if ty.is_dir()
-                && (entry.path() == folder
-                    || folder.starts_with(entry.path())
-                    || kind == "av"
-                    || ["title", "originalTitle", "_english"].iter().any(|k| {
-                        let t = crate::catalog::terms(s(&show[*k])).to_lowercase();
-                        !t.is_empty()
-                            && crate::catalog::terms(&entry.file_name().to_string_lossy())
-                                .to_lowercase()
-                                .starts_with(&t)
-                    }))
-            {
-                files(&entry.path(), 2, false, &mut paths)?
-            }
+    }
+    let mut have = BTreeSet::new();
+    let mut paths = vec![];
+    for entry in base.read_dir().map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let ty = entry.file_type().map_err(io_error)?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if ty.is_file() {
+            paths.push(entry.path())
+        } else if ty.is_dir()
+            && (kind == "av"
+                || kind == "series" && entry.file_name() == s(&show["title"])
+                || ["title", "originalTitle", "_english"].iter().any(|k| {
+                    let t = crate::catalog::terms(s(&show[*k])).to_lowercase();
+                    !t.is_empty()
+                        && crate::catalog::terms(&entry.file_name().to_string_lossy())
+                            .to_lowercase()
+                            .starts_with(&t)
+                }))
+        {
+            files(&entry.path(), 2, false, &mut paths)?
         }
     }
     for p in paths.iter().filter(|p| video(p) && regular(p)) {
@@ -745,7 +734,7 @@ fn verify_install(
     n: i64,
     present: bool,
 ) -> Result<()> {
-    if directory(show)?.0 != folder
+    if directory(show)? != folder
         || identity(src)? != *source_id
         || identity(source)? != *original
         || inventory(show)?.contains(&n) != present
@@ -785,15 +774,20 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
     if kind == "anime" && show["automatic"] == true && num(&spec["height"]) < 1080 {
         return Err("实测视频分辨率不足，已阻止入库");
     }
-    let (folder, marker) = directory(show)?;
     let n = num(&j["n"]);
-    let suffix = if matches!(kind, "anime" | "series") {
-        format!(" S{:02}E{n:02}", num(&show["season"]))
-    } else {
-        String::new()
-    };
-    let base = format!("{}{suffix}{marker}", model::name(show));
-    let dest = folder.join(format!("{base}.{}", ext(&src)));
+    let library = root(kind)?;
+    let plan = work(show).organize(
+        &library,
+        n,
+        &src,
+        files
+            .iter()
+            .filter(|p| matches!(ext(p).as_str(), "ass" | "srt" | "ssa" | "vtt" | "sup"))
+            .map(PathBuf::as_path),
+    )?;
+    let dest = plan.video;
+    let folder = dest.parent().ok_or(IO)?.to_owned();
+    checked(&folder)?;
     let present = inventory(show)?.contains(&n);
     let mut backup = String::new();
     if present || dest.exists() {
@@ -819,21 +813,7 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
     }
     let mut staged = vec![];
     let mut copies = vec![];
-    let subdir = if kind == "av" {
-        folder.clone()
-    } else {
-        folder.join("Subs")
-    };
-    for f in files
-        .iter()
-        .filter(|p| matches!(ext(p).as_str(), "ass" | "srt" | "ssa" | "vtt" | "sup"))
-    {
-        let file = f.file_name().ok_or(IO)?.to_string_lossy();
-        let tail = file
-            .strip_prefix(&stem(&src))
-            .unwrap_or(&file)
-            .trim_start_matches('.');
-        let path = subdir.join(format!("{base}.{tail}"));
+    for (f, path) in plan.subtitles {
         if path.exists() || staged.iter().any(|(_, p)| *p == path) {
             return Err("字幕冲突");
         }
@@ -846,6 +826,27 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
     }
     let tmp = stage(&src, &dest)?;
     mark_movie(show, tmp.as_file());
+    // Install the receipt before publication. The watch event can precede
+    // persistence of the completed job, even for an entire season pack.
+    let relative = dest
+        .strip_prefix(&library)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or(IO)?;
+    let stat = tmp.as_file().metadata().map_err(io_error)?;
+    let receipt = subscription_core::path_receipt(
+        relative,
+        stat.ino(),
+        stat.len(),
+        stat.mtime(),
+        stat.mtime_nsec(),
+    );
+    let _ = fsetxattr(
+        tmp.as_file(),
+        subscription_core::ORGANIZED_PATH,
+        receipt.as_bytes(),
+        XattrFlags::CREATE,
+    );
     verify_install(
         show,
         &folder,
@@ -872,6 +873,9 @@ pub fn install(show: &Value, j: &Value, old: &Value, ready: Option<Prepared>) ->
     remove(&mut prev, "backup");
     remove(&mut prev, "previous");
     let mut receipt = json!({"_copies":copies,"score":j["score"],"url":j["url"],"path":dest,"identity":&rows(&current)[1..],"backup":backup,"previous":prev});
+    if kind != "av" {
+        receipt["_organized"] = json!(relative);
+    }
     if kind != "anime" {
         receipt["device"] = current[0].clone()
     }
@@ -885,7 +889,7 @@ pub fn rollback(st: &mut Value, key: &str, n: i64) -> Result<()> {
     let r = &st["history"][key][n.to_string()];
     let target = Path::new(s(&r["path"]));
     let backup = Path::new(s(&r["backup"]));
-    let folder = directory(v)?.0;
+    let folder = directory(v)?;
     if busy(st, key).contains(&n)
         || target.parent() != Some(&folder)
         || backup.parent() != Some(&folder)

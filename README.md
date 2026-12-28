@@ -22,6 +22,8 @@
 
 ## 运行
 
+从源码构建时，请把[整理模块](https://github.com/guangl/mymedia-organizer)检出到同级目录 `../organizer`。片屿主仓库已按此布局管理子模块。Compose 会自动传入构建上下文，单独构建镜像使用 `docker build --build-context organizer=../organizer .`。运行时无需额外启动整理服务。
+
 使用稳定版 Rust 和 FFmpeg。以下命令在本机回环地址启动验收副本。请使用新的状态目录，令牌至少 16 个字符。
 
 ```sh
@@ -221,7 +223,7 @@ qBittorrent 先核对任务标签、哈希、保存路径和清单，再移除�
 
 基本配置继续使用 `compose.yaml`。电影、电视剧可在宿主机配置 `MOVIE_LIBRARY` 和 `SERIES_LIBRARY`，叠加 `compose.video.yaml` 后分别挂载到 `/movies` 和 `/series`。此文件同时需要两个目录。只需要一种时可在自己的 Compose 中添加对应的挂载和变量。
 
-所有库和暂存目录均应使用不同的绝对路径，互不嵌套。先核实真实挂载，在各自根目录设置扩展属性 `user.media-subscriptions-root` 为字符串 `1`，也兼容普通文件 `.media-subscriptions-root`。番剧交付目录只用片名，原订阅的年份和 TMDB 编号仍用于识别。请让片屿监听同一份媒体目录。以下命令只校验配置，未启用的叠加文件可省略。
+所有库和暂存目录均应使用不同的绝对路径，互不嵌套。先核实真实挂载，在各自根目录设置扩展属性 `user.media-subscriptions-root` 为字符串 `1`，也兼容普通文件 `.media-subscriptions-root`。[交付流程](src/delivery.rs)把核验后的下载原文件和元数据直接交给整理核心库规划视频和字幕路径。电影使用片名平铺，电视剧和番剧使用作品名、季目录和季集号。年份与来源编号仍用于识别。发布成功后任务的 `path` 为最终路径。主服务按文件身份和库内相对路径核对回执，跳过重复整理。请让片屿监听同一份媒体目录。以下命令只校验配置，未启用的叠加文件可省略。
 
 ```sh
 docker-compose -f compose.yaml -f compose.video.yaml config --quiet

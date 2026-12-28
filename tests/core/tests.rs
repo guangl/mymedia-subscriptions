@@ -130,3 +130,27 @@ fn movie_uses_release_year_and_series_fallback_and_blocks_legacy_subscriptions()
     assert!(super::reject_legacy(&movie).is_none());
     assert!(super::reject_legacy(&json!({"show":{"kind":"av"}})).is_some());
 }
+
+#[test]
+fn delivery_receipts_require_the_same_relative_path_and_published_file() {
+    let path = "99.9 -刑事专业律师-/Season 02/99.9 -刑事专业律师- S02E01.mkv";
+    let proof = super::path_receipt(path, 12, 34, 56, 78);
+    assert_eq!(
+        super::history_key(&json!([12, 34, 56_000_000_078_i64])).as_deref(),
+        super::path_key("1:12:34:56:78:90:10")
+    );
+    assert!(super::history_key(&json!([12, 34])).is_none());
+    assert!(super::delivered(
+        path,
+        "1:12:34:56:78:90:10",
+        proof.as_bytes()
+    ));
+    assert!(!super::delivered(
+        "other",
+        "1:12:34:56:78:90:10",
+        proof.as_bytes()
+    ));
+    for wrong in ["", "1:12", "1:13:34:56:78:90:10", "1:12:34:57:78:90:10"] {
+        assert!(!super::delivered(path, wrong, proof.as_bytes()));
+    }
+}

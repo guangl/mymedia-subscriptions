@@ -12,6 +12,46 @@ pub mod readiness;
 #[path = "../../tests/core/tests.rs"]
 mod tests;
 
+/// A receipt travels with the published copy, including across container mount
+/// aliases. Rename changes ctime, so bind only the stable fingerprint fields.
+pub const ORGANIZED_PATH: &str = "user.media-subscriptions-path";
+
+fn stamp(inode: u64, bytes: u64, seconds: i64, nanos: i64) -> String {
+    format!("{inode}:{bytes}:{seconds}:{nanos}")
+}
+
+pub fn history_key(identity: &Value) -> Option<String> {
+    let [inode, bytes, modified] = identity.as_array()?.as_slice() else {
+        return None;
+    };
+    let ns = modified.as_i64()?;
+    Some(stamp(
+        inode.as_u64()?,
+        bytes.as_u64()?,
+        ns.div_euclid(1_000_000_000),
+        ns.rem_euclid(1_000_000_000),
+    ))
+}
+
+pub fn path_receipt(relative: &str, inode: u64, bytes: u64, seconds: i64, nanos: i64) -> String {
+    format!("{}:{relative}", stamp(inode, bytes, seconds, nanos))
+}
+
+pub fn path_key(version: &str) -> Option<&str> {
+    let (_, stamp) = version.split_once(':')?;
+    let (end, _) = stamp.match_indices(':').nth(3)?;
+    Some(&stamp[..end])
+}
+
+pub fn delivered(relative: &str, version: &str, receipt: &[u8]) -> bool {
+    path_key(version).is_some_and(|key| {
+        receipt
+            .strip_prefix(key.as_bytes())
+            .and_then(|s| s.strip_prefix(b":"))
+            == Some(relative.as_bytes())
+    })
+}
+
 pub fn tmdb_hint(title: &str) -> Option<&str> {
     static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\[tmdbid=([0-9]+)\]").unwrap());
     let mut ids = TAG.captures_iter(title).map(|c| c.get(1).unwrap().as_str());

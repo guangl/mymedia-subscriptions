@@ -74,6 +74,7 @@
     "delivery::tests::scans_reject_symlinks_and_limit_depth_and_file_count",
     "delivery::tests::xunlei_jobs_only_publish_from_their_own_marked_download_root",
     "delivery::tests::xunlei_stage_cannot_overlap_another_mount_in_either_direction",
+    "delivery::tests::returns_the_organized_episode_and_leaves_the_download_untouched",
     "downloads::tests::accepts_qb_login_variants_and_rejects_missing_or_failed_sessions",
     "downloads::tests::binds_task_to_single_safe_tag_remote_path_and_consistent_hash",
     "downloads::tests::caches_downloader_status_and_checks_responses",
