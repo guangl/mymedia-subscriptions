@@ -118,3 +118,15 @@ fn checks_only_new_healthy_replacements_and_exact_backups() {
         ".quality-upgrade-0123456789abcdef.bak"
     ));
 }
+
+#[test]
+fn movie_uses_release_year_and_series_fallback_and_blocks_legacy_subscriptions() {
+    let mut movie = json!({"kind":"movie","ref":"tmdb:1","episode":"","title":null,
+        "series":"Film","date":"2000-01","year":"1999","genres":"animation"});
+    assert!(super::prepare_movie(&mut movie).is_some());
+    assert_eq!(movie["title"], "Film");
+    assert_eq!(movie["year"], "2000");
+    assert_eq!(movie["animated"], true);
+    assert!(super::reject_legacy(&movie).is_none());
+    assert!(super::reject_legacy(&json!({"show":{"kind":"av"}})).is_some());
+}

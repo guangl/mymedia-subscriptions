@@ -171,3 +171,104 @@ pub fn upgrade_backup(name: &str) -> bool {
 pub fn check_upgrade(arrived: bool, problem: &str, missing: bool) -> bool {
     arrived && problem.is_empty() && !missing
 }
+
+pub const EXCLUDED_PROVIDERS: &[&str] = &["av"];
+pub const FIRST_KIND: &str = "movie";
+pub fn reject_legacy(payload: &Value) -> Option<&'static str> {
+    (payload["kind"] == "av"
+        || payload["show"]["kind"] == "av"
+        || payload.get("avSource").is_some())
+    .then_some("旧订阅已保留待迁移，请按电影名称重新搜索")
+}
+pub fn prepare_movie(movie: &mut Value) -> Option<()> {
+    let map = movie.as_object_mut()?;
+    let series = map.remove("series").unwrap_or_default();
+    let date = map.remove("date").unwrap_or_default();
+    if movie["title"].as_str().is_none_or(str::is_empty) {
+        movie["title"] = series;
+    }
+    let year = date
+        .as_str()
+        .filter(|d| !d.is_empty())
+        .or_else(|| movie["year"].as_str())
+        .unwrap_or_default();
+    movie["year"] = json!(year.chars().take(4).collect::<String>());
+    quality_candidate(movie)
+}
+pub fn preparation_priority(pending: bool, kind: &str) -> (bool, bool) {
+    (!pending, kind != "av")
+}
+pub fn annotate(
+    state: &mut Value,
+    enabled: bool,
+    mut report: impl FnMut(&str, &str, Option<&Downloads>) -> Option<Value>,
+) {
+    if !enabled || state["preview"] == true || !state.is_object() {
+        return;
+    }
+    state["canPrepare"] = json!(true);
+    if state["live"] != true {
+        return;
+    }
+    let active: HashMap<_, _> = state["shows"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, show)| show["enabled"] == true)
+        .map(|(k, s)| (k.clone(), identity(s)))
+        .collect();
+    let jobs = downloads(&state["jobs"]);
+    for item in state["items"].as_array_mut().into_iter().flatten() {
+        if let Some(key) = item["id"].as_str()
+            && let Some(id) = active.get(key)
+            && let Some(value) = report(key, id, jobs.get(key))
+        {
+            item["preparation"] = value;
+        }
+    }
+}
+pub fn preparation(mut result: Value, tracks: &[(u64, &str)]) -> Value {
+    match tracks {
+        [] => {}
+        [(episode, status)] => {
+            result["episode"] = json!(episode);
+            result["subtitles"] = json!(status);
+        }
+        _ => {
+            result["subtitles"] = json!(
+                tracks
+                    .iter()
+                    .map(|(n, status)| format!("第 {n} 集 · {status}"))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            )
+        }
+    }
+    result
+}
+
+pub fn removal_hints(
+    mut hints: Value,
+    fingerprint: &str,
+    tmdb: Option<&str>,
+    bangumi: Option<&str>,
+) -> Value {
+    let prefix = fingerprint
+        .match_indices(':')
+        .nth(4)
+        .map(|(n, _)| &fingerprint[..=n])
+        .unwrap_or_default();
+
+    hints["prefix"] = json!(prefix);
+    if let Some(id) = tmdb {
+        hints["tmdb"] = json!(id)
+    }
+    if let Some(id) = bangumi {
+        hints["bangumi"] = json!(id)
+    }
+    hints
+}
+
+pub fn quality_scope<T: std::ops::BitAnd<Output = T>>(library: T, item: T) -> T {
+    library & item
+}
