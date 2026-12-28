@@ -1,32 +1,27 @@
 //! Accept only flat season directories with a unique main video per episode.
 use crate::{
-    Result,
-    downloads::{skip, torrent_hash},
-    num, releases, s,
+    num, releases,
+    torrent::{skip, torrent_hash},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[cfg(test)]
-#[path = "../../tests/unit/season_packs/manifest/tests.rs"]
-mod tests;
+pub const INVALID: &str = "整季种子或分集清单不匹配";
 
-pub(super) const INVALID: &str = "整季种子或分集清单不匹配";
-
-fn string(raw: &[u8]) -> Option<&str> {
+pub fn string(raw: &[u8]) -> Option<&str> {
     if !raw.first()?.is_ascii_digit() {
         return None;
     }
     std::str::from_utf8(&raw[raw.iter().position(|&x| x == b':')? + 1..]).ok()
 }
-fn integer(raw: &[u8]) -> Option<u64> {
+pub fn integer(raw: &[u8]) -> Option<u64> {
     std::str::from_utf8(raw.strip_prefix(b"i")?.strip_suffix(b"e")?)
         .ok()?
         .parse()
         .ok()
 }
-fn items(raw: &[u8], kind: u8) -> Option<Vec<&[u8]>> {
+pub fn items(raw: &[u8], kind: u8) -> Option<Vec<&[u8]>> {
     let data = raw.strip_prefix(&[kind])?.strip_suffix(b"e")?;
     let mut result = Vec::new();
     let mut pos = 0;
@@ -40,7 +35,7 @@ fn items(raw: &[u8], kind: u8) -> Option<Vec<&[u8]>> {
     }
     Some(result)
 }
-fn dict(raw: &[u8]) -> Option<BTreeMap<&str, &[u8]>> {
+pub fn dict(raw: &[u8]) -> Option<BTreeMap<&str, &[u8]>> {
     let fields = items(raw, b'd')?;
     let mut out = BTreeMap::new();
     for pair in fields.as_chunks::<2>().0 {
@@ -50,7 +45,7 @@ fn dict(raw: &[u8]) -> Option<BTreeMap<&str, &[u8]>> {
     }
     (out.len() * 2 == fields.len()).then_some(out)
 }
-pub(super) fn safe(name: &str) -> bool {
+pub fn safe(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && !name.starts_with('.')
@@ -58,7 +53,7 @@ pub(super) fn safe(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-pub(super) fn parse(data: &[u8], hash: &str, show: &Value, names: &[String]) -> Option<Value> {
+pub fn parse(data: &[u8], hash: &str, show: &Value, names: &[String]) -> Option<Value> {
     if torrent_hash(data)? != hash {
         return None;
     }
@@ -128,29 +123,4 @@ pub(super) fn parse(data: &[u8], hash: &str, show: &Value, names: &[String]) -> 
         }
     }
     None
-}
-
-pub(super) fn verify(show: &Value, job: &Value) -> Result<()> {
-    let pack = &job["_pack"];
-    let episodes = crate::rows(&job["_episodes"]);
-    let all = 1..=num(&show["total"]);
-    let subset = job["_wanted"].is_array()
-        && job["_xl"].is_null()
-        && !episodes.is_empty()
-        && episodes.iter().all(|n| all.contains(&num(n)))
-        && episodes
-            .windows(2)
-            .all(|pair| num(&pair[0]) < num(&pair[1]))
-        && episodes.contains(&job["n"]);
-    if show["kind"] != "series"
-        || show["ref"] != pack["ref"]
-        || show["season"] != pack["season"]
-        || s(&job["hash"]).to_ascii_lowercase() != s(&pack["digest"])
-        || !safe(s(&pack["root"]))
-        || !(2..=100).contains(&num(&show["total"]))
-        || !subset && !episodes.iter().map(num).eq(all)
-    {
-        return Err(INVALID);
-    }
-    Ok(())
 }

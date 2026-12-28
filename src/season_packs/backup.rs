@@ -2,17 +2,22 @@
 //! check the complete manifest before offering an alternative to qBittorrent.
 use super::{aliases, manifest};
 use crate::{
-    Result, catalog, downloads, entries,
+    Result, catalog,
     network::{client, fetch, read, text},
-    num, releases, rows, s, var,
+    num, torrent,
 };
 use regex::Regex;
 use reqwest::Url;
 use scraper::{Html, Selector};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
-fn candidates(page: &str, alias: &str, season: i64, mut excluded: BTreeSet<String>) -> Vec<String> {
+pub fn candidates(
+    page: &str,
+    alias: &str,
+    season: i64,
+    mut excluded: BTreeSet<String>,
+) -> Vec<String> {
     let dom = Html::parse_document(page);
     let tr = Selector::parse("tr").unwrap();
     let cells = Selector::parse("td").unwrap();
@@ -40,36 +45,18 @@ fn candidates(page: &str, alias: &str, season: i64, mut excluded: BTreeSet<Strin
                 .trim()
                 .parse::<u32>()
                 .ok()?;
-            let hash = downloads::magnet(element.attr("href")?)?;
+            let hash = torrent::magnet(element.attr("href")?)?;
             (seeds > 0 && excluded.insert(hash.clone())).then_some(hash)
         })
         .take(3)
         .collect()
 }
 
-pub fn replacement(show: &Value, st: &Value, key: &str, tasks: &[Value]) -> Result<Option<Value>> {
-    let Some(id) = s(&show["ref"])
-        .strip_prefix("tvmaze:")
-        .and_then(|x| x.parse::<i64>().ok())
-    else {
-        return Ok(None);
-    };
-    if !super::enabled()
-        || !var("MYMEDIA_METADATA_URL").is_empty()
-        || !rows(&show["skip"]).is_empty()
-        || !rows(&st["status"][key]["aired"])
-            .iter()
-            .map(num)
-            .eq(1..=num(&show["total"]))
-    {
-        return Ok(None);
-    }
-    let missing: Vec<_> = (1..=num(&show["total"]))
-        .filter(|n| st["history"][key][n.to_string()].is_null())
-        .collect();
-    let Some(&first) = missing.first() else {
-        return Ok(None);
-    };
+pub fn search(
+    show: &Value,
+    id: i64,
+    excluded: BTreeSet<String>,
+) -> Result<Option<(String, Value)>> {
     let doc = read(client().get(format!("https://api.tvmaze.com/shows/{id}?embed=akas")))?;
     let names = aliases(show, &doc, id);
     let plain = Regex::new(r"^[A-Za-z][A-Za-z0-9 ' -]{3,78}$").unwrap();
@@ -84,13 +71,6 @@ pub fn replacement(show: &Value, st: &Value, key: &str, tasks: &[Value]) -> Resu
         .unwrap()
         .extend([query, "0", "1", "seeders"]);
     let page = text(client().get(url))?;
-    let excluded = rows(&show["_exclude"])
-        .iter()
-        .map(s)
-        .chain(tasks.iter().map(|t| s(&t["hash"])))
-        .chain(entries(&st["jobs"]).map(|(_, j)| s(&j["_expected"])))
-        .map(str::to_ascii_lowercase)
-        .collect();
     for hash in candidates(&page, alias, num(&show["season"]), excluded) {
         let url = format!(
             "https://itorrents.net/torrent/{}.torrent",
@@ -100,36 +80,7 @@ pub fn replacement(show: &Value, st: &Value, key: &str, tasks: &[Value]) -> Resu
         let Some(pack) = manifest::parse(&data, &hash, show, &names) else {
             continue;
         };
-        let mut row = json!({"n":first,"url":url,"score":releases::rank(s(&pack["root"])),"_pack":pack,"_episodes":missing});
-        let count = missing.len();
-        let label = if count == 1 {
-            format!("第 {first} 集")
-        } else if count as i64 == num(&show["total"]) {
-            format!("全 {count} 集")
-        } else {
-            format!("补 {count} 集")
-        };
-        row["title"] = json!(format!(
-            "{} · 第 {} 季{label} · Knaben",
-            s(&show["title"]),
-            show["season"]
-        ));
-        let groups = super::groups(show, &pack)?;
-        let size: i64 = missing
-            .iter()
-            .flat_map(|n| &groups[n])
-            .map(|name| num(&pack["sizes"][name]))
-            .sum();
-        row["size"] = json!(size);
-        if count as i64 != num(&show["total"]) {
-            row["_selectFeature"] =
-                crate::project(show, &["kind", "season", "total", "title", "ref"]);
-        }
-        return Ok(Some(row));
+        return Ok(Some((url, pack)));
     }
     Ok(None)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/season_packs/backup/tests.rs"]
-mod tests;

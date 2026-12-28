@@ -55,8 +55,8 @@ pub fn send(req: RequestBuilder) -> Result<Response> {
         handler(&req)
     })
 }
-#[test]
-fn isolates_nested_configuration_and_replies() {
+#[cfg_attr(test, test)]
+pub fn isolates_nested_configuration_and_replies() {
     with_env(&[("KEY", "one")], || {
         with_env(&[("KEY", "two")], || assert_eq!(crate::var("KEY"), "two"));
         assert_eq!(crate::var("KEY"), "one");
@@ -69,4 +69,7 @@ fn isolates_nested_configuration_and_replies() {
         },
     );
     assert!(!mocking());
+    let mut absent = Value::Null;
+    crate::remove(&mut absent, "missing");
+    assert_eq!(absent, Value::Null);
 }

@@ -1,10 +1,11 @@
 use crate::{
     Result,
     catalog::{english, terms},
-    downloads::{digest, magnet},
     model::{code, matches, pattern},
     network::{client, read, text},
-    num, rows, s, snapshot, var,
+    num, rows, s,
+    torrent::{digest, magnet},
+    var,
 };
 use regex::Regex;
 use reqwest::Url;
@@ -14,9 +15,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fixtures"))]
 #[path = "../tests/unit/releases/tests.rs"]
-mod tests;
+pub mod tests;
 
 pub fn label() -> &'static str {
     if var("PROWLARR_URL").is_empty() && var("PROWLARR_API_KEY").is_empty() {
@@ -431,7 +432,7 @@ fn tokyo(xml: &str, show: &Value) -> Result<Vec<Value>> {
 }
 fn private_index(show: &Value, mode: &str) -> Result<Vec<Value>> {
     let title = s(&show["title"]);
-    crate::delivery::root("av")?;
+
     if mode == "torrents-csv" {
         return indexed(title, "av");
     }
@@ -479,17 +480,16 @@ fn private_index(show: &Value, mode: &str) -> Result<Vec<Value>> {
         Err("私密索引暂时不可用")
     }
 }
-pub fn search(st: &Value, show: &mut Value) -> Result<Vec<Value>> {
-    #[cfg(test)]
+pub fn search(mode: &str, show: &mut Value) -> Result<Vec<Value>> {
+    #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
         return Ok(crate::tests::releases(show));
     }
     let kind = s(&show["kind"]).to_string();
     let mut source = vec![];
     if kind == "av" {
-        let mode = snapshot::av_mode(st);
         let title = s(&show["title"]);
-        if !matches!(mode.as_str(), "multi" | "javdb-javbus" | "torrents-csv") {
+        if !matches!(mode, "multi" | "javdb-javbus" | "torrents-csv") {
             return Err("私密订阅来源配置无效，请检查 AV_SOURCE");
         }
         if mode != "torrents-csv" {
@@ -497,7 +497,7 @@ pub fn search(st: &Value, show: &mut Value) -> Result<Vec<Value>> {
             source.retain(|r| !rows(&show["_exclude"]).contains(&r["infohash"]));
         }
         if mode != "javdb-javbus" && source.is_empty() {
-            source = private_index(show, &mode)?;
+            source = private_index(show, mode)?;
         }
     } else {
         let mut seen = BTreeSet::new();

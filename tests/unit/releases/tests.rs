@@ -16,8 +16,8 @@ fn magnet(c: &str) -> String {
     format!("magnet:?xt=urn:btih:{}", c.repeat(40))
 }
 
-#[test]
-fn requires_one_complete_identified_episode_or_movie() {
+#[cfg_attr(test, test)]
+pub fn requires_one_complete_identified_episode_or_movie() {
     assert_eq!(number(&private(), "DEMO-123 HEVC1080"), Some(1));
     let film = movie();
     assert_eq!(height("4K"), 2160);
@@ -63,8 +63,8 @@ fn requires_one_complete_identified_episode_or_movie() {
 fn release(title: &str) -> Value {
     json!({"n":2,"title":title,"url":magnet("a"),"size":1048577})
 }
-#[test]
-fn filters_ranges_specials_links_and_automatic_resolution() {
+#[cfg_attr(test, test)]
+pub fn filters_ranges_specials_links_and_automatic_resolution() {
     let auto = json!({"automatic":true});
     for (show, row, message) in [
         (json!({}), release("OVA"), "待确认集数或特别篇"),
@@ -100,8 +100,8 @@ fn filters_ranges_specials_links_and_automatic_resolution() {
     }
 }
 
-#[test]
-fn applies_group_version_soft_preferences_and_subtitle_weights() {
+#[cfg_attr(test, test)]
+pub fn applies_group_version_soft_preferences_and_subtitle_weights() {
     let show = json!({"total":12,"limit":2,"groups":["other","group"],"include":["{{quality}}:1080p","CHS|CHT","{{soft}}:BDRip"],"exclude":["CAM"],"prefer":["unused","BDRip"]});
     let mut row = release("[group] 1080p BDRip CHS v3");
     row["url"] = json!("https://example.test/a.torrent");
@@ -145,8 +145,8 @@ fn indexers() -> Value {
         {"id":4,"enable":false,"privacy":"public","protocol":"torrent"}
     ])
 }
-#[test]
-fn protects_api_keys_and_rejects_untrusted_indexer_settings() {
+#[cfg_attr(test, test)]
+pub fn protects_api_keys_and_rejects_untrusted_indexer_settings() {
     assert_eq!(label(), "Torrents.csv");
     assert!(prowlarr("Show", "movie").is_err());
     assert!(sensitive("line\n"));
@@ -204,8 +204,8 @@ fn protects_api_keys_and_rejects_untrusted_indexer_settings() {
     })
 }
 
-#[test]
-fn sends_public_indexer_ids_and_filters_category_and_protocol() {
+#[cfg_attr(test, test)]
+pub fn sends_public_indexer_ids_and_filters_category_and_protocol() {
     with_index(|| {
         with_http(
             |r| {
@@ -234,8 +234,8 @@ fn sends_public_indexer_ids_and_filters_category_and_protocol() {
     });
 }
 
-#[test]
-fn retains_only_safe_unique_public_magnets_and_matching_provider_ids() {
+#[cfg_attr(test, test)]
+pub fn retains_only_safe_unique_public_magnets_and_matching_provider_ids() {
     let title = "Ocean 2024";
     with_http(
         move |_| {
@@ -255,17 +255,17 @@ fn retains_only_safe_unique_public_magnets_and_matching_provider_ids() {
         || {
             let mut show = movie();
             show["originalTitle"] = json!("oCean");
-            let found = search(&json!({}), &mut show).unwrap();
+            let found = search("javdb-javbus", &mut show).unwrap();
             assert_eq!(found,json!([{"title":title,"url":magnet("b"),"score":0,"size":123,"seeders":4},{"title":title,"url":magnet("c"),"score":0,"size":7}]).as_array().unwrap().clone());
         },
     );
     with_env(&[("MYMEDIA_TEST_GATEWAY", "1")], || {
-        assert_eq!(search(&json!({}), &mut movie()).unwrap().len(), 2)
+        assert_eq!(search("javdb-javbus", &mut movie()).unwrap().len(), 2)
     });
 }
 
-#[test]
-fn retries_with_verified_wikidata_english_alias_only_when_empty() {
+#[cfg_attr(test, test)]
+pub fn retries_with_verified_wikidata_english_alias_only_when_empty() {
     with_http(
         |r| match r.url().host_str().unwrap() {
             "www.wikidata.org" => reply(
@@ -282,11 +282,11 @@ fn retries_with_verified_wikidata_english_alias_only_when_empty() {
         },
         || {
             let mut row = json!({"kind":"movie","title":"海洋","year":2024,"ref":"wikidata:Q42"});
-            assert_eq!(search(&json!({}), &mut row).unwrap().len(), 1);
+            assert_eq!(search("javdb-javbus", &mut row).unwrap().len(), 1);
             assert_eq!(row["_english"], "Ocean");
             let mut other = movie();
             other["title"] = json!("Other");
-            assert_eq!(search(&json!({}), &mut other), Ok(vec![]));
+            assert_eq!(search("javdb-javbus", &mut other), Ok(vec![]));
         },
     );
 }
@@ -297,8 +297,8 @@ fn rss(links: &str) -> String {
     )
 }
 
-#[test]
-fn feed_requires_one_valid_magnet_and_consistent_display_name() {
+#[cfg_attr(test, test)]
+pub fn feed_requires_one_valid_magnet_and_consistent_display_name() {
     let link = format!(r#"<a href="{}&dn=DEMO-123">show</a>"#, magnet("a"));
     assert_eq!(tokyo("bad", &private()), Err("订阅源无效"));
     assert_eq!(tokyo("<rss/>", &private()), Err("订阅源无效"));
@@ -316,8 +316,8 @@ fn feed_requires_one_valid_magnet_and_consistent_display_name() {
     );
 }
 
-#[test]
-fn private_detail_requires_matching_link_page_and_release_codes() {
+#[cfg_attr(test, test)]
+pub fn private_detail_requires_matching_link_page_and_release_codes() {
     assert!(private_pages("DEMO-123").is_empty());
     with_http(
         |r| {
@@ -333,13 +333,13 @@ fn private_detail_requires_matching_link_page_and_release_codes() {
         || {
             let mut show = private();
             assert_eq!(
-                search(&json!({}), &mut show).unwrap()[0]["url"],
+                search("javdb-javbus", &mut show).unwrap()[0]["url"],
                 magnet("b")
             );
             show["_exclude"] = json!(["b".repeat(40)]);
-            assert_eq!(search(&json!({}), &mut show), Ok(vec![]));
+            assert_eq!(search("javdb-javbus", &mut show), Ok(vec![]));
             with_env(&[("AV_SOURCE", "multi")], || {
-                assert_eq!(search(&json!({}), &mut private()).unwrap().len(), 1)
+                assert_eq!(search("multi", &mut private()).unwrap().len(), 1)
             });
         },
     );
@@ -358,11 +358,11 @@ fn with_private_root(test: impl FnOnce()) {
         test,
     );
 }
-#[test]
-fn private_source_modes_check_mount_and_reject_invalid_results() {
+#[cfg_attr(test, test)]
+pub fn private_source_modes_check_mount_and_reject_invalid_results() {
     with_env(&[("AV_SOURCE", "unknown")], || {
         assert_eq!(
-            search(&json!({}), &mut private()),
+            search("unknown", &mut private()),
             Err("私密订阅来源配置无效，请检查 AV_SOURCE")
         )
     });
@@ -380,7 +380,7 @@ fn private_source_modes_check_mount_and_reject_invalid_results() {
                 )
             },
             || {
-                let rows = search(&json!({"avSource":"torrents-csv"}), &mut private()).unwrap();
+                let rows = search("torrents-csv", &mut private()).unwrap();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0]["url"], magnet("b"));
             },
@@ -388,8 +388,8 @@ fn private_source_modes_check_mount_and_reject_invalid_results() {
     });
 }
 
-#[test]
-fn private_sources_retry_cold_results_and_skip_excluded_or_unsafe_rows() {
+#[cfg_attr(test, test)]
+pub fn private_sources_retry_cold_results_and_skip_excluded_or_unsafe_rows() {
     with_private_root(|| {
         with_http(
             |r| match r.url().host_str().unwrap() {
@@ -423,7 +423,7 @@ fn private_sources_retry_cold_results_and_skip_excluded_or_unsafe_rows() {
             || {
                 let mut row = private();
                 row["_exclude"] = json!(["e".repeat(40)]);
-                let rows = search(&json!({}), &mut row).unwrap();
+                let rows = search("multi", &mut row).unwrap();
                 assert_eq!(rows.len(), 4);
                 for (item, id) in rows.iter().zip(["a", "b", "c", "d"]) {
                     assert_eq!(item["url"], magnet(id));
@@ -435,8 +435,8 @@ fn private_sources_retry_cold_results_and_skip_excluded_or_unsafe_rows() {
     });
 }
 
-#[test]
-fn treats_special_markers_as_part_of_an_identified_movie_only() {
+#[cfg_attr(test, test)]
+pub fn treats_special_markers_as_part_of_an_identified_movie_only() {
     let mut film = movie();
     let mut series = film.clone();
     series["kind"] = json!("series");

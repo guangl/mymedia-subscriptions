@@ -2,17 +2,14 @@
 use crate::{
     Result, catalog, merge, model,
     network::{client, lookup, read, remote, text, translate},
-    now, num, rows, s, var,
+    num, rows, s, var,
 };
 use chrono::{Duration, Utc};
 use ferrous_opencc::{OpenCC, config::BuiltinConfig};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    sync::{LazyLock, Mutex},
-};
+use std::{collections::BTreeMap, sync::LazyLock};
 
 fn parse_week(page: &str) -> Vec<Value> {
     let html = Html::parse_document(page);
@@ -72,25 +69,12 @@ fn parse_week(page: &str) -> Vec<Value> {
     }
     list
 }
-static CACHE: Mutex<(i64, Vec<Value>)> = Mutex::new((0, Vec::new()));
-fn weekly() -> Vec<Value> {
-    let mut cache = CACHE.lock().unwrap();
-    if now() - cache.0 >= 300 {
-        let items = text(client().get("https://anibt.net/"))
-            .map(|html| parse_week(&html))
-            .unwrap_or_default();
-        if !items.is_empty() {
-            *cache = (now(), items)
-        }
-    }
-    if (cache.0 + 28800) / 86400 == (now() + 28800) / 86400 {
-        cache.1.clone()
-    } else {
-        vec![]
-    }
+pub fn weekly() -> Vec<Value> {
+    text(client().get("https://anibt.net/"))
+        .map(|html| parse_week(&html))
+        .unwrap_or_default()
 }
-pub fn calendar(current: i64, season: &Value) -> Result<Vec<Value>> {
-    let mut slots = weekly();
+pub fn calendar(current: i64, season: &Value, mut slots: Vec<Value>) -> Result<Vec<Value>> {
     let catalogue = catalog::anime("", &json!(current));
     if !season.is_null() {
         let mut items = catalogue?;
@@ -180,15 +164,15 @@ fn subject(id: i64) -> Result<Value> {
         )
     }
 }
-pub fn metadata(show: &mut Value, info: &mut Value) -> Result<Vec<Value>> {
-    let id = num(&show["bgm"]);
-    if id <= 0 || now() - num(&info["metadata"]) < 43200 {
-        return Ok(vec![]);
-    }
-    let offset = num(&show["feeds"][0]["offset"]);
-    if show["automatic"] == true && show["renew"] != true && num(&show["total"]) > 0 {
-        return Ok(vec![]);
-    }
+/// One response from the catalogue. Scheduling and renewal are host decisions.
+pub struct EpisodeData {
+    pub episode_count: i64,
+    pub image: String,
+    pub aired: Vec<i64>,
+    pub sequels: Vec<(i64, String)>,
+}
+
+pub fn episodes(id: i64, include_sequels: bool) -> Result<EpisodeData> {
     let doc = subject(id)?;
     let eps = lookup(
         json!({"op":"bangumi_episodes","id":id}),
@@ -210,14 +194,8 @@ pub fn metadata(show: &mut Value, info: &mut Value) -> Result<Vec<Value>> {
                 .then_some(n as i64)
         })
         .collect::<Vec<_>>();
-    if num(&show["total"]) == 0 && offset == 0 && (1..=5000).contains(&num(&doc["eps"])) {
-        show["total"] = json!(num(&doc["eps"]))
-    }
-    if s(&show["image"]).is_empty() && s(&doc["images"]["common"]).starts_with("https://") {
-        show["image"] = doc["images"]["common"].clone()
-    }
-    let mut next = vec![];
-    if show["renew"] == true {
+    let mut sequels = Vec::new();
+    if include_sequels {
         let related = lookup(
             json!({"op":"bangumi_related","id":id}),
             client().get(format!("https://api.bgm.tv/v0/subjects/{id}/subjects")),
@@ -235,20 +213,17 @@ pub fn metadata(show: &mut Value, info: &mut Value) -> Result<Vec<Value>> {
             if sequel["platform"] != "TV" {
                 continue;
             }
-            let mut v = show.clone();
-            merge(
-                &mut v,
-                json!({"season":num(&show["season"])+1,"bgm":bgm,"updated":0,"image":s(&sequel["images"]["common"]),"feeds":[{"url":model::feed(bgm),"offset":0}],"start":1,"end":0,"total":0,"day":0,"locked":[],"corrections":{},"skip":[],"renew":false,"upgrade":false}),
-            );
-            if model::validate(&v).is_ok() {
-                next.push(v)
-            }
+            sequels.push((bgm, s(&sequel["images"]["common"]).to_owned()));
         }
     }
-    merge(info, json!({"metadata":now(),"aired":aired}));
-    Ok(next)
+    Ok(EpisodeData {
+        episode_count: num(&doc["eps"]),
+        image: s(&doc["images"]["common"]).to_owned(),
+        aired,
+        sequels,
+    })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fixtures"))]
 #[path = "../tests/unit/anime/tests.rs"]
-mod tests;
+pub mod tests;

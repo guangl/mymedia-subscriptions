@@ -1,8 +1,8 @@
 use crate::{
-    Result, Service, entries,
+    Result,
     model::{self, PERSONAL, matches},
     network::{self, client, fetch, text},
-    now, num, remove, rows, s, write_json,
+    num, remove, rows, s,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::DateTime;
@@ -10,10 +10,7 @@ use regex::Regex;
 use reqwest::Url;
 use roxmltree::Document;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn release_url(id: &str) -> Result<String> {
     if !matches(r"^o?rel_[A-Za-z0-9_-]{1,175}$", id) {
@@ -133,7 +130,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Value>> {
     }
     Ok(output)
 }
-fn credentials(link: &str) -> Result<Value> {
+pub fn credentials(link: &str) -> Result<Value> {
     let err = "请粘贴 AniBT「我的订阅」生成的完整个人 RSS 链接";
     let u = Url::parse(link.trim()).map_err(|_| err)?;
     if u.as_str().split('?').next() != Some(PERSONAL) || u.fragment().is_some() {
@@ -163,89 +160,14 @@ fn credentials(link: &str) -> Result<Value> {
     }
     Ok(json!({"key":key.ok_or(err)?,"limit":limit.unwrap_or(50)}))
 }
-fn personal(params: &Value) -> Result<Vec<Value>> {
+pub fn personal(params: &Value) -> Result<Vec<Value>> {
     let mut u = Url::parse(PERSONAL).unwrap();
     u.query_pairs_mut()
         .append_pair("key", s(&params["key"]))
         .append_pair("limit", &params["limit"].to_string());
     parse(&fetch(u.as_str())?).map_err(|_| "个人 RSS 内容无效")
 }
-pub fn sync(service: &Service, b: &Value) -> Result<()> {
-    let _guard = service.writer.lock().unwrap();
-    let mut st = service.read();
-    let path = service.path.with_extension("anibt");
-    if b["disconnect"] == true {
-        let mut paused = rows(&st["anibtPaused"]).to_vec();
-        for (k, show) in st["shows"].as_object_mut().unwrap() {
-            if show["enabled"] == true && rows(&show["feeds"]).iter().any(|f| f["url"] == PERSONAL)
-            {
-                paused.push(json!(k));
-                show["enabled"] = json!(false)
-            }
-        }
-        st["anibtPaused"] = json!(paused);
-        service.commit(&st)?;
-        if path.exists() {
-            fs::remove_file(path).map_err(|_| "无法移除个人 RSS")?
-        }
-        *service.personal.lock().unwrap() = json!({"connected":false});
-        return Ok(());
-    }
-    let params = if let Some(link) = b["link"].as_str() {
-        credentials(link)?
-    } else {
-        serde_json::from_slice(&fs::read(&path).map_err(|_| "请先连接个人 RSS")?)
-            .map_err(|_| "个人 RSS 无效")?
-    };
-    let items = personal(&params)?;
-    let mut found = BTreeSet::new();
-    let mut skipped = 0;
-    let mut added = 0;
-    for key in rows(&st["anibtPaused"]).to_vec() {
-        if st["shows"][s(&key)].is_object() {
-            st["shows"][s(&key)]["enabled"] = json!(true)
-        }
-    }
-    remove(&mut st, "anibtPaused");
-    for r in items {
-        let bgm = num(&r["bgm"]);
-        if !(1..=99999999).contains(&bgm)
-            || s(&r["animeTitle"]).is_empty()
-            || !matches(
-                r"^(?:https://anibt\.net/api/torrent/rel_[a-zA-Z0-9_-]+\.torrent$|magnet:\?xt=urn:bt)",
-                s(&r["url"]),
-            )
-        {
-            skipped += 1;
-            continue;
-        }
-        if !found.insert(bgm)
-            || rows(&st["anibtIgnored"]).contains(&json!(bgm))
-            || entries(&st["shows"]).any(|(_, v)| v["bgm"] == bgm)
-        {
-            continue;
-        }
-        if let Ok(mut v) = model::build(
-            &json!({"kind":"anime","title":r["animeTitle"],"bgm":bgm}),
-            false,
-            false,
-        ) {
-            v["feeds"][0]["url"] = json!(PERSONAL);
-            if model::insert(&mut st, "", v).is_ok() {
-                added += 1
-            }
-        }
-    }
-    if b["link"].is_string() {
-        write_json(&path, &params)?
-    }
-    service.commit(&st)?;
-    *service.personal.lock().unwrap() =
-        json!({"connected":true,"at":now(),"added":added,"matched":found.len(),"skipped":skipped});
-    let _ = service.wake.try_send(());
-    Ok(())
-}
-fn mikan(show: &Value) -> Result<Vec<Value>> {
+pub fn mikan(show: &Value) -> Result<Vec<Value>> {
     let base = "https://mikanani.me";
     let page = text(
         client()
@@ -278,7 +200,7 @@ fn mikan(show: &Value) -> Result<Vec<Value>> {
     }
     Ok(vec![])
 }
-fn normalize(rows: &mut [Value]) {
+pub fn normalize(rows: &mut [Value]) {
     let mut votes: BTreeMap<String, BTreeMap<i64, BTreeSet<i64>>> = BTreeMap::new();
     for high in rows
         .iter()
@@ -314,18 +236,14 @@ fn normalize(rows: &mut [Value]) {
         }
     }
 }
-pub fn releases(service: &Service, show: &Value) -> (Vec<Value>, Vec<String>) {
+pub fn releases(params: Option<&Value>, show: &Value) -> (Vec<Value>, Vec<String>) {
     let mut all = vec![];
     let mut errors = vec![];
     for (i, f) in rows(&show["feeds"]).iter().enumerate() {
         let url = s(&f["url"]);
         let bgm = num(&show["bgm"]);
         let fetched = if url == PERSONAL {
-            fs::read(service.path.with_extension("anibt"))
-                .ok()
-                .and_then(|data| serde_json::from_slice(&data).ok())
-                .ok_or("请先连接个人 RSS")
-                .and_then(|params| personal(&params))
+            params.ok_or("请先连接个人 RSS").and_then(personal)
         } else {
             fetch(url).and_then(|data| parse(&data))
         };
@@ -375,7 +293,3 @@ pub fn releases(service: &Service, show: &Value) -> (Vec<Value>, Vec<String>) {
     }
     (all, errors)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/feeds/tests.rs"]
-mod tests;

@@ -19,8 +19,8 @@ tag="v$version"
    "$(git rev-parse "refs/tags/$tag^{commit}")" == "$GITHUB_SHA" ]] ||
   fail '标签已变更或检出提交不匹配。请核对发布提交并重新运行完整验证。'
 repository=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
-image="ghcr.io/$repository:$tag"
-local_image="mymedia-subscriptions:$tag"
+image="ghcr.io/${repository}-discovery:$tag"
+local_image="mymedia-discovery:$tag"
 
 # Each archive has the same local tag. Retag each loaded image before loading the next.
 cd dist || fail '缺少发布目录。请检查两个架构的镜像产物是否都已下载到 dist。'
@@ -52,7 +52,7 @@ elif git show-ref --verify --quiet refs/remotes/origin/latest &&
   promote=false
   flags+=(--latest=false)
 fi
-notes="跟踪番剧、电影和电视剧的更新，核对缺集和下载状态，将通过检查的文件交付到片库。
+notes="无状态作品与资源查询服务。旧版调度器需要单独迁移，不能直接用此镜像覆盖。
 
 多架构镜像 $image。离线部署请下载对应架构的 .tar.gz，核对 GitHub 提供的摘要后执行 docker load -i 文件名。本地镜像为 $local_image。发布指南见 $guide"
 gh release create "$tag" "${flags[@]}" --notes "$notes" "${assets[@]}" ||
@@ -72,7 +72,7 @@ jq -e '
   [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]' <<< "$manifest" >/dev/null ||
   fail '多架构清单不完整。请检查两个架构标签及 GHCR 清单，保留草稿供排查。'
 if [[ "$promote" == true ]]; then
-  latest="ghcr.io/$repository:latest"
+  latest="ghcr.io/${repository}-discovery:latest"
   docker buildx imagetools create -t "$latest" "$image" ||
     fail '无法更新 latest 镜像。请核对 GHCR 写入权限和版本镜像清单，保留草稿供排查。'
   actual=$(docker buildx imagetools inspect --raw "$latest") && [[ "$actual" == "$manifest" ]] ||

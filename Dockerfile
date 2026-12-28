@@ -7,18 +7,17 @@ COPY --from=organizer /src/main.rs /organizer/src/main.rs
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY core/ core/
 COPY src/ src/
-RUN cargo build --locked --release --bin mymedia-subscriptions
+RUN cargo build --locked --release --bin mymedia-discovery
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg tesseract-ocr tesseract-ocr-chi-sim && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY LICENSE NOTICE THIRD_PARTY.md /usr/share/doc/mymedia-subscriptions/
-COPY --from=build /src/target/release/mymedia-subscriptions /usr/local/bin/
+COPY --from=build /src/target/release/mymedia-discovery /usr/local/bin/
 LABEL org.opencontainers.image.source="https://github.com/guangl/mymedia-subscriptions" \
       org.opencontainers.image.licenses="Apache-2.0"
-ENV MYMEDIA_BIND=0.0.0.0:8879 STATE=/data/state.json
-RUN install -d -o 1000 -g 1000 -m 0700 /data
+ENV MYMEDIA_BIND=0.0.0.0:8879
 COPY --chmod=755 healthcheck.sh /usr/local/bin/subscriptions-healthcheck
 HEALTHCHECK --interval=45s --timeout=10s --start-period=20s CMD ["subscriptions-healthcheck"]
 EXPOSE 8879
 USER 1000:1000
-ENTRYPOINT ["/usr/local/bin/mymedia-subscriptions"]
+ENTRYPOINT ["/usr/local/bin/mymedia-discovery"]

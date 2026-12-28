@@ -25,8 +25,8 @@ fn responding<T>(value: Value, body: impl FnOnce() -> T) -> T {
     )
 }
 
-#[test]
-fn search_terms_preserve_cjk_numbers_and_reject_ambiguous_decimal_prefixes() {
+#[cfg_attr(test, test)]
+pub fn search_terms_preserve_cjk_numbers_and_reject_ambiguous_decimal_prefixes() {
     for (raw, clean) in [
         ("King’s （ＴＶ）", "Kings TV"),
         ("第-三 季-2 部", "第三季2部"),
@@ -49,8 +49,8 @@ fn search_terms_preserve_cjk_numbers_and_reject_ambiguous_decimal_prefixes() {
         assert_eq!(decimal_series(q), None);
     }
 }
-#[test]
-fn provider_labels_follow_metadata_configuration() {
+#[cfg_attr(test, test)]
+pub fn provider_labels_follow_metadata_configuration() {
     assert_eq!(label("movie"), "Wikidata");
     assert_eq!(label("series"), "TVmaze");
     with_env(&[("TMDB_API_KEY", "key")], || {
@@ -74,8 +74,8 @@ fn movie() -> Value {
     "P577":[claim(json!({"precision":8,"time":"+1899"})),claim(json!({"precision":11,"time":"+2012-12-03"})),claim(json!({"precision":9,"time":"+2008"})),claim(json!({"precision":12,"time":"+1221"}))]
     }})
 }
-#[test]
-fn wikidata_validates_classes_original_titles_year_and_english_match() {
+#[cfg_attr(test, test)]
+pub fn wikidata_validates_classes_original_titles_year_and_english_match() {
     let mut m = movie();
     let show = film(&m).unwrap();
     assert_eq!(
@@ -110,8 +110,8 @@ fn wikidata_validates_classes_original_titles_year_and_english_match() {
     m["claims"]["P31"][0]["rank"] = json!("deprecated");
     assert_eq!(film(&m), None);
 }
-#[test]
-fn wiki_search_filters_bad_references_and_handles_people_and_credits() {
+#[cfg_attr(test, test)]
+pub fn wiki_search_filters_bad_references_and_handles_people_and_credits() {
     for (op, predicate) in [
         (
             json!({"op":"wiki_people"}),
@@ -159,8 +159,8 @@ fn wiki_search_filters_bad_references_and_handles_people_and_credits() {
     assert_eq!(unique_id(&conflict, "P", r"^\d+$"), None);
     assert_eq!(unique_id(&ids, "P", "^X$"), None);
 }
-#[test]
-fn imdb_lookup_requires_tvmaze_redirect_and_accepts_remote_results() {
+#[cfg_attr(test, test)]
+pub fn imdb_lookup_requires_tvmaze_redirect_and_accepts_remote_results() {
     with_http(
         |_| Err("offline"),
         || assert_eq!(maze_by_imdb("tt1234567"), Err("TVmaze 暂不可用")),
@@ -247,8 +247,8 @@ fn aliases(items: Vec<Value>, responses: Vec<Value>) -> Vec<Value> {
         )
     })
 }
-#[test]
-fn series_alias_resolution_checks_class_ids_title_and_limits_external_lookups() {
+#[cfg_attr(test, test)]
+pub fn series_alias_resolution_checks_class_ids_title_and_limits_external_lookups() {
     let mut unrelated = series("1", "", "", 0);
     unrelated["aliases"] = json!({});
     let results = aliases(
@@ -274,8 +274,8 @@ fn series_alias_resolution_checks_class_ids_title_and_limits_external_lookups() 
     assert_eq!(results[1]["year"], 2012);
     assert_eq!(results[1]["ref"], "tvmaze:2");
 }
-#[test]
-fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids() {
+#[cfg_attr(test, test)]
+pub fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids() {
     let by_english = series("", "", "Test", 2011);
     let matches = json!([{"show":{"id":1,"name":"Other","premiered":"2011"}},{"show":{"id":2,"name":"Test","premiered":"2010"}},{"show":{"id":3,"name":"test","premiered":"2011"}}]);
     let results = aliases(
@@ -313,8 +313,8 @@ fn series_alias_resolution_skips_errors_ambiguous_titles_and_wrong_ids() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["year"], 2011);
 }
-#[test]
-fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicates() {
+#[cfg_attr(test, test)]
+pub fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicates() {
     with_env(REMOTE, || {
         for invalid in [
             json!({}),
@@ -336,8 +336,8 @@ fn remote_video_search_rejects_partial_or_mismatched_results_and_deduplicates() 
         });
     });
 }
-#[test]
-fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years() {
+#[cfg_attr(test, test)]
+pub fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years() {
     with_env(REMOTE, || {
         for (kind, provider, bad_id) in [
             ("movie", "wikidata", json!("8")),
@@ -379,8 +379,8 @@ fn remote_search_rejects_bad_ids_and_preserves_films_with_unusable_years() {
     });
 }
 
-#[test]
-fn direct_search_maps_tvmaze_wikidata_and_tmdb_excluding_adult_titles() {
+#[cfg_attr(test, test)]
+pub fn direct_search_maps_tvmaze_wikidata_and_tmdb_excluding_adult_titles() {
     with_http(
         |r| {
             let query = r.url().query_pairs().collect::<BTreeMap<_, _>>();
@@ -415,8 +415,8 @@ fn direct_search_maps_tvmaze_wikidata_and_tmdb_excluding_adult_titles() {
     );
 }
 
-#[test]
-fn anime_calendar_filters_bad_entries_and_handles_season_and_id_queries() {
+#[cfg_attr(test, test)]
+pub fn anime_calendar_filters_bad_entries_and_handles_season_and_id_queries() {
     assert!(anime("", &json!("invalid")).is_err());
     assert!(anime("", &json!(1)).is_err());
     with_http(
@@ -452,8 +452,8 @@ fn anime_calendar_filters_bad_entries_and_handles_season_and_id_queries() {
         },
     );
 }
-#[test]
-fn anime_fallback_preserves_explicit_empty_seasons_and_encodes_search_path() {
+#[cfg_attr(test, test)]
+pub fn anime_fallback_preserves_explicit_empty_seasons_and_encodes_search_path() {
     responding(json!({"ok":true,"data":{"byWeekday":[]}}), || {
         assert!(anime("Test", &json!(1)).unwrap().is_empty());
     });
@@ -488,8 +488,8 @@ fn anime_fallback_preserves_explicit_empty_seasons_and_encodes_search_path() {
     );
 }
 
-#[test]
-fn discover_enforces_limits_and_private_media_and_supports_gateway_fixtures() {
+#[cfg_attr(test, test)]
+pub fn discover_enforces_limits_and_private_media_and_supports_gateway_fixtures() {
     for bad in [
         json!({}),
         json!({"kind":"books"}),
@@ -512,8 +512,8 @@ fn discover_enforces_limits_and_private_media_and_supports_gateway_fixtures() {
         assert_eq!(seasons("tvmaze:456").unwrap(), vec![1, 2]);
     });
 }
-#[test]
-fn discover_normalizes_queries_and_filters_decimal_series_by_exact_name() {
+#[cfg_attr(test, test)]
+pub fn discover_normalizes_queries_and_filters_decimal_series_by_exact_name() {
     with_http(
         |r| {
             let query = r.url().query_pairs().collect::<BTreeMap<_, _>>();
@@ -549,8 +549,8 @@ fn discover_normalizes_queries_and_filters_decimal_series_by_exact_name() {
     );
 }
 
-#[test]
-fn season_numbers_require_consistent_ids_and_exclude_specials() {
+#[cfg_attr(test, test)]
+pub fn season_numbers_require_consistent_ids_and_exclude_specials() {
     assert!(seasons("invalid").is_err());
     responding(json!({"id":5}), || {
         assert_eq!(seasons("tmdb:1"), Err("剧集编号不匹配"));
@@ -575,8 +575,8 @@ fn season_numbers_require_consistent_ids_and_exclude_specials() {
         || assert_eq!(seasons("tvmaze:1").unwrap(), vec![3]),
     );
 }
-#[test]
-fn episode_lookup_rejects_wrong_identity_or_duplicate_numbers() {
+#[cfg_attr(test, test)]
+pub fn episode_lookup_rejects_wrong_identity_or_duplicate_numbers() {
     for reference in ["broken", "tmdb:unknown"] {
         assert!(season(&json!({"ref":reference})).is_err());
     }
@@ -600,8 +600,8 @@ fn episode_lookup_rejects_wrong_identity_or_duplicate_numbers() {
         );
     });
 }
-#[test]
-fn tmdb_season_combines_fallback_detail_and_only_counts_closed_or_finale_seasons() {
+#[cfg_attr(test, test)]
+pub fn tmdb_season_combines_fallback_detail_and_only_counts_closed_or_finale_seasons() {
     let show = json!({"ref":"tmdb:1","season":1});
     with_http(
         |r| match r.url().path() {
@@ -636,8 +636,8 @@ fn tmdb_season_combines_fallback_detail_and_only_counts_closed_or_finale_seasons
         );
     }
 }
-#[test]
-fn tvmaze_season_uses_air_timestamp_before_date_and_obeys_series_end_date() {
+#[cfg_attr(test, test)]
+pub fn tvmaze_season_uses_air_timestamp_before_date_and_obeys_series_end_date() {
     let show = json!({"ref":"tvmaze:3","season":2});
     for (status, end, total) in [
         ("Running", "2999-01-01", 0),
@@ -662,8 +662,8 @@ fn tvmaze_season_uses_air_timestamp_before_date_and_obeys_series_end_date() {
     }
 }
 
-#[test]
-fn tmdb_search_propagates_provider_outages() {
+#[cfg_attr(test, test)]
+pub fn tmdb_search_propagates_provider_outages() {
     with_env(&[("TMDB_API_KEY", "key")], || {
         with_http(
             |_| Err("offline"),
@@ -674,8 +674,8 @@ fn tmdb_search_propagates_provider_outages() {
     });
 }
 
-#[test]
-fn only_an_exact_unambiguous_original_can_create_a_subscription() {
+#[cfg_attr(test, test)]
+pub fn only_an_exact_unambiguous_original_can_create_a_subscription() {
     for invalid in [
         json!({}),
         json!({"originalTitle":"x".repeat(121)}),

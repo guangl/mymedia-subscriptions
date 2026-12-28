@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="跟踪番剧、电影和电视剧的更新，核对缺集和下载状态，将通过检查的文件交付到片库。">
+  <meta name="description" content="无状态查询番剧、电影和电视剧的资料与候选资源。片屿主服务管理订阅、下载和文件交付。">
   <title>订阅服务使用手册 · MyMedia</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="site.js"></script>
@@ -17,7 +17,9 @@
 <nav aria-label="文档目录">
   <strong>使用指南</strong>
   <a href="#start">概览</a>
-  <a href="#install">启动容器</a>
+  <a href="#discovery">无状态查询</a>
+  <strong>旧版有状态调度器</strong>
+  <a href="#install">启动旧容器</a>
   <a href="#auth">接入片屿</a>
   <strong>接口与示例</strong>
   <a href="#api"><span class="verb post">RPC</span> Execute · state</a>
@@ -32,12 +34,22 @@
 <main>
 <section id="start">
   <div class="eyebrow">ConnectRPC <span>/</span> v1.0.0</div>
-  <h1>订阅服务</h1>
-  <p class="lead">跟踪番剧、电影和电视剧的更新，核对缺集和下载状态，将通过检查的文件交付到片库。</p>
-  <div class="actions"><a class="primary" href="#install">快速开始 <span>↓</span></a><a href="#api">查看请求示例 →</a></div>
+  <h1>订阅查询</h1>
+  <p class="lead">无状态查询番剧、电影和电视剧的资料与候选资源。片屿主服务管理订阅、下载和文件交付。</p>
+  <div class="actions"><a class="primary" href="#discovery">快速开始 <span>↓</span></a><a href="#api">旧版请求示例 →</a></div>
+</section>
+<section id="discovery">
+  <h2>无状态查询</h2>
+  <p>片屿默认在进程内调用查询库。需要单独调试时，在相邻目录准备整理核心库，设置至少 16 位的 TOKEN，执行 <code>cargo run --locked --bin mymedia-discovery</code>。无需挂载状态文件或媒体库。</p>
+  <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/mymedia.subscriptions.v1.SubscriptionsService/Execute \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Connect-Protocol-Version: 1' \
+  --json '{"action":"capabilities","parametersJson":"{}"}'</code></pre></div>
+  <p>返回 <code>stateful=false</code> 的端点只提供查询。订阅、下载、换源和整理由片屿主服务负责。不要将这个端点填入 MYMEDIA_SUBSCRIPTIONS_URL。</p>
+  <p>以下容器、状态和人物命令仅适用于旧版有状态服务。兼容程序已移到片屿主仓库的 <code>server/acquisition</code>。迁移前停止旧调度器并备份整个状态目录。</p>
 </section>
 <section id="install">
-  <h2>启动容器</h2>
+  <h2>旧版有状态服务</h2>
   <p>先启动一个预览容器，不挂载媒体库或生产状态目录。预览模式关闭调度和下载，手动刷新仍可能访问外部站点。停止容器后试用数据会随之删除。</p>
   <div class="snippet"><div class="bar">Shell<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>export TOKEN="$(openssl rand -hex 24)"
 docker run --rm -d --name mymedia-subscriptions --cap-drop ALL \

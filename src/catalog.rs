@@ -546,7 +546,7 @@ pub fn bangumi(q: &str) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
-pub(crate) fn decimal_series(query: &str) -> Option<String> {
+pub fn decimal_series(query: &str) -> Option<String> {
     let text = query.nfkc().collect::<String>();
     let prefix = text.split_once('.')?;
     let digits = prefix.1.bytes().take_while(u8::is_ascii_digit).count();
@@ -642,6 +642,10 @@ fn resolve_original(input: &Value, search: fn(&Value) -> Result<Value>) -> Resul
 }
 
 pub fn discover(b: &Value) -> Result<Value> {
+    discover_with_calendar(b, &crate::anime::weekly)
+}
+
+pub fn discover_with_calendar(b: &Value, weekly: &dyn Fn() -> Vec<Value>) -> Result<Value> {
     let kind = s(&b["kind"]);
     let q = s(&b["q"]).trim();
     if q.chars().count() > 120 || q.chars().any(char::is_control) {
@@ -659,7 +663,7 @@ pub fn discover(b: &Value) -> Result<Value> {
         "movie" | "series" | "anime" => {}
         _ => return Err("暂不支持该媒体类型"),
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
         return Ok(crate::tests::discover(kind, q, season));
     }
@@ -674,7 +678,7 @@ pub fn discover(b: &Value) -> Result<Value> {
             let current = i64::from(now.year()) * 4 + i64::from(now.month0() / 3);
             let mut entries =
                 if name.is_empty() && (b["season"].is_null() || b["season"] == current) {
-                    crate::anime::calendar(current, &b["season"])?
+                    crate::anime::calendar(current, &b["season"], weekly())?
                 } else {
                     anime(&name, &b["season"])?
                 };
@@ -710,7 +714,7 @@ pub fn maze_show(id: i64) -> Result<Value> {
     Ok(v)
 }
 pub fn season(show: &Value) -> Result<(i64, BTreeSet<i64>)> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
         return Ok((3, BTreeSet::from([1, 2])));
     }
@@ -823,7 +827,7 @@ pub fn seasons(reference: &str) -> Result<Vec<i64>> {
     if !matches(r"^(tmdb|tvmaze):[1-9][0-9]{0,11}$", reference) {
         return Err("无效的剧集编号");
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
         return Ok(vec![1, 2]);
     }
@@ -866,6 +870,6 @@ pub fn seasons(reference: &str) -> Result<Vec<i64>> {
     Ok(numbers.into_iter().collect())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fixtures"))]
 #[path = "../tests/unit/catalog/tests.rs"]
-mod tests;
+pub mod tests;

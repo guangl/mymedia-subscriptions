@@ -1,10 +1,10 @@
-use super::{client, fetch, notify, public, remote, text, tmdb, validate_addresses};
+use super::{client, fetch, public, remote, text, tmdb, validate_addresses};
 use crate::support::{reply, with_env, with_http};
 use axum::http::Response;
 use serde_json::{Value, json};
 
-#[test]
-fn rejects_private_reserved_and_mixed_dns_answers() {
+#[cfg_attr(test, test)]
+pub fn rejects_private_reserved_and_mixed_dns_answers() {
     for ip in [
         "127.1.0.2",
         "10.1.2.3",
@@ -46,8 +46,8 @@ fn rejects_private_reserved_and_mixed_dns_answers() {
     assert_eq!(fetch("https://1.1.1.1"), Err("测试禁止外部网络请求"));
 }
 
-#[test]
-fn rejects_rate_limits_redirects_oversized_and_invalid_content() {
+#[cfg_attr(test, test)]
+pub fn rejects_rate_limits_redirects_oversized_and_invalid_content() {
     for (code, data, err) in [
         (429, vec![], "请求过于频繁，请稍后再试"),
         (302, vec![], "来源请求失败"),
@@ -69,8 +69,8 @@ fn rejects_rate_limits_redirects_oversized_and_invalid_content() {
     }
 }
 
-#[test]
-fn validates_metadata_origin_before_authorizing() {
+#[cfg_attr(test, test)]
+pub fn validates_metadata_origin_before_authorizing() {
     let check = || {
         assert_eq!(
             remote("search", &Value::Null),
@@ -124,47 +124,8 @@ fn validates_metadata_origin_before_authorizing() {
     }
 }
 
-#[test]
-fn webhook_checks_tag_and_forwards_configured_credentials() {
-    with_env(&[("WEBHOOK", "https://example.org")], || {
-        for tag in ["  ", "a\nb"] {
-            with_env(&[("WEBHOOK_TAG", tag)], || {
-                assert_eq!(notify("ok"), Err("通知分组无效"))
-            });
-        }
-        for tagged in [false, true] {
-            let options = if tagged {
-                vec![
-                    ("WEBHOOK_TAG", "notify"),
-                    ("WEBHOOK_AUTHORIZATION", "Bearer test"),
-                ]
-            } else {
-                vec![]
-            };
-            with_env(&options, || {
-                with_http(
-                    move |r| {
-                        let body: Value =
-                            serde_json::from_slice(r.body().unwrap().as_bytes().unwrap()).unwrap();
-                        assert_eq!(body["body"], "ok");
-                        if tagged {
-                            assert_eq!(body["tag"], "notify");
-                            assert_eq!(r.headers()["authorization"], "Bearer test");
-                        } else {
-                            assert_eq!(body["text"], "ok");
-                            assert!(!r.headers().contains_key("authorization"));
-                        }
-                        reply(json!({}))
-                    },
-                    || notify("ok").unwrap(),
-                )
-            });
-        }
-    });
-}
-
-#[test]
-fn surfaces_client_configuration_and_transport_errors() {
+#[cfg_attr(test, test)]
+pub fn surfaces_client_configuration_and_transport_errors() {
     assert_eq!(
         fetch(&format!("https://{}.invalid", "x".repeat(300))),
         Err("无法解析来源")

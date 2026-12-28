@@ -31,7 +31,7 @@ guide = Guide()
 guide.feed(Path("docs/index.html").read_text())
 guide.close()
 text = "".join(guide.text)
-assert {"start", "install", "api", "errors", "release"} <= guide.ids
+assert {"start", "discovery", "install", "api", "errors", "release"} <= guide.ids
 assert f"ghcr.io/guangl/{package['name']}:v{version}" in text
 for link in guide.links:
     if link.startswith("#"):
@@ -40,8 +40,8 @@ for link in guide.links:
         assert link in ("style.css", "site.js", "rpc.proto"), link
         assert Path("src" if link == "rpc.proto" else "docs", link).is_file()
 assert "rpc.proto" in guide.links
-assert text.count("/mymedia.subscriptions.v1.SubscriptionsService/Execute") == 2
+assert text.count("/mymedia.subscriptions.v1.SubscriptionsService/Execute") == 3
 examples = [json.loads(line.strip()[8:-1]) for line in text.splitlines()
             if line.strip().startswith("--json '")]
-assert [e["action"] for e in examples] == ["state", "people"]
+assert [e["action"] for e in examples] == ["capabilities", "state", "people"]
 assert all(isinstance(json.loads(e["parametersJson"]), dict) for e in examples)
