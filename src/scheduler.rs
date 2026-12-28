@@ -435,9 +435,6 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
                 return Ok(());
             }
         };
-        if xl["state"] == "error" {
-            return Err("迅雷下载失败，请核对任务");
-        }
         &xl
     } else if let Some(t) = downloads::task(tasks, &job)? {
         t
@@ -474,7 +471,9 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
     let mut n = num(&job["n"]);
     if job["_pack"].is_object()
         && job["_manual"] != true
-        && (complete || matches!(s(&t["state"]), "downloading" | "forcedDL" | "stalledDL"))
+        && (complete
+            || matches!(s(&t["state"]), "downloading" | "forcedDL" | "stalledDL")
+            || job["_xl"].is_object() && t["state"] == "error")
     {
         if v["enabled"] != true
             || !(2..=100).contains(&num(&v["total"]))
@@ -618,6 +617,8 @@ fn advance(service: &Service, qb: &Qb, st: &mut Value, tag: &str, tasks: &[Value
         crate::remove(&mut receipt, "_copies");
         record_receipt(st, &key, n, receipt);
         quality::cleanup::delivered(st, &job);
+    } else if job["_xl"].is_object() && t["state"] == "error" {
+        return Err(crate::xunlei::DOWNLOAD_FAILED);
     } else if matches!(s(&t["state"]), "error" | "missingFiles") {
         return Err("下载器报告任务异常");
     }

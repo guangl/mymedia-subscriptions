@@ -82,6 +82,12 @@ fn missing(st: &Value, j: &Value) -> bool {
         && delivery::inventory(v).is_ok_and(|have| pending.iter().all(|n| !have.contains(n)))
 }
 
+fn failed_xunlei(job: &Value) -> bool {
+    job["_xl"].is_object()
+        && job["state"] == "异常"
+        && job["error"] == crate::xunlei::DOWNLOAD_FAILED
+}
+
 // Manual retry shortens only the observation window. All ownership, zero-speed,
 // inventory and fresh progress checks still apply.
 pub(crate) fn request(st: &mut Value, tag: &str) -> Result<()> {
@@ -90,7 +96,7 @@ pub(crate) fn request(st: &mut Value, tag: &str) -> Result<()> {
         || job["_swap"].is_object()
         || !enabled(st, job)
         || num(&job["_switches"]) >= 2
-        || !downloading(job)
+        || !downloading(job) && !failed_xunlei(job)
         || job["speed"] != 0
     {
         return Err("当前任务不符合停滞换源条件");
@@ -247,9 +253,20 @@ fn reconcile(service: &Service, st: &mut Value, tag: &str, qb: &Qb) -> Result<()
                     return Ok(());
                 };
                 phase(st, "stop")?;
-                control(qb, &j, t, "stop")?
+                // A failed Xunlei task is already inactive and rejects pause.
+                if swap["reason"] != "xlFailed" {
+                    control(qb, &j, t, "stop")?
+                }
             }
             "stop" => {
+                if swap["reason"] == "xlFailed"
+                    && !old.is_some_and(|t| {
+                        t["state"] == "error" && t["dlspeed"] == 0 && point(t) == swap["point"]
+                    })
+                {
+                    close(st, tag, false);
+                    return Ok(());
+                }
                 let paused = matches!(s(&swap["reason"]), "idle" | "error");
                 if paused && !old.is_some_and(stopped) {
                     if expired {
@@ -340,7 +357,7 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
         }
         // The scheduler already polled Xunlei. Never interpret a missing
         // receipt, a manual pause or a pending submission as zero speed.
-        if j["_xl"].is_object() && (!downloading(j) || j["speed"] != 0) {
+        if j["_xl"].is_object() && (!downloading(j) && !failed_xunlei(j) || j["speed"] != 0) {
             if j["_watch"].is_object() || j["_switchRequested"].is_number() {
                 remove(&mut st["jobs"][tag], "_watch");
                 remove(&mut st["jobs"][tag], "_switchRequested");
@@ -362,6 +379,7 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
             continue;
         };
         let eligible = enabled(&st, j)
+            && (!j["_xl"].is_object() || t["dlspeed"] == 0)
             && window > 0
             && (stalled(t) || t["state"] == "error")
             && *online.get_or_insert_with(|| qb.online());
@@ -445,11 +463,18 @@ pub fn tick(service: &Service, qb: &Qb, tasks: &[Value]) -> Result<()> {
             json!({"tag":format!("af-{}",id()),"key":key,"kind":show["kind"],"at":now(),"state":"提交中","progress":0,"_switches":count,"_tried":tried,"_expected":hash}),
         );
         downloads::selection::bind(&mut next, &show);
+        let reason = if stalled(t) {
+            "idle"
+        } else if j["_xl"].is_object() {
+            "xlFailed"
+        } else {
+            "error"
+        };
         let original = &mut current["jobs"][tag];
         remove(original, "_watch");
         merge(
             original,
-            json!({"_switches":count,"_tried":tried,"_swap":{"phase":"offer","next":next,"at":now(),"point":point(t),"reason":if stalled(t){"idle"}else{"error"}}}),
+            json!({"_switches":count,"_tried":tried,"_swap":{"phase":"offer","next":next,"at":now(),"point":point(t),"reason":reason}}),
         );
         service.commit(&current)?;
         qb.add(&next, data, true)?;

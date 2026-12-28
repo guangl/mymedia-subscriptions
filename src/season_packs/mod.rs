@@ -182,14 +182,17 @@ pub(crate) fn groups(show: &Value, pack: &Value) -> Result<BTreeMap<i64, Vec<Str
         .keys()
         .filter(|name| !crate::delivery::video(Path::new(name)))
     {
-        let mut matches = stems.iter().filter(|(_, prefix)| name.starts_with(prefix));
-        let (ep, _) = matches.next().ok_or(INVALID)?;
-        if matches.next().is_some()
-            || !matches!(
-                crate::delivery::ext(Path::new(name)).as_str(),
-                "srt" | "ass" | "ssa" | "vtt"
-            )
-        {
+        let owners: Vec<_> = stems
+            .iter()
+            .filter(|(_, prefix)| name.starts_with(prefix))
+            .collect();
+        let [(ep, _)] = owners.as_slice() else {
+            return Err(INVALID);
+        };
+        if !matches!(
+            crate::delivery::ext(Path::new(name)).as_str(),
+            "srt" | "ass" | "ssa" | "vtt"
+        ) {
             return Err(INVALID);
         }
         groups.get_mut(ep).ok_or(INVALID)?.push(name.clone());

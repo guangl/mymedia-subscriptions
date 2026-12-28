@@ -15,6 +15,7 @@ use std::{io::Read, os::unix::fs::MetadataExt, time::Duration};
 mod tests;
 
 const ERROR: &str = "迅雷任务未确认，请核对下载器";
+pub(crate) const DOWNLOAD_FAILED: &str = "迅雷下载失败，请核对任务";
 const FAILED: &str = "迅雷拒绝任务";
 
 fn public_hash(job: &Value) -> Option<String> {
@@ -249,7 +250,7 @@ pub(crate) fn observed(job: &Value) -> Result<Value> {
     let mut original = job.clone();
     crate::remove(&mut original, "_swap");
     let mut t = receipt(&mut original)?;
-    if t["state"] == "downloading" || t["state"] == "pausedDL" {
+    if matches!(s(&t["state"]), "downloading" | "pausedDL" | "error") {
         let device = request(Method::GET, "device", "", Value::Null)?;
         if device["logged_in"] != true || device["online"] != true {
             return Err(ERROR);
