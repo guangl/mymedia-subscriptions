@@ -2,6 +2,8 @@
 !Cargo.toml
 !build.rs
 !Cargo.lock
+!core/
+!core/**
 !src/
 !src/**
 !healthcheck.sh

@@ -2,6 +2,7 @@ FROM rust:slim-bookworm AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY core/ core/
 COPY src/ src/
 RUN cargo build --locked --release --bin mymedia-subscriptions
 

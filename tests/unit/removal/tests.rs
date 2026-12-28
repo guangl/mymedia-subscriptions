@@ -1,6 +1,7 @@
-use super::{Source, matches, tmdb_hint};
+use super::{Source, matches};
 use crate::tests::service;
 use serde_json::{Value, json};
+use subscription_core::tmdb_hint;
 use tempfile::tempdir;
 
 fn source(kind: &str) -> Source {

@@ -10,6 +10,7 @@ unset MYMEDIA_TEST_MEDIA MYMEDIA_TEST_RESULT MYMEDIA_TEST_GATEWAY MYMEDIA_TEST_R
 mkdir -p coverage
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -p subscription-core
 cargo test --locked --bin mymedia-subscriptions --example cutover
 for suite in compatibility metadata runtime; do
   cargo test --locked --test "$suite" -- --include-ignored | tee "coverage/$suite.log"

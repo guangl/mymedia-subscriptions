@@ -1,9 +1,10 @@
 //! Resolve a confirmed file selection without accepting client-supplied subscription keys.
 use crate::{Result, Service, entries, model, s, snapshot};
-use regex::Regex;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::LazyLock};
+use std::collections::HashSet;
+use subscription_core::anime_reference;
 
 #[derive(Default, Deserialize)]
 struct Source {
@@ -15,13 +16,6 @@ struct Source {
     season: String,
     episode: String,
     prefix: String,
-}
-
-fn tmdb_hint(title: &str) -> Option<&str> {
-    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\[tmdbid=([0-9]+)\]").unwrap());
-    let mut ids = TAG.captures_iter(title).map(|c| c.get(1).unwrap().as_str());
-    let first = ids.next()?;
-    (first.parse::<u64>().is_ok_and(|n| n > 0) && ids.all(|id| id == first)).then_some(first)
 }
 
 pub(super) fn identity(show: &Value) -> Value {
@@ -51,13 +45,7 @@ impl Subscription {
             _ => return None,
         };
         let reference = if kind == "anime" {
-            let bgm = show["bgm"].as_u64().unwrap_or_default();
-            if bgm > 0 {
-                format!("bangumi:{bgm}")
-            } else {
-                // Imported ANI-RSS subscriptions can carry only a TMDB tag.
-                format!("tmdb:{}", tmdb_hint(title)?)
-            }
+            anime_reference(show)?
         } else {
             show["ref"].as_str()?.to_owned()
         };
