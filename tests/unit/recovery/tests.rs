@@ -563,7 +563,9 @@ fn standby_selects_the_feature_before_or_after_metadata_arrives() {
 
 #[test]
 fn a_stalled_xunlei_pack_switches_only_the_unpublished_episode() {
-    for (failed, recover) in [(false, false), (true, false), (true, true)] {
+    for scenario in ["stall", "failed", "resumed", "writing", "moving"] {
+        let failed = scenario != "stall";
+        let recover = matches!(scenario, "resumed" | "writing" | "moving");
         mounted(|app, base| {
             let tag = "af-0123456789abcdef0123456789abcdef";
             let root = base.join("xl");
@@ -611,8 +613,15 @@ fn a_stalled_xunlei_pack_switches_only_the_unpublished_episode() {
                                 if added {
                                     checks += 1;
                                 }
+                                let speed = if scenario == "moving"
+                                    || scenario == "writing" && checks > 1
+                                {
+                                    512
+                                } else {
+                                    0
+                                };
                                 reply(
-                                    json!({"id":"task1","destination_id":"dest","status":if failed && !(recover && checks>1) {"error"} else if paused {"paused"}else{"running"},"speed_bytes_per_second":0,"progress":91,"url":format!("magnet:?xt=urn:btih:{HASH}")}),
+                                    json!({"id":"task1","destination_id":"dest","status":if failed && !(scenario=="resumed" && checks>1) {"error"} else if paused {"paused"}else{"running"},"speed_bytes_per_second":speed,"progress":91,"url":format!("magnet:?xt=urn:btih:{HASH}")}),
                                 )
                             }
                             "/v1/tasks/task1/pause" => {
@@ -642,6 +651,7 @@ fn a_stalled_xunlei_pack_switches_only_the_unpublished_episode() {
                             }
                             "/api/v2/torrents/add" => {
                                 assert!(!added && !paused);
+                                assert_ne!(scenario, "moving");
                                 added = true;
                                 raw("Ok.")
                             }

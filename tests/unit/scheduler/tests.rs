@@ -1205,6 +1205,43 @@ fn resumes_early_owner_receipts_and_defers_cleanup_until_the_last_report() {
         st["history"]["s"]["1"] = json!({"path":"first"});
         st["status"]["s"]["have"] = json!([1]);
         merge(&mut st["jobs"]["j"], json!({"path":"first","_copies":[]}));
+        // An XL error can arrive between saving an episode and resuming the owner.
+        // Preserve that receipt and only recover the missing episode.
+        let tag = "af-0123456789abcdef0123456789abcdef";
+        let mut xl = st.clone();
+        let mut owner = xl["jobs"]["j"].take();
+        let digest = s(&hash).to_owned();
+        merge(
+            &mut owner,
+            json!({"kind":"series","tag":tag,"_expected":digest,"url":format!("https://share.xfsub.org/torrent/2025/01/01/{digest}.torrent"),"_xl":{"id":"task1","dest":"dest","digest":digest}}),
+        );
+        xl["jobs"] = json!({tag:owner});
+        let stage = base.join("xl");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join(".media-subscriptions-root"), []).unwrap();
+        with_env(
+            &[
+                ("XUNLEI_STAGE", stage.to_str().unwrap()),
+                ("XUNLEI_API_KEY", "test"),
+            ],
+            || {
+                with_http(
+                    move |_| {
+                        reply(
+                            json!({"id":"task1","destination_id":"dest","status":"error","progress":91,"speed_bytes_per_second":0,"url":format!("magnet:?xt=urn:btih:{digest}")}),
+                        )
+                    },
+                    || {
+                        assert_eq!(
+                            advance(&app, &qb, &mut xl, tag, &[]),
+                            Err(crate::xunlei::DOWNLOAD_FAILED)
+                        );
+                        assert_eq!(xl["jobs"][tag]["n"], 2);
+                        assert_eq!(xl["history"]["s"]["1"]["path"], "first");
+                    },
+                )
+            },
+        );
         probe_stub(base);
         with_env(&[("TEST_MEDIA_PATH", base.to_str().unwrap())], || {
             with_http(

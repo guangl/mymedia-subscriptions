@@ -319,6 +319,7 @@ fn reject_changed_manifest_names_and_stale_qb_file_tables() {
         ("x", 0),
         ("12.3.Some.Name.S02EP01.mp4", 100),
         ("12.3.Some.Name.S02EP01.exe", 1),
+        ("orphan.zh.srt", 100),
     ] {
         let mut bad = pack.clone();
         bad["sizes"][name] = json!(size);
