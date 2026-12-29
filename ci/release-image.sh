@@ -5,7 +5,7 @@ arch=${1:?expected amd64 or arm64}
 case "$arch" in amd64|arm64) ;; *) exit 1 ;; esac
 version=$(bash ci/version.sh)
 image="mymedia-discovery:v$version"
-docker build --build-context organizer=../organizer -t "$image" \
+docker build -t "$image" \
   --label "org.opencontainers.image.version=$version" \
   --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
   --label "org.opencontainers.image.source=https://github.com/guangl/mymedia-subscriptions" \

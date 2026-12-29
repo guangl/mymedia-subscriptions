@@ -17,12 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          persist-credentials: false
-          repository: guangl/mymedia-organizer
-          ref: bbf05e532eb49c7c696072fb5126655b782076fae149d990d96ada96cd7ae01c
-          path: organizer
-      - uses: actions/checkout@v7
-        with:
           path: subscriptions
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
@@ -46,12 +40,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          persist-credentials: false
-          repository: guangl/mymedia-organizer
-          ref: bbf05e532eb49c7c696072fb5126655b782076fae149d990d96ada96cd7ae01c
-          path: organizer
-      - uses: actions/checkout@v7
-        with:
           path: subscriptions
           persist-credentials: false
       - name: Verify version and test the Linux image
@@ -73,12 +61,6 @@ jobs:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          repository: guangl/mymedia-organizer
-          ref: bbf05e532eb49c7c696072fb5126655b782076fae149d990d96ada96cd7ae01c
-          path: organizer
       - uses: actions/checkout@v7
         with:
           path: subscriptions

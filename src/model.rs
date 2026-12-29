@@ -76,11 +76,6 @@ pub fn code(raw: &str) -> Result<String> {
     }
     Ok(format!("{p}-{}", &c[2]))
 }
-pub fn name(show: &Value) -> String {
-    media_organizer_core::intake::title(s(&show["kind"]), s(&show["title"]))
-        .unwrap_or_default()
-        .to_owned()
-}
 pub fn normalize_feeds(v: &mut Value) -> Result<()> {
     let feeds = v["feeds"]
         .as_array_mut()
@@ -119,7 +114,7 @@ pub fn validate(v: &Value) -> Result<()> {
         || title.starts_with('.')
         || title.chars().any(char::is_control)
         || !(1..=200).contains(&title.chars().count())
-        || name(v).is_empty()
+        || title.contains(['/', '\\'])
         || !(1..=999).contains(&num(&v["season"]))
         || !(0..=5000).contains(&num(&v["total"]))
         || !v["enabled"].is_boolean()
@@ -130,7 +125,6 @@ pub fn validate(v: &Value) -> Result<()> {
     let reference = s(&v["ref"]);
     match s(&v["kind"]) {
         "anime" => {
-            // name() already checks separators via intake::title.
             if !(0..=7).contains(&num(&v["day"]))
                 || !(1..=5000).contains(&num(&v["start"]))
                 || !(0..=5000).contains(&num(&v["end"]))
@@ -155,7 +149,7 @@ pub fn validate(v: &Value) -> Result<()> {
     }
     if !title.chars().any(char::is_alphanumeric)
         || !matches!(num(&v["year"]), 0 | 1870..=2199)
-        || name(v).len() > 193
+        || title.len() > 193
         || rows(&v["skip"])
             .iter()
             .any(|x| !matches!(x.as_i64(), Some(1..=5000)))

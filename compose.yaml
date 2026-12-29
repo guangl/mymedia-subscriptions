@@ -2,8 +2,6 @@ services:
   media-discovery:
     build:
       context: .
-      additional_contexts:
-        organizer: ../organizer
     read_only: true
     cap_drop: [ALL]
     restart: unless-stopped

@@ -22,7 +22,6 @@ test = false
 fixtures = ["dep:tempfile"]
 
 [dependencies]
-media-organizer-core = { path = "../organizer/core" }
 buffa = { version = "0.9.2", features = ["json"] }
 connectrpc = { version = "0.10.0", default-features = false, features = ["axum", "json"] }
 serde = { version = "1", features = ["derive"] }
