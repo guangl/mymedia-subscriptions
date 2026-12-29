@@ -43,5 +43,5 @@ assert "rpc.proto" in guide.links
 assert text.count("/mymedia.subscriptions.v1.SubscriptionsService/Execute") == 3
 examples = [json.loads(line.strip()[8:-1]) for line in text.splitlines()
             if line.strip().startswith("--json '")]
-assert [e["action"] for e in examples] == ["capabilities", "state", "people"]
+assert [e["action"] for e in examples] == ["capabilities", "discover", "seasons"]
 assert all(isinstance(json.loads(e["parametersJson"]), dict) for e in examples)

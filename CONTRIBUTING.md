@@ -12,9 +12,9 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace
 ```
 
-按 [模块职责](README.md#模块)放置规则。改动状态结构或 RPC 操作时，补充[合成快照回归](tests/compatibility.rs)和[运行时测试](tests/runtime.rs)，验证重启不会重复提交任务。测试需要 FFmpeg，请用本地模拟来源和临时目录，避免连接真实下载器。
+按[模块职责](README.md)放置规则。改动查询操作时，补充[只读接口回归](tests/discovery.py)，验证查询不生成状态文件，写入和调度操作均被拒绝。请用本地模拟来源和临时目录。
 
-完整检查见[验证说明](README.md#回归与覆盖率)与[工作流](.github/workflows/ci.yml)。新增行为请更新[场景清单](ci/scenarios.json)并运行 `bash ci/coverage.sh`。
+完整检查见[验证说明](README.md#验证)与[工作流](.github/workflows/ci.yml)。新增行为请更新测试并运行 `bash ci/coverage.sh`。
 
 ## 提交改动
 

@@ -17,7 +17,7 @@
 
 片屿直接链接本库。单独调试可以在同级目录准备整理核心库，设置至少 16 个字符的 `TOKEN`，执行 `cargo run --locked --bin mymedia-discovery`。默认只监听 `127.0.0.1:8879`。使用 Bearer 认证，通过 `SubscriptionsService.Execute` 调用 `capabilities`、`discover`、`original`、`seasons`、`torrent` 或电影和剧集的 `resources`。
 
-旧的有状态服务和查询端点用途不同。请勿用查询镜像覆盖已保存订阅的旧容器，也不要将它用作 `MYMEDIA_SUBSCRIPTIONS_URL`。兼容程序和迁移工具已移到片屿主仓库的 `server/acquisition`。切换前停止旧调度器并备份原状态目录。
+旧的有状态服务和查询端点用途不同。请勿用查询镜像覆盖已保存订阅的旧容器，也不要将它用作 `MYMEDIA_SUBSCRIPTIONS_URL`。切换前停止旧调度器，备份整个状态目录并挂载到片屿主服务。用 `MYMEDIA_SUBSCRIPTIONS_STATE` 指向原状态文件的绝对路径，移除旧的订阅地址和令牌。
 
 ## 验证
 

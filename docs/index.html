@@ -18,13 +18,11 @@
   <strong>使用指南</strong>
   <a href="#start">概览</a>
   <a href="#discovery">无状态查询</a>
-  <strong>旧版有状态调度器</strong>
-  <a href="#install">启动旧容器</a>
+  <a href="#install">查询容器</a>
   <a href="#auth">接入片屿</a>
   <strong>接口与示例</strong>
-  <a href="#api"><span class="verb post">RPC</span> Execute · state</a>
-  <a href="#people"><span class="verb post">RPC</span> Execute · people</a>
-  <a href="#anime">番剧与缺集</a>
+  <a href="#api"><span class="verb post">RPC</span> Execute · discover</a>
+  <a href="#seasons"><span class="verb post">RPC</span> Execute · seasons</a>
   <a href="#deploy">正式部署与迁移</a>
   <strong>维护</strong>
   <a href="#errors">常见问题</a>
@@ -36,81 +34,55 @@
   <div class="eyebrow">ConnectRPC <span>/</span> v1.0.0</div>
   <h1>订阅查询</h1>
   <p class="lead">无状态查询番剧、电影和电视剧的资料与候选资源。片屿主服务管理订阅、下载和文件交付。</p>
-  <div class="actions"><a class="primary" href="#discovery">快速开始 <span>↓</span></a><a href="#api">旧版请求示例 →</a></div>
+  <div class="actions"><a class="primary" href="#discovery">快速开始 <span>↓</span></a><a href="#api">查询示例 →</a></div>
 </section>
 <section id="discovery">
   <h2>无状态查询</h2>
-  <p>片屿默认在进程内调用查询库。需要单独调试时，在相邻目录准备整理核心库，设置至少 16 位的 TOKEN，执行 <code>cargo run --locked --bin mymedia-discovery</code>。无需挂载状态文件或媒体库。</p>
+  <p>片屿在进程内调用查询库。需要单独调试时，在相邻目录准备整理核心库，设置至少 16 位的 TOKEN，执行 <code>cargo run --locked --bin mymedia-discovery</code>。无需挂载状态文件或媒体库。</p>
   <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/mymedia.subscriptions.v1.SubscriptionsService/Execute \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Connect-Protocol-Version: 1' \
   --json '{"action":"capabilities","parametersJson":"{}"}'</code></pre></div>
   <p>返回 <code>stateful=false</code> 的端点只提供查询。订阅、下载、换源和整理由片屿主服务负责。不要将这个端点填入 MYMEDIA_SUBSCRIPTIONS_URL。</p>
-  <p>以下容器、状态和人物命令仅适用于旧版有状态服务。兼容程序已移到片屿主仓库的 <code>server/acquisition</code>。迁移前停止旧调度器并备份整个状态目录。</p>
 </section>
 <section id="install">
-  <h2>旧版有状态服务</h2>
-  <p>先启动一个预览容器，不挂载媒体库或生产状态目录。预览模式关闭调度和下载，手动刷新仍可能访问外部站点。停止容器后试用数据会随之删除。</p>
+  <h2>查询容器</h2>
+  <p>以下示例适用于入口程序为 mymedia-discovery 的镜像。请先核对镜像入口和 capabilities 返回值，旧调度镜像不能用于查询测试。</p>
   <div class="snippet"><div class="bar">Shell<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>export TOKEN="$(openssl rand -hex 24)"
 docker run --rm -d --name mymedia-subscriptions --cap-drop ALL \
-  -p 127.0.0.1:8879:8879 -e PREVIEW=1 -e TOKEN \
+  -p 127.0.0.1:8879:8879 -e TOKEN \
   ghcr.io/guangl/mymedia-subscriptions:v1.0.0</code></pre></div>
   <p>支持 Linux AMD64 和 ARM64。请在同一终端尝试下方请求。试用结束后运行 <code>docker stop mymedia-subscriptions</code>。</p>
 </section>
 <section id="auth">
   <h2>接入片屿</h2>
-  <p>在片屿设置 <code>MYMEDIA_SUBSCRIPTIONS_URL=http://127.0.0.1:8879</code> 和 <code>MYMEDIA_SUBSCRIPTIONS_TOKEN</code>。后者与容器的 <code>TOKEN</code> 一致，至少 16 个字符。跨容器访问时请使用内部服务地址，跨主机请使用 HTTPS。</p>
-  <p>客户端通过片屿管理订阅。独立服务使用 <a href="rpc.proto">SubscriptionsService.Execute</a>。片屿网关通过 Connect Protobuf 调用，下方使用 Connect JSON 调试同一个方法。升级时请同步更新各服务。下载器凭据只保存在订阅端。</p>
+  <p>片屿直接链接查询库，无需设置查询地址或令牌。订阅和下载由片屿管理，下载器凭据只保存在主服务。</p>
+  <p>调试独立端点时，使用至少 16 个字符的 TOKEN，通过 <a href="rpc.proto">SubscriptionsService.Execute</a> 查询。下面的 Connect JSON 示例会访问外部公开来源。</p>
 </section>
 <section id="api">
-  <h2><span class="verb post">RPC</span> Execute · state</h2>
-  <p>保持启动时的终端环境，读取精简状态。请求使用 Bearer 令牌和 JSON 对象。状态接口可用于检查容器是否就绪。</p>
+  <h2><span class="verb post">RPC</span> Execute · discover</h2>
+  <p>按片名查询电影，返回候选作品。将响应中的 resultJson 字符串解析为 JSON。</p>
   <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/mymedia.subscriptions.v1.SubscriptionsService/Execute \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Connect-Protocol-Version: 1' \
-  --json '{"action":"state","parametersJson":"{\"compact\":true}"}'</code></pre></div>
-  <p>将返回对象的 <code>resultJson</code> 字符串解析为 JSON。先确认 <code>preview</code> 为 true，再查看各项内容。</p>
-  <dl>
-  <div><dt><code>shows / jobs</code></dt><dd>订阅与下载任务。新预览容器中均为空对象。</dd></div>
-  <div><dt><code>people</code></dt><dd>已订阅的人物规则。</dd></div>
-  <div><dt><code>sources</code></dt><dd>电影和电视剧使用的来源。</dd></div>
-  <div><dt><code>pendingMigration</code></dt><dd>存在待迁移的旧记录时，显示待处理数量。</dd></div>
-</dl>
+  --json '{"action":"discover","parametersJson":"{\"kind\":\"movie\",\"q\":\"Metropolis\"}"}'</code></pre></div>
 </section>
-<section id="people">
-  <h2><span class="verb post">RPC</span> Execute · people</h2>
-  <p>按姓名检索导演。此请求会访问已配置的公共来源。检查结果中的来源编号和作品后，再决定是否添加人物规则。</p>
+<section id="seasons">
+  <h2><span class="verb post">RPC</span> Execute · seasons</h2>
+  <p>根据电视剧的来源编号查询季号。</p>
   <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/mymedia.subscriptions.v1.SubscriptionsService/Execute \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Connect-Protocol-Version: 1' \
-  --json '{"action":"people","parametersJson":"{\"op\":\"search\",\"kind\":\"movie\",\"role\":\"director\",\"q\":\"示例\"}"}'</code></pre></div>
-  <p>支持电影导演、电影演员和剧集演员。查看作品使用 <code>op=works</code>，需要提供选定的 <code>ref</code>。片屿网关对应路径是 <code>/api/subscriptions/people</code>。</p>
-</section>
-<section id="anime">
-  <h2>番剧与缺集</h2>
-  <p>从片屿的新番日历或搜索结果添加番剧。新旧订阅、导入和补集均不限字幕组。简中字幕等标记用于候选排序，分辨率要求对各组一致。</p>
-  <p>核对作品编号、季号和 RSS 集数偏移。正式调度开启后，番剧和电视剧每 15 分钟复查待补集数。通过片屿网关的 <code>POST /api/subscriptions/backfill</code> 提交单个订阅编号时，请使用 JSON 对象中的 <code>key</code> 字段。预览副本禁止此操作。</p>
+  --json '{"action":"seasons","parametersJson":"{\"ref\":\"tvmaze:456\"}"}'</code></pre></div>
+  <p>查询结果不会创建订阅。需要订阅时，请在片屿选择具体作品和季。</p>
 </section>
 <section id="deploy">
   <h2>正式部署与迁移</h2>
-  <p>请另建正式状态目录，参考 <a href="https://github.com/guangl/mymedia-subscriptions/blob/main/compose.yaml">Compose 配置</a>。只订阅有权获取的内容。先检查挂载和写入权限，再启用调度。</p>
-  <dl>
-  <div><dt><code>STATE</code></dt><dd>持久化状态路径。容器内默认为 /data/state.json。备份整个目录，包括个人 RSS 凭据。</dd></div>
-  <div><dt><code>QB_URL</code></dt><dd>配置 qBittorrent 地址，使用 QB_USER 和 QB_PASSWORD 提供凭据。</dd></div>
-  <div><dt><code>STAGE / QB_STAGE</code></dt><dd>同一份暂存数据在订阅端和下载器中的路径。</dd></div>
-  <div><dt><code>LIBRARY</code></dt><dd>番剧目录。电影和剧集可另配 MOVIE_LIBRARY 和 SERIES_LIBRARY。</dd></div>
-</dl>
-  <p>暂存与各媒体目录必须互相独立。确认真实挂载后，在各根目录设置 <code>user.media-subscriptions-root</code> 扩展属性为 1，或使用普通标记文件 <code>.media-subscriptions-root</code>。</p>
-  <aside>切换前暂停旧调度器并核对下载器已接收的任务。请勿让两个调度器同时写入同一目录。回退时先停新服务，再恢复旧版和对应的完整备份。</aside>
+  <p>升级前停止旧调度器，备份完整状态目录并将它挂载给片屿主服务。用 <code>MYMEDIA_SUBSCRIPTIONS_STATE</code> 指向原状态文件的绝对路径，移除旧订阅地址和令牌。不要运行多个调度器。</p>
 </section>
 <section id="errors">
   <h2>常见问题</h2>
-  <dl>
-  <div><dt><code>400</code></dt><dd>查看 detail 字段。预览副本禁止调度和下载，其他操作请检查参数与订阅编号。</dd></div>
-  <div><dt><code>401</code></dt><dd>核对服务令牌、长度和 Bearer 请求头。</dd></div>
-  <div><dt><code>413 / 422</code></dt><dd>提交有效的 JSON 对象，请求体上限为 16 MiB。</dd></div>
-  <div><dt><code>交付停滞</code></dt><dd>先保留原件，核对下载暂存路径、挂载标记、写权限和媒体核验结果。</dd></div>
-</dl>
+  <p>返回 401 时核对 Bearer 令牌。返回 400 时检查参数和操作名。端点拒绝查询订阅状态或创建下载任务。</p>
   <p>更多排查步骤见<a href="https://github.com/guangl/mymedia-subscriptions/blob/main/SUPPORT.md">使用帮助</a>。请移除凭据、个人路径和私有内容。安全问题请通过<a href="https://github.com/guangl/mymedia-subscriptions/security/advisories/new">私密渠道报告</a>。</p>
 </section>
 <section id="release">
