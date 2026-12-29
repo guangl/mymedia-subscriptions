@@ -9,7 +9,7 @@ use ferrous_opencc::{OpenCC, config::BuiltinConfig};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{collections::BTreeMap, sync::LazyLock, time::Duration as Timeout};
 
 fn parse_week(page: &str) -> Vec<Value> {
     let html = Html::parse_document(page);
@@ -172,9 +172,32 @@ fn subject(sources: crate::Sources, id: i64) -> Result<Value> {
         read(client().get(format!("https://api.bgm.tv/v0/subjects/{id}")))
     }
 }
+fn episode_list(sources: crate::Sources, id: i64) -> Result<Value> {
+    let result = sources.lookup(
+        json!({"op":"bangumi_episodes","id":id}),
+        client()
+            .get(format!(
+                "https://api.bgm.tv/v0/episodes?subject_id={id}&type=0&limit=100"
+            ))
+            .timeout(Timeout::from_secs(5)),
+    );
+    // Keep configured metadata requests on their gateway. For direct access,
+    // the alternate subject endpoint also includes specials.
+    if sources.metadata.is_some() || result.is_ok() {
+        return result;
+    }
+    let mut doc = read(client().get(format!("https://api.bgm.tv/subject/{id}/ep")))?;
+    if doc["id"] != id {
+        return Err("分集资料不匹配");
+    }
+    Ok(json!({"data":doc["eps"].take()}))
+}
+
 /// One response from the catalogue. Scheduling and renewal are host decisions.
 pub struct EpisodeData {
     pub episode_count: i64,
+    /// Inclusive absolute range, only for a complete, consecutive regular episode list.
+    pub numbering: Option<(i64, i64)>,
     pub image: String,
     pub aired: Vec<i64>,
     pub sequels: Vec<(i64, String)>,
@@ -182,26 +205,58 @@ pub struct EpisodeData {
 
 pub fn episodes(sources: crate::Sources, id: i64, include_sequels: bool) -> Result<EpisodeData> {
     let doc = subject(sources, id)?;
-    let eps = sources.lookup(
-        json!({"op":"bangumi_episodes","id":id}),
-        client().get(format!(
-            "https://api.bgm.tv/v0/episodes?subject_id={id}&type=0&limit=100"
-        )),
-    )?;
-    if !eps["data"].is_array() {
-        return Err("分集资料无效");
+    if doc.get("id").is_some() && doc["id"] != id {
+        return Err("番剧资料不匹配");
     }
+    let eps = episode_list(sources, id)?;
+    let list = eps["data"].as_array().ok_or("分集资料无效")?;
+    let count = doc["eps"].as_i64().unwrap_or_default();
+    // total_episodes includes specials. Only use an exact AniBT match to fill
+    // a missing declared count, never the number of episodes published so far.
+    let episode_count = if count == 0 {
+        catalog::anime(sources, &format!("bgm:{id}"), &Value::Null)
+            .unwrap_or_default()
+            .iter()
+            .find(|row| row["bgm"] == id)
+            .map_or(0, |row| num(&row["total"]))
+    } else {
+        count
+    };
     let today = (Utc::now() + Duration::hours(8)).date_naive();
-    let aired = rows(&eps["data"])
-        .iter()
-        .filter_map(|x| {
-            let n = x["sort"].as_f64()?;
-            (n.fract() == 0.0
-                && (1.0..=5000.0).contains(&n)
-                && chrono::NaiveDate::parse_from_str(s(&x["airdate"]), "%Y-%m-%d").ok()? <= today)
-                .then_some(n as i64)
-        })
-        .collect::<Vec<_>>();
+    let mut numbers = Vec::new();
+    let mut aired = Vec::new();
+    for row in list {
+        if row.get("subject_id").is_some() && row["subject_id"] != id {
+            return Err("分集资料不匹配");
+        }
+        if row.get("type").is_some() && row["type"] != 0 {
+            continue;
+        }
+        let n = row["sort"].as_f64().unwrap_or_default();
+        if n.fract() != 0.0 || !(1.0..=5000.0).contains(&n) {
+            numbers.push(0);
+            continue;
+        }
+        numbers.push(n as i64);
+        if chrono::NaiveDate::parse_from_str(s(&row["airdate"]), "%Y-%m-%d")
+            .is_ok_and(|date| date <= today)
+        {
+            aired.push(n as i64);
+        }
+    }
+    numbers.sort_unstable();
+    let numbering = match (numbers.first(), numbers.last()) {
+        (Some(&first), Some(&last))
+            if first > 0
+                && numbers.len() as i64 == episode_count
+                && numbers.iter().copied().eq(first..=last)
+                && eps.get("total").is_none_or(|total| *total == list.len())
+                && eps.get("offset").is_none_or(|offset| *offset == 0) =>
+        {
+            Some((first, last))
+        }
+        _ => None,
+    };
     let mut sequels = Vec::new();
     if include_sequels {
         let related = sources.lookup(
@@ -225,7 +280,8 @@ pub fn episodes(sources: crate::Sources, id: i64, include_sequels: bool) -> Resu
         }
     }
     Ok(EpisodeData {
-        episode_count: num(&doc["eps"]),
+        episode_count,
+        numbering,
         image: s(&doc["images"]["common"]).to_owned(),
         aired,
         sequels,
