@@ -162,7 +162,7 @@ pub fn localize(sources: crate::Sources, items: &mut [Value]) {
         }
     }
 }
-fn subject(sources: crate::Sources, id: i64) -> Result<Value> {
+pub(crate) fn subject(sources: crate::Sources, id: i64) -> Result<Value> {
     if let Some(remote) = sources.metadata {
         remote(
             "document",

@@ -134,6 +134,21 @@ pub fn parse(data: &[u8]) -> Result<Vec<Value>> {
         if field("episodeKey").contains('-') {
             release["episodeRange"] = json!(field("episodeKey"));
         }
+        if release["episodeRange"].is_null()
+            && s(&release["url"]).starts_with("https://mikanani.me/Download/")
+        {
+            static RANGE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?i)(?:\[|【|\s)([0-9]{1,3})\s*[-~～]\s*([0-9]{1,3})(?:\s*(?:END|FIN|全集|合集))?(?:\]|】|\s|$)").unwrap()
+            });
+            if let Some(c) = RANGE.captures(s(&release["title"])) {
+                let start = c[1].parse::<i64>().unwrap_or(0);
+                let end = c[2].parse::<i64>().unwrap_or(0);
+                if start > 0 && end > start && end - start < 100 {
+                    release["episodeRange"] = json!(format!("{start}-{end}"));
+                    release["ep"] = json!(start);
+                }
+            }
+        }
         output.push(release)
     }
     Ok(output)
@@ -158,18 +173,30 @@ pub fn quality_episode(mut release: Value, season: i64, target: i64) -> Result<O
         return Ok(None);
     };
     let url = s(&release["url"]);
+    let mikan = matches(
+        r"^https://mikanani\.me/Download/[0-9]+/[a-fA-F0-9]{40}\.torrent$",
+        url,
+    );
     if first != num(&release["ep"])
         || !(first..=last).contains(&target)
-        || !matches(
-            r"^https://anibt\.net/api/(?:other-)?torrent/o?rel_[a-zA-Z0-9_-]{1,175}\.torrent$",
-            url,
-        )
+        || !mikan
+            && !matches(
+                r"^https://anibt\.net/api/(?:other-)?torrent/o?rel_[a-zA-Z0-9_-]{1,175}\.torrent$",
+                url,
+            )
     {
         return Ok(None);
     }
     let Some(file) = manifest::anime_episode(&fetch(url)?, season, first, last, target) else {
         return Ok(None);
     };
+    if mikan
+        && !url
+            .to_ascii_lowercase()
+            .ends_with(&format!("/{}.torrent", s(&file["digest"])))
+    {
+        return Ok(None);
+    }
     release["size"] = file["size"].clone();
     release["episodeFile"] = file;
     Ok(Some(release))

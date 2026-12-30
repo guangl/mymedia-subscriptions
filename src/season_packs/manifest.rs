@@ -122,6 +122,25 @@ fn flat(data: &[u8], count: i64) -> Option<FlatPack<'_>> {
     })
 }
 
+// Verify all episode numbers, never divide the total byte size by an
+// advertised count. Generic packs need an explicit season on every video.
+pub(crate) fn complete_episode(data: &[u8], season: i64, target: i64) -> Option<Value> {
+    let info = dict(dict(data)?.get("info")?)?;
+    let mut videos = 0;
+    for raw in items(info.get("files")?, b'l')? {
+        let file = dict(raw)?;
+        let parts = items(file.get("path")?, b'l')?;
+        let name = string(parts.first()?)?;
+        if crate::file_names::video(Path::new(name)) {
+            videos += 1;
+            if !releases::episode(name).is_some_and(|(s, _)| s == season) {
+                return None;
+            }
+        }
+    }
+    anime_episode(data, season, 1, videos, target)
+}
+
 // A range in the feed is advertised at the size of the entire torrent.
 // Accept bare episode numbers only in a consistent first-season sequence.
 pub(crate) fn anime_episode(
@@ -135,7 +154,8 @@ pub(crate) fn anime_episode(
         return None;
     }
     let pack = flat(data, last - first + 1)?;
-    let marker = Regex::new(r"(?i)(?: - |[ ._-]S([0-9]{1,3})E)([0-9]{1,4})(?:v[0-9]+)?\b").unwrap();
+    let marker =
+        Regex::new(r"(?i)(?: - |(?:^|[ ._-])S([0-9]{1,3})E|\[)([0-9]{1,4})(?:v[0-9]+)?\b").unwrap();
     let other_season =
         Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]+|第[0-9]+季)(?:$|[^a-z0-9])")
             .unwrap();
@@ -149,11 +169,18 @@ pub(crate) fn anime_episode(
             continue;
         }
         let stem = path.file_stem()?.to_str()?;
-        let mut matches = marker.captures_iter(stem);
+        let mut matches = marker
+            .captures_iter(stem)
+            .filter(|c| !matches!(&c[2], "1080" | "2160" | "720" | "480"));
         let captures = matches.next()?;
         let number = captures[2].parse::<i64>().ok()?;
         let series = &stem[..captures.get(2)?.start()];
         let suffix = &stem[captures.get(0)?.end()..];
+        let suffix = if captures[0].starts_with('[') {
+            suffix.strip_prefix(']')?
+        } else {
+            suffix
+        };
         if matches.next().is_some()
             || sample.is_match(stem)
             || other_season.is_match(stem)

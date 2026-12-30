@@ -440,6 +440,109 @@ fn private_index(show: &Value, mode: &str) -> Result<Vec<Value>> {
         Err("私密索引暂时不可用")
     }
 }
+
+// Only accept names attached to the mapped Bangumi subject. Never use a
+// release's free-form title as evidence of the identity of another release.
+fn aliases(show: &Value, doc: &Value) -> Vec<String> {
+    let id = num(&show["_qualityBgm"]);
+    if id <= 0 {
+        return vec![];
+    }
+    let mut names = Vec::new();
+    let mut add = |name: &str| {
+        let name = name.trim();
+        if !sensitive(name)
+            && (2..=110).contains(&name.chars().count())
+            && name.chars().any(char::is_alphabetic)
+            && !names.iter().any(|v: &String| v.eq_ignore_ascii_case(name))
+            && names.len() < 6
+        {
+            names.push(name.to_owned());
+        }
+    };
+    for key in ["qualityTitle", "qualityOriginal"] {
+        let name = s(&show[key]);
+        add(name);
+        // The catalogue may have a Latin series name followed by a Chinese
+        // season label (OVERLORD 第四季). Query it with the exact SxxExx.
+        if let Some((base, suffix)) = name.rsplit_once(' ')
+            && base.is_ascii()
+            && crate::model::matches(r"^第[一二三四五六七八九十0-9]+季$", suffix)
+        {
+            add(base);
+        }
+    }
+    if doc["id"] == id && doc["type"] == 2 {
+        for pair in rows(&doc["infobox"]) {
+            if matches!(s(&pair["key"]), "别名" | "英文名" | "罗马字" | "罗马音") {
+                for value in rows(&pair["value"])
+                    .iter()
+                    .map(|v| s(&v["v"]))
+                    .chain([s(&pair["value"])])
+                {
+                    if value.chars().any(|c| c.is_ascii_alphabetic()) {
+                        add(value);
+                        if num(&show["season"]) > 1
+                            && let Some((series, _)) = value.split_once(": ")
+                            && series.is_ascii()
+                            && series.split_whitespace().count() >= 2
+                        {
+                            add(series);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+// A generic search hit is not a trusted episode feed. Require an exact series
+// and season before resolving a public torrent, then prove the selected file.
+fn season_pack(show: &Value, title: &str) -> bool {
+    let season = num(&show["season"]);
+    if show["kind"] != "series"
+        || num(&show["_qualityEpisode"]) <= 0
+        || season <= 0
+        || title.len() > 1024
+        || sensitive(title)
+        || episode(title).is_some()
+        || matches(
+            r"(?i)剧场版|特別篇|特别篇|\b(movie|ova|sample|trailer|complete series)\b",
+            title,
+        )
+    {
+        return false;
+    }
+    let season_re=Regex::new(r"(?i)(?:^|[ ._\[\]-])(?:s(?:eason)?[ ._-]*([0-9]{1,3})|第([一二三四五六七八九十]|[0-9]{1,3})季)(?:$|[ ._\[\]-])").unwrap();
+    let Some(c) = season_re.captures(title) else {
+        return false;
+    };
+    let value = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
+    let number = value.parse::<i64>().unwrap_or_else(|_| {
+        "零一二三四五六七八九十"
+            .chars()
+            .position(|x| value.contains(x))
+            .unwrap_or(0) as i64
+    });
+    if number != season
+        || season_re.is_match(&title[c.get(1).or_else(|| c.get(2)).unwrap().end()..])
+    {
+        return false;
+    }
+    let prefix = title[..c.get(0).unwrap().start()].trim();
+    let name = terms(prefix);
+    ["title", "originalTitle", "_english"].iter().any(|k| {
+        let expected = terms(s(&show[*k]));
+        !expected.is_empty()
+            && (name.eq_ignore_ascii_case(&expected)
+                || prefix
+                    .strip_prefix('[')
+                    .and_then(|v| v.split_once(']'))
+                    .is_some_and(|(_, rest)| terms(rest).eq_ignore_ascii_case(&expected)))
+    })
+}
+
 pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<Vec<Value>> {
     #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
@@ -462,33 +565,59 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
     } else {
         let mut seen = BTreeSet::new();
         let mut failure = None;
-        for field in ["originalTitle", "title", "_english"] {
-            if field == "_english" {
+        let target = num(&show["_qualityEpisode"]);
+        let bgm = num(&show["_qualityBgm"]);
+        let mut names = vec![
+            s(&show["originalTitle"]).to_owned(),
+            s(&show["title"]).to_owned(),
+        ];
+        if bgm > 0 {
+            let doc = crate::anime::subject(sources, bgm).unwrap_or_default();
+            names.extend(aliases(show, &doc));
+        }
+        let primary = names.len();
+        names.push(String::new());
+        for (i, mut raw) in names.into_iter().enumerate() {
+            if i == primary {
                 if !source.is_empty() {
                     break;
                 }
                 if let Some(alias) = english(sources, show) {
-                    show["_english"] = json!(alias)
+                    show["_english"] = json!(alias);
+                    raw = alias;
                 }
             }
-            let raw = s(&show[field]);
             if raw.is_empty() {
                 continue;
             }
-            // Check before splitting punctuation so secrets never turn into valid terms.
-            let query = terms(raw);
-            if sensitive(raw) || query.is_empty() {
+            let mut query = terms(&raw);
+            if sensitive(&raw) || query.is_empty() {
                 failure = Some("无效检索词");
                 continue;
             }
             if !seen.insert(query.to_lowercase()) {
                 continue;
             }
+            let mut matcher = show.clone();
+            if i >= 2 && i < primary {
+                matcher["_english"] = json!(raw);
+                if query.is_ascii() {
+                    query = format!("{} S{:02}E{:02}", query, num(&show["season"]), target);
+                }
+            }
             match indexed(&query) {
-                Ok(list) => source.extend(
-                    list.into_iter()
-                        .filter(|x| number(show, catalog_title(x)).is_some()),
-                ),
+                Ok(list) => {
+                    for mut hit in list {
+                        let title = catalog_title(&hit);
+                        let pack = season_pack(&matcher, title);
+                        if !pack && number(&matcher, title).is_none() {
+                            continue;
+                        }
+                        hit["_matchName"] = matcher["_english"].clone();
+                        hit["_qualityPack"] = json!(pack);
+                        source.push(hit);
+                    }
+                }
                 Err(reason) => failure = Some(reason),
             }
         }
@@ -500,22 +629,26 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
     }
     let mut out = vec![];
     let mut seen = BTreeSet::new();
+    let mut packs = 0;
+    let mut unavailable = false;
     for item in source {
         let title = catalog_title(&item);
+        let mut matcher = show.clone();
+        if item["_matchName"].is_string() {
+            matcher["_english"] = item["_matchName"].clone();
+        }
+        let pack = kind != "av" && item["_qualityPack"] == true && season_pack(&matcher, title);
         if item["private"] == true
             || item.get("privacy").is_some() && item["privacy"] != "public"
             || item.get("protocol").is_some() && item["protocol"] != "torrent"
             || sensitive(title)
-            || number(show, title).is_none()
+            || !pack && number(&matcher, title).is_none()
         {
             continue;
         }
         let Some(hash) = digest(s(&item["infohash"])).or_else(|| digest(s(&item["hash"]))) else {
             continue;
         };
-        if !seen.insert(hash.clone()) {
-            continue;
-        }
         if [("tmdbId", "tmdb:"), ("tvMazeId", "tvmaze:")]
             .iter()
             .any(|(key, prefix)| {
@@ -526,11 +659,49 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
         {
             continue;
         }
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
         let mut v = json!({"title":if kind=="av"{s(&show["title"])}else{title},"url":format!("magnet:?xt=urn:btih:{hash}"),"score":rank(title),"size":num(item.get("size_bytes").unwrap_or(&item["size"]))});
         if let Some(n) = item["seeders"].as_u64() {
             v["seeders"] = json!(n)
         }
+        if num(&show["_qualityEpisode"]) > 0 {
+            let n = num(&show["_qualityEpisode"]);
+            if pack {
+                if packs >= 4 || item["seeders"] == 0 {
+                    continue;
+                }
+                packs += 1;
+                let url = format!(
+                    "https://itorrents.net/torrent/{}.torrent",
+                    hash.to_ascii_uppercase()
+                );
+                let Ok(bytes) = crate::network::fetch(&url) else {
+                    unavailable = true;
+                    continue;
+                };
+                let Some(file) = crate::season_packs::manifest::complete_episode(
+                    &bytes,
+                    num(&show["season"]),
+                    n,
+                ) else {
+                    continue;
+                };
+                if file["digest"] != hash {
+                    continue;
+                }
+                v["episodeFile"] = file;
+                v["size"] = v["episodeFile"]["size"].clone();
+            }
+            if matcher["_english"].is_string() {
+                v["matchName"] = matcher["_english"].clone();
+            }
+        }
         out.push(v)
+    }
+    if unavailable && out.is_empty() {
+        return Err("合集清单暂时不可用");
     }
     Ok(out)
 }

@@ -1,6 +1,6 @@
 use super::{
-    anime_score, height, indexed, number, private_index, private_pages, rank, search, sensitive,
-    tokyo,
+    aliases, anime_score, height, indexed, number, private_index, private_pages, rank, search,
+    season_pack, sensitive, tokyo,
 };
 use crate::support::{reply, with_env, with_http};
 use axum::http::Response;
@@ -454,4 +454,32 @@ pub fn treats_special_markers_as_part_of_an_identified_movie_only() {
     }
     assert_eq!(number(&film, "Ocean 第三季 特别篇 BONUS STAGE 2023"), None);
     assert_eq!(number(&film, "Ocean 第三季 特别篇 BONUS STAGE"), None);
+}
+
+#[cfg_attr(test, test)]
+pub fn quality_aliases_are_bound_to_the_correct_subject_and_season() {
+    let show = json!({"kind":"series","title":"不死者之王","_english":"Overlord","season":4,"_qualityBgm":335389,"_qualityEpisode":13});
+    let mut doc = json!({"id":335389,"type":2,"infobox":[{"key":"别名","value":[{"v":"Overlord"},{"v":"Oobaaroodo"},{"v":"https://example.invalid"}]}]});
+    assert_eq!(aliases(&show, &doc), vec!["Overlord", "Oobaaroodo"]);
+    let mut season = show.clone();
+    season["qualityTitle"] = json!("OVERLORD 第四季");
+    assert!(aliases(&season, &Value::Null).contains(&"OVERLORD".to_string()));
+    doc["id"] = json!(77);
+    assert!(aliases(&show, &doc).is_empty());
+    for good in [
+        "Overlord S04 [1080p]",
+        "[Group][不死者之王 第四季][01-13TV全集+SP][1080P]",
+        "不死者之王 第四季",
+    ] {
+        assert!(season_pack(&show, good), "{good}");
+    }
+    for bad in [
+        "Other S04",
+        "Overlord S04E01",
+        "Overlord S03",
+        "Overlord S04 S05",
+        "Overlord S04 Movie",
+    ] {
+        assert!(!season_pack(&show, bad), "{bad}");
+    }
 }
