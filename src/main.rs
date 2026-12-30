@@ -1,7 +1,7 @@
 //! Stateless ConnectRPC endpoint. Scheduling and writes belong to MyMedia.
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
 use mymedia::subscriptions::v1::{ExecuteRequest, ExecuteResponse, SubscriptionsService};
-use mymedia_subscriptions::{Sources, catalog, feeds, releases};
+use mymedia_subscriptions::{Sources, catalog, discovery::Query, feeds, releases};
 use serde_json::{Value, json};
 use std::{env, sync::Arc};
 use subtle::ConstantTimeEq;
@@ -17,6 +17,9 @@ fn lookup(action: &str, input: &str) -> Result<Value, &'static str> {
     };
     let text = |key: &str| body[key].as_str().unwrap_or_default();
     match action {
+        "query" => serde_json::from_value::<Query>(body["query"].take())
+            .map_err(|_| "无效的资源查询")?
+            .run(Sources::default()),
         "capabilities" => Ok(json!({"discovery":true,"stateful":false})),
         "discover" => catalog::discover(Sources::default(), &body),
         "original" => catalog::original(Sources::default(), &body),
@@ -70,6 +73,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("资源查询正在监听 {}", listener.local_addr()?);
     let rpc = connectrpc::Router::new()
         .add_service(Arc::new(Discovery(token)))
+        .with_route_limits(
+            "/mymedia.subscriptions.v1.SubscriptionsService/Execute",
+            connectrpc::Limits::default()
+                .with_max_request_body_size(4 * 1024 * 1024)
+                .with_max_message_size(20 * 1024 * 1024),
+        )
         .into_axum_service();
     axum::serve(
         listener,

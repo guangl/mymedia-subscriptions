@@ -19,7 +19,12 @@ path = "src/main.rs"
 test = false
 
 [features]
+peer-only = []
 fixtures = ["dep:tempfile"]
+
+# Keep fixture and host-only builds out of the standalone service output.
+[profile.fixtures]
+inherits = "dev"
 
 [dependencies]
 buffa = { version = "0.9.2", features = ["json"] }

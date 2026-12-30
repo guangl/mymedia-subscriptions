@@ -13,6 +13,13 @@ use std::{
     time::Duration,
 };
 
+// A host build denies provider I/O before URL parsing, DNS or transport selection.
+const PROVIDER_ACCESS: Result<()> = if cfg!(feature = "peer-only") {
+    Err("请通过订阅查询服务访问来源")
+} else {
+    Ok(())
+};
+
 static CLIENT: LazyLock<Client> = LazyLock::new(|| builder(12).build().expect("HTTP client"));
 pub fn builder(timeout: u64) -> ClientBuilder {
     Client::builder()
@@ -50,6 +57,7 @@ fn public(addr: IpAddr) -> bool {
     }
 }
 pub fn fetch(address: &str) -> Result<Vec<u8>> {
+    PROVIDER_ACCESS?;
     let err = "仅支持公网 HTTPS";
     let u = Url::parse(address).map_err(|_| err)?;
     let host = u.host_str().ok_or(err)?;
@@ -85,6 +93,7 @@ fn validate_addresses(ips: &[SocketAddr]) -> Result<()> {
     Ok(())
 }
 pub fn send(req: RequestBuilder) -> Result<Response> {
+    PROVIDER_ACCESS?;
     #[cfg(any(test, feature = "fixtures"))]
     if !crate::support::runtime() {
         return crate::support::send(req);

@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 pub fn fixture() -> bool {
     var("MYMEDIA_TEST_GATEWAY") == "1"
 }
-pub fn discover(sources: crate::Sources, kind: &str, q: &str, season: i64) -> Value {
+pub fn discover(kind: &str, q: &str, season: i64) -> Value {
     assert_ne!(
         q, "__fail_test_worker__",
         "simulate a failed blocking provider"
@@ -11,7 +11,7 @@ pub fn discover(sources: crate::Sources, kind: &str, q: &str, season: i64) -> Va
     if kind == "anime" {
         return json!([{"kind":"anime","title":q,"image":"","bgm":456,"total":12,"day":4,"enabled":true}]);
     }
-    json!([{"kind":kind,"title":q,"originalTitle":"Test","image":"","ref":if kind=="series"{"tvmaze:456"}else{"wikidata:Q123"},"season":season,"year":2025,"enabled":true,"day":0,"bgm":0,"total":if kind=="series"{0}else{1},"source":catalog::label(sources, kind)}])
+    json!([{"kind":kind,"title":q,"originalTitle":"Test","image":"","ref":if kind=="series"{"tvmaze:456"}else{"wikidata:Q123"},"season":season,"year":2025,"enabled":true,"day":0,"bgm":0,"total":if kind=="series"{0}else{1},"source":catalog::label(kind)}])
 }
 pub fn persons(kind: &str, q: &str) -> Value {
     if kind == "av" {

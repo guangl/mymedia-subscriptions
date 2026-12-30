@@ -8,6 +8,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[cfg(any(test, feature = "fixtures"))]
+#[path = "../../tests/unit/season_packs/manifest/tests.rs"]
+pub mod tests;
+
 pub const INVALID: &str = "整季种子或分集清单不匹配";
 
 pub fn string(raw: &[u8]) -> Option<&str> {
@@ -155,12 +159,7 @@ pub(crate) fn anime_episode(
             || other_season.is_match(stem)
             || (captures.get(1).is_none() && !suffix.is_empty() && !suffix.starts_with(" ["))
             || prefix.replace(series).is_some_and(|old| old != series)
-            || captures
-                .get(1)
-                .map_or("1", |m| m.as_str())
-                .parse::<i64>()
-                .ok()?
-                != season
+            || captures.get(1).map_or("1", |m| m.as_str()).parse::<i64>() != Ok(season)
             || releases::episode(stem).is_some_and(|id| id != (season, number))
             || !numbers.insert(number)
         {

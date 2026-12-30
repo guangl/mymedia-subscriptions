@@ -15,7 +15,7 @@ def verify(binary):
         state = Path(tmp) / "state.json"
         token = "subscription-fixture-only"
         env = dict(os.environ, MYMEDIA_BIND="127.0.0.1:0", STATE=str(state), TOKEN="short",
-                   MYMEDIA_TEST_GATEWAY="1")
+                   MYMEDIA_TEST_GATEWAY="1", TMDB_API_KEY="")
         assert subprocess.run([binary], env=env, capture_output=True).returncode != 0
         env["TOKEN"] = token
         proc = subprocess.Popen([binary], env=env, stderr=subprocess.PIPE, text=True)
@@ -37,6 +37,10 @@ def verify(binary):
 
             assert call("capabilities", {}) == {"stateful": False, "discovery": True}
             call("capabilities", {}, auth="wrong", status=401)
+            call("query", {}, status=400)
+            assert call("query", {"query": "Labels"}) == [
+                "Wikidata · Torrents.csv", "TVmaze · Torrents.csv"
+            ]
             call("discover", [], status=400)
             for action in ["state", "subscribe", "start", "save", "retry", "deleteTask", "quality"]:
                 call(action, {}, status=400)

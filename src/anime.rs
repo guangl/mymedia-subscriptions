@@ -194,6 +194,7 @@ fn episode_list(sources: crate::Sources, id: i64) -> Result<Value> {
 }
 
 /// One response from the catalogue. Scheduling and renewal are host decisions.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct EpisodeData {
     pub episode_count: i64,
     /// Inclusive absolute range, only for a complete, consecutive regular episode list.

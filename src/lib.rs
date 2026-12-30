@@ -9,6 +9,7 @@ use support::config;
 pub mod anime;
 pub mod archive;
 pub mod catalog;
+pub mod discovery;
 pub mod feeds;
 pub mod file_names;
 pub mod model;
@@ -68,7 +69,6 @@ pub type TitleTranslation = fn(&[&String]) -> Result<Value>;
 #[derive(Clone, Copy, Default)]
 pub struct Sources {
     pub metadata: Option<MetadataLookup>,
-    pub tmdb: bool,
     pub translate: Option<TitleTranslation>,
 }
 impl Sources {

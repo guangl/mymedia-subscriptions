@@ -1,6 +1,6 @@
 use super::{
-    anime_score, height, indexed, label, number, private_index, private_pages, prowlarr, rank,
-    search, sensitive, tokyo,
+    anime_score, height, indexed, number, private_index, private_pages, rank, search, sensitive,
+    tokyo,
 };
 use crate::support::{reply, with_env, with_http};
 use serde_json::{Value, json};
@@ -127,111 +127,50 @@ pub fn applies_group_version_soft_preferences_and_subtitle_weights() {
     }
 }
 
-fn with_index(test: impl FnOnce()) {
-    with_env(
-        &[
-            ("PROWLARR_URL", "https://index.test"),
-            ("PROWLARR_API_KEY", "testkey"),
-        ],
-        test,
-    )
-}
-fn indexers() -> Value {
-    json!([
-        {"id":0,"enable":true,"privacy":"public","protocol":"torrent"},
-        {"id":1,"enable":true,"privacy":"public","protocol":"torrent"},
-        {"id":2,"enable":true,"privacy":"private","protocol":"torrent"},
-        {"id":3,"enable":true,"privacy":"public","protocol":"usenet"},
-        {"id":4,"enable":false,"privacy":"public","protocol":"torrent"}
-    ])
-}
 #[cfg_attr(test, test)]
-pub fn protects_api_keys_and_rejects_untrusted_indexer_settings() {
-    assert_eq!(label(), "Torrents.csv");
-    assert!(prowlarr("Show", "movie").is_err());
+pub fn rejects_sensitive_search_terms_and_malformed_index_responses() {
     assert!(sensitive("line\n"));
-    assert_eq!(indexed("  ", "movie"), Err("无效检索词"));
-    assert_eq!(indexed("token=abc", "movie"), Err("无效检索词"));
-    assert_eq!(
-        indexed("Ocean", "movie"),
-        Err("Torrents.csv 无法连接索引服务")
-    );
+    for query in [
+        "  ",
+        "token=abc",
+        "magnet:?xt=anything",
+        "https://other.test",
+    ] {
+        assert_eq!(indexed(query), Err("无效检索词"));
+    }
+    assert_eq!(indexed("Ocean"), Err("Torrents.csv 无法连接索引服务"));
     with_http(
         |_| reply(json!({})),
-        || assert_eq!(indexed("Ocean", "movie"), Err("无效的索引响应")),
+        || assert_eq!(indexed("Ocean"), Err("无效的索引响应")),
     );
-    with_env(&[("PROWLARR_API_KEY", "testkey")], || {
-        assert!(sensitive("hello testkey"));
-        assert_eq!(label(), "Prowlarr");
-        for addr in [
-            "invalid",
-            "ftp://host",
-            "https://user@host",
-            "https://:pass@host",
-            "https://host?q",
-            "https://host#test",
-        ] {
-            with_env(&[("PROWLARR_URL", addr)], || {
-                assert_eq!(
-                    prowlarr("show", "movie"),
-                    Err("请检查 Prowlarr 地址与 API Key"),
-                    "{addr}"
-                )
-            });
-        }
-    });
-    with_index(|| {
-        assert_eq!(indexed("Ocean", "movie"), Err("Prowlarr 无法连接索引服务"));
-        with_http(
-            |_| reply(json!([])),
-            || {
-                assert_eq!(
-                    prowlarr("Ocean", "movie"),
-                    Err("请在 Prowlarr 启用公开 BT 索引站")
-                )
-            },
-        );
-        with_http(
-            |req| {
-                if req.url().path().ends_with("/indexer") {
-                    reply(indexers())
-                } else {
-                    Err("offline")
-                }
-            },
-            || assert_eq!(prowlarr("Ocean", "movie"), Err("Prowlarr 无法连接索引服务")),
-        );
-    })
 }
 
 #[cfg_attr(test, test)]
-pub fn sends_public_indexer_ids_and_filters_category_and_protocol() {
-    with_index(|| {
-        with_http(
-            |r| {
-                assert_eq!(r.headers()["X-Api-Key"], "testkey");
-                if r.url().path() == "/api/v1/indexer" {
-                    return reply(indexers());
-                }
-                let q = r.url().query().unwrap();
-                assert!(q.contains("indexerIds=1"));
-                assert_eq!(q.matches("indexerIds=").count(), 1);
-                reply(json!([
-                    {"protocol":"usenet","indexerId":1},
-                    {"protocol":"torrent","indexerId":4},
-                    {"protocol":"torrent","indexerId":1,"categories":[{"id":2010},{"id":105000}],"name":"movie"},
-                    {"protocol":"torrent","indexerId":1,"categories":[{"id":5010}],"name":"series"}
-                ]))
-            },
-            || {
-                for kind in ["movie", "series"] {
-                    let result = indexed("Ocean", kind).unwrap();
-                    assert_eq!(result.len(), 1);
-                    assert_eq!(result[0]["name"], kind);
-                }
-            },
-        )
-    });
+pub fn movies_and_series_use_the_same_public_torrents_index() {
+    with_http(
+        |request| {
+            assert_eq!(
+                request.url().as_str(),
+                "https://torrents-csv.com/service/search?q=Ocean&size=100"
+            );
+            assert!(!request.headers().contains_key("authorization"));
+            assert!(!request.headers().contains_key("x-api-key"));
+            reply(json!({"torrents":[
+                {"name":"Ocean 2024","infohash":"a".repeat(40)},
+                {"name":"Ocean S01E02","infohash":"b".repeat(40)}
+            ]}))
+        },
+        || {
+            for (mut show, hash) in [
+                (movie(), "a"),
+                (json!({"title":"Ocean","kind":"series","season":1}), "b"),
+            ] {
+                let result = search(crate::Sources::default(), "", &mut show).unwrap();
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0]["url"], magnet(hash));
+            }
+        },
+    );
 }
 
 #[cfg_attr(test, test)]
@@ -247,9 +186,9 @@ pub fn retains_only_safe_unique_public_magnets_and_matching_provider_ids() {
                 {"name":"Ocean 2024 token=123"},
                 {"name":title},
                 {"name":title,"infohash":"a".repeat(40),"tmdbId":8},
-                {"name":title,"hash":"b".repeat(40),"tmdbId":42,"tvMazeId":2,"size":123,"seeders":4,"privacy":"public","protocol":"torrent"},
-                {"name":title,"infoHash":"b".repeat(40)},
-                {"title":title,"magnetUrl":magnet("c"),"size_bytes":7}
+                {"name":title,"infohash":"b".repeat(40),"tmdbId":42,"tvMazeId":2,"size_bytes":123,"seeders":4,"privacy":"public","protocol":"torrent"},
+                {"name":title,"infohash":"b".repeat(40)},
+                {"name":title,"infohash":"c".repeat(40),"size_bytes":7}
             ]}))
         },
         || {

@@ -300,12 +300,11 @@ pub fn releases(params: Option<&Value>, show: &Value) -> (Vec<Value>, Vec<String
             list.retain(|r| r["bgm"] == bgm)
         }
         let automatic = show["automatic"] == true && num(&f["offset"]) == 0;
-        if automatic
-            && i == 0
-            && url == model::feed(bgm)
-            && let Ok(extra) = mikan(show)
-        {
-            list.extend(extra)
+        if automatic && i == 0 && url == model::feed(bgm) {
+            match mikan(show) {
+                Ok(extra) => list.extend(extra),
+                Err(e) => errors.push(format!("蜜柑 · {e}")),
+            }
         }
         if automatic {
             if bgm > 0

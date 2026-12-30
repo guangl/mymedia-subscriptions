@@ -1,6 +1,6 @@
 use super::{
     anime, decimal_series, discover, english, episode_names, film, label, maze_by_imdb, season,
-    seasons, series_aliases, terms, unique_id, videos, wiki,
+    seasons, series_aliases, terms, unique_id, videos, wiki, wikidata_api,
 };
 use crate::support::{reply, with_env, with_http};
 use axum::http::Response;
@@ -49,17 +49,15 @@ pub fn search_terms_preserve_cjk_numbers_and_reject_ambiguous_decimal_prefixes()
         assert_eq!(decimal_series(q), None);
     }
 }
-pub fn provider_labels_follow_metadata_configuration(sources: fn() -> crate::Sources) {
-    assert_eq!(label(sources(), "movie"), "Wikidata");
-    assert_eq!(label(sources(), "series"), "TVmaze");
+pub fn provider_labels_follow_discovery_configuration() {
+    assert_eq!(label("movie"), "Wikidata");
+    assert_eq!(label("series"), "TVmaze");
     with_env(&[("TMDB_API_KEY", "key")], || {
-        assert_eq!(label(sources(), "series"), "TMDB")
+        assert_eq!(label("series"), "TMDB");
+        assert_eq!(label("movie"), "TMDB");
     });
-    with_env(REMOTE, || {
-        assert_eq!(label(sources(), "movie"), "Wikidata");
-        with_env(&[("MYMEDIA_METADATA_TMDB", "1")], || {
-            assert_eq!(label(sources(), "movie"), "TMDB")
-        });
+    with_env(&[("MYMEDIA_METADATA_TMDB", "1")], || {
+        assert_eq!(label("movie"), "Wikidata");
     });
 }
 
@@ -75,6 +73,17 @@ fn movie() -> Value {
 }
 #[cfg_attr(test, test)]
 pub fn wikidata_validates_classes_original_titles_year_and_english_match() {
+    assert_eq!(wikidata_api(), "https://www.wikidata.org/w/api.php");
+    with_env(&[("MYMEDIA_TEST_WIKI_PORT", "17890")], || {
+        assert_eq!(
+            wikidata_api(),
+            if cfg!(debug_assertions) {
+                "http://127.0.0.1:17890/wikidata/w/api.php"
+            } else {
+                "https://www.wikidata.org/w/api.php"
+            }
+        );
+    });
     let mut m = movie();
     let show = film(&m).unwrap();
     assert_eq!(

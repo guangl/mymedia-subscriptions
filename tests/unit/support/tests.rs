@@ -26,6 +26,16 @@ pub fn with_env<T>(vars: &[(&str, &str)], body: impl FnOnce() -> T) -> T {
     let _reset = Restore(&VARS, Some(VARS.replace(scope)));
     body()
 }
+pub fn index_url(default: &str) -> String {
+    if runtime() {
+        let port: u16 = env::var("MYMEDIA_TEST_INDEX_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        return format!("http://127.0.0.1:{port}/service/search");
+    }
+    default.into()
+}
 pub fn runtime() -> bool {
     env::var_os("MYMEDIA_TEST_RUNTIME").is_some()
 }

@@ -36,8 +36,8 @@ pub fn terms(t: &str) -> String {
     }
     result
 }
-pub fn source(sources: crate::Sources, kind: &str) -> &'static str {
-    if !var("TMDB_API_KEY").is_empty() || sources.tmdb {
+pub fn source(kind: &str) -> &'static str {
+    if !var("TMDB_API_KEY").is_empty() {
         "tmdb"
     } else if kind == "movie" {
         "wikidata"
@@ -45,8 +45,8 @@ pub fn source(sources: crate::Sources, kind: &str) -> &'static str {
         "tvmaze"
     }
 }
-pub fn label(sources: crate::Sources, kind: &str) -> &'static str {
-    match source(sources, kind) {
+pub fn label(kind: &str) -> &'static str {
+    match source(kind) {
         "tmdb" => "TMDB",
         "tvmaze" => "TVmaze",
         _ => "Wikidata",
@@ -114,7 +114,16 @@ const FILMS: &[&str] = &[
     "Q917641",
 ];
 const SERIES: &[&str] = &["Q5398426", "Q1259759", "Q581714", "Q526877", "Q63952888"];
-const WIKI: &str = "https://www.wikidata.org/w/api.php";
+fn wikidata_api() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(port) = crate::config("MYMEDIA_TEST_WIKI_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+    {
+        return format!("http://127.0.0.1:{port}/wikidata/w/api.php");
+    }
+    "https://www.wikidata.org/w/api.php".into()
+}
 pub fn wiki(sources: crate::Sources, query: &str, op: Value) -> Result<Vec<Value>> {
     let aliases = op["op"] == "wiki_series";
     let classes = if aliases { SERIES } else { FILMS }
@@ -137,7 +146,7 @@ pub fn wiki(sources: crate::Sources, query: &str, op: Value) -> Result<Vec<Value
     };
     let data = sources.lookup(
         op,
-        client().get(WIKI).query(&[
+        client().get(wikidata_api()).query(&[
             ("format", "json"),
             ("action", "query"),
             ("list", "search"),
@@ -170,7 +179,7 @@ fn entities(sources: crate::Sources, ids: &[&str]) -> Result<Value> {
 fn entities_with_aliases(sources: crate::Sources, ids: &[&str], aliases: bool) -> Result<Value> {
     sources.lookup(
         json!({"op":"wiki_entities","ids":ids,"aliases":aliases}),
-        client().get(WIKI).query(&[
+        client().get(wikidata_api()).query(&[
             ("format", "json"),
             ("action", "wbgetentities"),
             ("ids", &ids.join("|")),
@@ -352,7 +361,7 @@ fn series_aliases(sources: crate::Sources, query: &str, season: i64) -> Result<V
 }
 
 fn videos(sources: crate::Sources, kind: &str, q: &str, season: i64) -> Result<Vec<Value>> {
-    let provider = source(sources, kind);
+    let provider = source(kind);
     let mut list = vec![];
     if let Some(remote) = sources.metadata {
         let d = remote(
@@ -667,7 +676,7 @@ pub fn discover_with_calendar(
     }
     #[cfg(any(test, feature = "fixtures"))]
     if crate::tests::fixture() {
-        return Ok(crate::tests::discover(sources, kind, q, season));
+        return Ok(crate::tests::discover(kind, q, season));
     }
     let mut names = vec![q.to_string()];
     let stripped = terms(q);
@@ -696,7 +705,7 @@ pub fn discover_with_calendar(
         }
     }
     if kind == "series"
-        && source(sources, kind) == "tvmaze"
+        && source(kind) == "tvmaze"
         && let Some(title) = decimal_series(q)
     {
         let mut candidates = videos(sources, kind, &title, season)?;

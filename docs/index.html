@@ -38,7 +38,7 @@
 </section>
 <section id="discovery">
   <h2>无状态查询</h2>
-  <p>片屿在进程内调用查询库。需要单独调试时，在相邻目录准备整理核心库，设置至少 16 位的 TOKEN，执行 <code>cargo run --locked --bin mymedia-discovery</code>。无需挂载状态文件或媒体库。</p>
+  <p>片屿通过 <code>MYMEDIA_DISCOVERY_URL</code> 和 <code>MYMEDIA_DISCOVERY_TOKEN</code> 调用独立查询服务。单独调试时，设置至少 16 位的 TOKEN，执行 <code>cargo run --locked --bin mymedia-discovery</code>。无需挂载状态文件或媒体库。</p>
   <div class="snippet"><div class="bar">cURL<button class="copy" type="button">复制</button></div><pre tabindex="0"><code>curl --fail-with-body -sS http://127.0.0.1:8879/mymedia.subscriptions.v1.SubscriptionsService/Execute \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Connect-Protocol-Version: 1' \

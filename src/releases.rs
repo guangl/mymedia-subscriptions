@@ -5,7 +5,6 @@ use crate::{
     network::{client, read, text},
     num, rows, s,
     torrent::{digest, magnet},
-    var,
 };
 use regex::Regex;
 use reqwest::Url;
@@ -19,13 +18,8 @@ use unicode_normalization::UnicodeNormalization;
 #[path = "../tests/unit/releases/tests.rs"]
 pub mod tests;
 
-pub fn label() -> &'static str {
-    if var("PROWLARR_URL").is_empty() && var("PROWLARR_API_KEY").is_empty() {
-        "Torrents.csv"
-    } else {
-        "Prowlarr"
-    }
-}
+pub const INDEX: &str = "Torrents.csv";
+
 pub fn height(title: &str) -> i64 {
     let t = title.to_lowercase();
     [2160, 1080, 720, 480]
@@ -263,80 +257,22 @@ pub fn anime_score(show: &Value, r: &Value) -> Result<i64> {
     Ok(score)
 }
 
-fn prowlarr(q: &str, kind: &str) -> Result<Vec<Value>> {
-    let base = var("PROWLARR_URL");
-    let token = var("PROWLARR_API_KEY");
-    if !matches(r"^[a-zA-Z0-9._~=-]{1,512}$", &token)
-        || !reqwest::Url::parse(&base).is_ok_and(|u| {
-            matches!(u.scheme(), "http" | "https")
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.query().is_none()
-                && u.fragment().is_none()
-        })
-    {
-        return Err("请检查 Prowlarr 地址与 API Key");
-    }
-    let api = |path| {
-        client()
-            .get(format!("{}/api/v1/{path}", base.trim_end_matches('/')))
-            .header("X-Api-Key", &token)
-    };
-    let data = read(api("indexer")).map_err(|_| "Prowlarr 无法连接索引服务")?;
-    let ids: BTreeSet<_> = rows(&data)
-        .iter()
-        .filter(|x| x["enable"] == true && x["privacy"] == "public" && x["protocol"] == "torrent")
-        .filter_map(|x| x["id"].as_u64().filter(|i| *i > 0))
-        .collect();
-    if ids.is_empty() {
-        return Err("请在 Prowlarr 启用公开 BT 索引站");
-    }
-    let category = if kind == "movie" { "2000" } else { "5000" };
-    let mut req = api("search").query(&[
-        ("query", q),
-        ("categories", category),
-        ("type", "search"),
-        ("limit", "100"),
-    ]);
-    for id in &ids {
-        req = req.query(&[("indexerIds", id)])
-    }
-    let data = read(req).map_err(|_| "Prowlarr 无法连接索引服务")?;
-    Ok(rows(&data)
-        .iter()
-        .filter(|x| {
-            x["protocol"] == "torrent"
-                && x["indexerId"].as_u64().is_some_and(|id| ids.contains(&id))
-                && rows(&x["categories"]).iter().all(|c| {
-                    num(&c["id"]) >= 100000
-                        || (num(&c["id"]) / 1000) * 1000 == category.parse::<i64>().unwrap()
-                })
-        })
-        .cloned()
-        .collect())
-}
 fn sensitive(title: &str) -> bool {
-    let token = var("PROWLARR_API_KEY");
-    !token.is_empty() && title.contains(&token)
-        || title.chars().any(char::is_control)
+    title.chars().any(char::is_control)
         || matches(
             r"(?i)https?://|magnet:|(?:passkey|api[_-]?key|access[_-]?token|token|authkey)\s*[=:]",
             title,
         )
 }
-fn indexed(query: &str, kind: &str) -> Result<Vec<Value>> {
+fn indexed(query: &str) -> Result<Vec<Value>> {
     if sensitive(query) || query.trim().is_empty() {
         return Err("无效检索词");
     }
-    if kind != "av" && label() == "Prowlarr" {
-        return prowlarr(&terms(query), kind);
-    }
-    let d = read(
-        client()
-            .get("https://torrents-csv.com/service/search")
-            .query(&[("q", query), ("size", "100")]),
-    )
-    .map_err(|_| "Torrents.csv 无法连接索引服务")?;
+    let url = "https://torrents-csv.com/service/search";
+    #[cfg(any(test, feature = "fixtures"))]
+    let url = crate::support::index_url(url);
+    let d = read(client().get(url).query(&[("q", query), ("size", "100")]))
+        .map_err(|_| "Torrents.csv 无法连接索引服务")?;
     d["torrents"].as_array().cloned().ok_or("无效的索引响应")
 }
 fn private_pages(code: &str) -> Vec<Value> {
@@ -434,13 +370,13 @@ fn private_index(show: &Value, mode: &str) -> Result<Vec<Value>> {
     let title = s(&show["title"]);
 
     if mode == "torrents-csv" {
-        return indexed(title, "av");
+        return indexed(title);
     }
     let mut result = vec![];
     let mut success = false;
     for index in 0..4 {
         let list=match index{
-            0=>indexed(title,"av"),
+            0=>indexed(title),
             1=>read(client().get("https://apibay.org/q.php").query(&[("q",title),("cat","500")])).map(|d|
                 rows(&d).iter().filter(|v|!matches!(s(&v["status"]),"banned"|"deleted")&&s(&v["category"]).starts_with('5')).map(|v|json!({"name":v["name"],"infohash":v["info_hash"],"seeders":s(&v["seeders"]).parse::<u32>().ok()})).collect()),
             2=>read(client().get("https://api.knaben.org/v2/search").query(&[("q",title),("o","seeders"),("s","100"),("xxx","")])).map(|d|
@@ -514,7 +450,7 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
             if query.is_empty() || !seen.insert(query.to_lowercase()) {
                 continue;
             }
-            let list = indexed(query, &kind)?;
+            let list = indexed(query)?;
             source.extend(
                 list.into_iter()
                     .filter(|x| number(show, catalog_title(x)).is_some()),
@@ -533,11 +469,7 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
         {
             continue;
         }
-        let Some(hash) = ["infohash", "infoHash", "hash"]
-            .iter()
-            .find_map(|k| digest(s(&item[*k])))
-            .or_else(|| magnet(s(&item["magnetUrl"])))
-        else {
+        let Some(hash) = digest(s(&item["infohash"])).or_else(|| digest(s(&item["hash"]))) else {
             continue;
         };
         if !seen.insert(hash.clone()) {

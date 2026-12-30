@@ -154,7 +154,7 @@ pub fn search(sources: crate::Sources, kind: &str, q: &str) -> Result<Value> {
         }
         return Ok(json!(list));
     }
-    match catalog::source(sources, kind) {
+    match catalog::source(kind) {
         "wikidata" => {
             for e in catalog::wiki(sources, q, json!({"op":"wiki_people","query":q}))? {
                 if catalog::claims(&e, "P31").any(|x| x["id"] == "Q5") {
