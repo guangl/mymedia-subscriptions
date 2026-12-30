@@ -110,7 +110,7 @@ pub fn bytes(req: RequestBuilder) -> Result<Vec<u8>> {
     }
     bounded(&mut response)
 }
-fn bounded(response: &mut dyn Read) -> Result<Vec<u8>> {
+pub(crate) fn bounded(response: &mut dyn Read) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     response
         .take(8388609)

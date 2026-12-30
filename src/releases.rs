@@ -2,7 +2,7 @@ use crate::{
     Result,
     catalog::{english, terms},
     model::{code, matches, pattern},
-    network::{client, read, text},
+    network::{bounded, client, read, send, text},
     num, rows, s,
     torrent::{digest, magnet},
 };
@@ -264,6 +264,19 @@ fn sensitive(title: &str) -> bool {
             title,
         )
 }
+// Only these fixed diagnostics may cross the discovery RPC boundary.
+pub const INDEX_ERRORS: &[&str] = &[
+    "无效检索词",
+    "Torrents.csv 无法连接索引服务",
+    "Torrents.csv 响应格式无效",
+    "Torrents.csv HTTP 400",
+    "Torrents.csv HTTP 429",
+    "Torrents.csv HTTP 500",
+    "Torrents.csv HTTP 502",
+    "Torrents.csv HTTP 503",
+    "Torrents.csv HTTP 504",
+    "Torrents.csv HTTP 请求失败",
+];
 fn indexed(query: &str) -> Result<Vec<Value>> {
     if sensitive(query) || query.trim().is_empty() {
         return Err("无效检索词");
@@ -271,9 +284,20 @@ fn indexed(query: &str) -> Result<Vec<Value>> {
     let url = "https://torrents-csv.com/service/search";
     #[cfg(any(test, feature = "fixtures"))]
     let url = crate::support::index_url(url);
-    let d = read(client().get(url).query(&[("q", query), ("size", "100")]))
+    let mut response = send(client().get(url).query(&[("q", query), ("size", "100")]))
         .map_err(|_| "Torrents.csv 无法连接索引服务")?;
-    d["torrents"].as_array().cloned().ok_or("无效的索引响应")
+    if !response.status().is_success() {
+        let message = format!("Torrents.csv HTTP {}", response.status().as_u16());
+        return Err(INDEX_ERRORS
+            .iter()
+            .copied()
+            .find(|&m| m == message)
+            .unwrap_or("Torrents.csv HTTP 请求失败"));
+    }
+    let invalid = "Torrents.csv 响应格式无效";
+    let d: Value = serde_json::from_slice(&bounded(&mut response).map_err(|_| invalid)?)
+        .map_err(|_| invalid)?;
+    d["torrents"].as_array().cloned().ok_or(invalid)
 }
 fn private_pages(code: &str) -> Vec<Value> {
     let mut urls = vec![];
@@ -437,6 +461,7 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
         }
     } else {
         let mut seen = BTreeSet::new();
+        let mut failure = None;
         for field in ["originalTitle", "title", "_english"] {
             if field == "_english" {
                 if !source.is_empty() {
@@ -446,15 +471,31 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
                     show["_english"] = json!(alias)
                 }
             }
-            let query = s(&show[field]);
-            if query.is_empty() || !seen.insert(query.to_lowercase()) {
+            let raw = s(&show[field]);
+            if raw.is_empty() {
                 continue;
             }
-            let list = indexed(query)?;
-            source.extend(
-                list.into_iter()
-                    .filter(|x| number(show, catalog_title(x)).is_some()),
-            );
+            // Check before splitting punctuation so secrets never turn into valid terms.
+            let query = terms(raw);
+            if sensitive(raw) || query.is_empty() {
+                failure = Some("无效检索词");
+                continue;
+            }
+            if !seen.insert(query.to_lowercase()) {
+                continue;
+            }
+            match indexed(&query) {
+                Ok(list) => source.extend(
+                    list.into_iter()
+                        .filter(|x| number(show, catalog_title(x)).is_some()),
+                ),
+                Err(reason) => failure = Some(reason),
+            }
+        }
+        if source.is_empty()
+            && let Some(error) = failure
+        {
+            return Err(error);
         }
     }
     let mut out = vec![];

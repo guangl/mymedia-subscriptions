@@ -213,11 +213,23 @@ pub fn personal(params: &Value) -> Result<Vec<Value>> {
     parse(&fetch(u.as_str())?).map_err(|_| "个人 RSS 内容无效")
 }
 pub fn mikan(show: &Value) -> Result<Vec<Value>> {
+    let title = s(&show["title"]);
+    let first = mikan_search(show, title);
+    let alias = s(&show["originalTitle"]);
+    if alias.is_empty() || alias == title || first.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+        return first;
+    }
+    match mikan_search(show, alias) {
+        Ok(items) if items.is_empty() => first,
+        result => result,
+    }
+}
+fn mikan_search(show: &Value, title: &str) -> Result<Vec<Value>> {
     let base = "https://mikanani.me";
     let page = text(
         client()
             .get(format!("{base}/Home/Search"))
-            .query(&[("searchstr", s(&show["title"]))]),
+            .query(&[("searchstr", title)]),
     )?;
     for c in Regex::new(r#"/Home/Bangumi/(\d+)"#)
         .unwrap()

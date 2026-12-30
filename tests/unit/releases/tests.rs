@@ -3,6 +3,7 @@ use super::{
     tokyo,
 };
 use crate::support::{reply, with_env, with_http};
+use axum::http::Response;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -129,6 +130,47 @@ pub fn applies_group_version_soft_preferences_and_subtitle_weights() {
 
 #[cfg_attr(test, test)]
 pub fn rejects_sensitive_search_terms_and_malformed_index_responses() {
+    for (status, message) in [
+        (500, "Torrents.csv HTTP 500"),
+        (418, "Torrents.csv HTTP 请求失败"),
+    ] {
+        with_http(
+            move |_| Ok(Response::builder().status(status).body("").unwrap().into()),
+            || assert_eq!(indexed("Ocean"), Err(message)),
+        );
+    }
+    with_http(
+        |req| {
+            let query = req.url().query_pairs().next().unwrap().1;
+            match query.as_ref() {
+                "Re Monster" => Ok(Response::builder().status(500).body("").unwrap().into()),
+                "怪物转生" => reply(
+                    json!({"torrents":[{"name":"Re.Monster S01E01","infohash":"a".repeat(40)}]}),
+                ),
+                other => panic!("{other}"),
+            }
+        },
+        || {
+            let mut show = json!({"kind":"series","title":"怪物转生","season":1,"originalTitle":"Ｒｅ：Monster!"});
+            assert_eq!(
+                search(crate::Sources::default(), "", &mut show)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            show["title"] = json!("Re:Monster");
+            assert_eq!(
+                search(crate::Sources::default(), "", &mut show),
+                Err("Torrents.csv HTTP 500")
+            );
+            show["originalTitle"] = json!("token=secret");
+            show["title"] = json!("!?!");
+            assert_eq!(
+                search(crate::Sources::default(), "", &mut show),
+                Err("无效检索词")
+            );
+        },
+    );
     assert!(sensitive("line\n"));
     for query in [
         "  ",
@@ -141,7 +183,7 @@ pub fn rejects_sensitive_search_terms_and_malformed_index_responses() {
     assert_eq!(indexed("Ocean"), Err("Torrents.csv 无法连接索引服务"));
     with_http(
         |_| reply(json!({})),
-        || assert_eq!(indexed("Ocean"), Err("无效的索引响应")),
+        || assert_eq!(indexed("Ocean"), Err("Torrents.csv 响应格式无效")),
     );
 }
 
