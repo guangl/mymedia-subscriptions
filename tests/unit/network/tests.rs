@@ -1,6 +1,7 @@
-use super::{client, fetch, public, text, tmdb, validate_addresses};
+use super::{ManifestCache, client, fetch, public, public_feed, text, tmdb, validate_addresses};
 use crate::support::{with_env, with_http};
 use axum::http::Response;
+use std::sync::Arc;
 
 #[cfg_attr(test, test)]
 pub fn rejects_private_reserved_and_mixed_dns_answers() {
@@ -101,4 +102,33 @@ pub fn surfaces_client_configuration_and_transport_errors() {
         super::bounded(&mut std::fs::File::open(temp.path()).unwrap()),
         Err("来源响应不完整")
     );
+}
+
+#[cfg_attr(test, test)]
+pub fn public_reads_retry_transient_failures_once_and_stop_at_redirects() {
+    for (status, expected) in [
+        (503, Ok(vec![1])),
+        (302, Err("来源 HTTP 302，拒绝重定向")),
+        (429, Err("来源 HTTP 429，已限流")),
+    ] {
+        let mut count = 0;
+        with_http(
+            move |_| {
+                count += 1;
+                assert!(count <= 2);
+                Ok(Response::builder()
+                    .status(if count == 1 { status } else { 200 })
+                    .body(vec![1_u8])
+                    .unwrap()
+                    .into())
+            },
+            || assert_eq!(public_feed("https://example.org/test"), expected),
+        );
+    }
+    let cache = ManifestCache::default();
+    assert!(cache.read("a", || Err("来源请求超时")).is_err());
+    let data = cache.read("a", || Ok(Arc::from([1]))).unwrap();
+    assert!(Arc::ptr_eq(&data, &cache.read("a", || panic!()).unwrap()));
+    assert!(cache.read("b", || Err("来源 HTTP 404")).is_err());
+    assert_eq!(cache.read("b", || panic!()), Err("来源 HTTP 404"));
 }

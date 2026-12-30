@@ -7,10 +7,11 @@ use reqwest::{
 };
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    sync::LazyLock,
-    time::Duration,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 // A host build denies provider I/O before URL parsing, DNS or transport selection.
@@ -57,6 +58,10 @@ fn public(addr: IpAddr) -> bool {
     }
 }
 pub fn fetch(address: &str) -> Result<Vec<u8>> {
+    pinned_get(address, bytes)
+}
+
+fn pinned_get(address: &str, get: fn(RequestBuilder) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
     PROVIDER_ACCESS?;
     let err = "仅支持公网 HTTPS";
     let u = Url::parse(address).map_err(|_| err)?;
@@ -70,7 +75,7 @@ pub fn fetch(address: &str) -> Result<Vec<u8>> {
     }
     #[cfg(any(test, feature = "fixtures"))]
     if crate::support::mocking() {
-        return bytes(client().get(u));
+        return get(client().get(u));
     }
     let ips: Vec<_> = (host, 443)
         .to_socket_addrs()
@@ -78,7 +83,7 @@ pub fn fetch(address: &str) -> Result<Vec<u8>> {
         .collect();
     validate_addresses(&ips)?;
     let http = pinned(builder(12), host, &ips)?;
-    bytes(http.get(u))
+    get(http.get(u))
 }
 fn pinned(builder: ClientBuilder, host: &str, ips: &[SocketAddr]) -> Result<Client> {
     builder
@@ -92,13 +97,143 @@ fn validate_addresses(ips: &[SocketAddr]) -> Result<()> {
     }
     Ok(())
 }
+// Only public, idempotent reads opt in. Never replay downloader mutations,
+// credentialed requests or a rate-limited response.
+pub(crate) fn retry_read<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    match read() {
+        Err(
+            "无法解析来源"
+            | "来源连接失败"
+            | "来源请求超时"
+            | "来源响应不完整"
+            | "来源暂时不可用"
+            | "来源 HTTP 502"
+            | "来源 HTTP 503"
+            | "来源 HTTP 504"
+            | "Torrents.csv 无法连接索引服务"
+            | "Torrents.csv 请求超时"
+            | "Torrents.csv HTTP 502"
+            | "Torrents.csv HTTP 503"
+            | "Torrents.csv HTTP 504",
+        ) => {
+            std::thread::sleep(Duration::from_millis(200));
+            read()
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn public_bytes(req: RequestBuilder) -> Result<Vec<u8>> {
+    let mut response = public_response(req)?;
+    match response.status().as_u16() {
+        200..=299 => bounded(&mut response),
+        302 => Err("来源 HTTP 302，拒绝重定向"),
+        300..=399 => Err("来源重定向，未跟随"),
+        403 => Err("来源 HTTP 403"),
+        404 => Err("来源 HTTP 404"),
+        429 => Err("来源 HTTP 429，已限流"),
+        502 => Err("来源 HTTP 502"),
+        503 => Err("来源 HTTP 503"),
+        504 => Err("来源 HTTP 504"),
+        _ => Err("来源请求失败"),
+    }
+}
+
+pub(crate) fn public_feed(address: &str) -> Result<Vec<u8>> {
+    retry_read(|| pinned_get(address, public_bytes))
+}
+
+// Share only allowlisted public torrent metadata. One lock per URL keeps
+// unrelated lookups independent. Every caller must still verify the manifest.
+type Manifest = Result<Arc<[u8]>>;
+type Slot = Arc<Mutex<Option<(Instant, Manifest)>>>;
+#[derive(Default)]
+struct ManifestCache(Mutex<HashMap<String, Slot>>);
+impl ManifestCache {
+    fn read(&self, url: &str, load: impl FnOnce() -> Manifest) -> Manifest {
+        let slot = {
+            let mut entries = self.0.lock().unwrap();
+            if entries.len() >= 16 && !entries.contains_key(url) {
+                entries.retain(|_, v| {
+                    Arc::strong_count(v) > 1
+                        || v.lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|(until, _)| *until > Instant::now())
+                });
+                if entries.len() >= 16 {
+                    if let Some(key) = entries
+                        .iter()
+                        .find(|(_, v)| Arc::strong_count(v) == 1)
+                        .map(|(k, _)| k.clone())
+                    {
+                        entries.remove(&key);
+                    } else {
+                        drop(entries);
+                        return load();
+                    }
+                }
+            }
+            entries.entry(url.to_owned()).or_default().clone()
+        };
+        let mut cached = slot.lock().unwrap();
+        if let Some((until, data)) = cached.as_ref()
+            && *until > Instant::now()
+        {
+            return data.clone();
+        }
+        let data = load();
+        let ttl = match &data {
+            Ok(_) => 600,
+            Err(
+                "来源 HTTP 302，拒绝重定向"
+                | "来源重定向，未跟随"
+                | "来源 HTTP 404"
+                | "来源 HTTP 429，已限流",
+            ) => 60,
+            Err(_) => 0,
+        };
+        *cached = (ttl > 0).then(|| (Instant::now() + Duration::from_secs(ttl), data.clone()));
+        data
+    }
+}
+pub(crate) fn manifest(url: &str) -> Manifest {
+    static CACHE: LazyLock<ManifestCache> = LazyLock::new(ManifestCache::default);
+    let load = || {
+        let bytes = public_feed(url)?;
+        if !bytes.starts_with(b"d") || !bytes.ends_with(b"e") {
+            return Err("合集清单格式无效");
+        }
+        Ok(Arc::from(bytes))
+    };
+    #[cfg(any(test, feature = "fixtures"))]
+    if crate::support::mocking() {
+        return load();
+    }
+    CACHE.read(url, load)
+}
+
 pub fn send(req: RequestBuilder) -> Result<Response> {
+    public_response(req).map_err(|e| match e {
+        "来源请求超时" | "来源连接失败" => "来源暂时不可用",
+        other => other,
+    })
+}
+pub(crate) fn public_response(req: RequestBuilder) -> Result<Response> {
     PROVIDER_ACCESS?;
     #[cfg(any(test, feature = "fixtures"))]
     if !crate::support::runtime() {
         return crate::support::send(req);
     }
-    req.send().map_err(|_| "来源暂时不可用")
+    req.send().map_err(|e| {
+        if e.is_timeout() {
+            "来源请求超时"
+        } else if e.is_connect() {
+            "来源连接失败"
+        } else {
+            "来源暂时不可用"
+        }
+    })
 }
 pub fn bytes(req: RequestBuilder) -> Result<Vec<u8>> {
     let mut response = send(req)?;

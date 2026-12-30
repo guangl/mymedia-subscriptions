@@ -2,16 +2,16 @@ use crate::{
     Result,
     catalog::{english, terms},
     model::{code, matches, pattern},
-    network::{bounded, client, read, send, text},
+    network::{bounded, client, read, text},
     num, rows, s,
     torrent::{digest, magnet},
 };
-use regex::Regex;
+use regex::{Captures, Regex};
 use reqwest::Url;
 use roxmltree::Document;
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet, sync::LazyLock};
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(any(test, feature = "fixtures"))]
@@ -35,7 +35,36 @@ pub fn rank(title: &str) -> i64 {
         ))
         + i64::from(matches("(?i)hevc|[hx].?265|av1", title))
 }
+// A dash after an explicit season separates the episode, not a batch.
+// Keep the suffix for number() to reject multiple episodes and ranges.
+fn canonical_episode(title: &str) -> Cow<'_, str> {
+    static SINGLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)(?:第([一二三四五六七八九十]|[0-9]{1,3})季|\bs(?:eason)?[ ._]*([0-9]{1,3}))(?:\s*[-–—]\s*第?|\s*第)([0-9]{1,3})(?:集|话|話|v[0-9]+)?(?:\b|$)"
+    ).unwrap()
+    });
+    SINGLE.replace_all(title, |c: &Captures<'_>| {
+        let raw = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
+        let season = season_number(raw);
+        if matches!(&c[3], "480" | "720") {
+            return c[0].to_owned();
+        }
+        format!(" S{season:02}E{}", &c[3])
+    })
+}
+
+fn season_number(value: &str) -> i64 {
+    value.parse::<i64>().unwrap_or_else(|_| {
+        "零一二三四五六七八九十"
+            .chars()
+            .position(|x| value.contains(x))
+            .unwrap_or(0) as i64
+    })
+}
+
 pub fn episode(t: &str) -> Option<(i64, i64)> {
+    let normalized = canonical_episode(t);
+    let t = normalized.as_ref();
     let c=Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*|第)?([0-9]{1,3})(?:[ ._-]*e(?:p(?:isode)?)?[ ._]*|x|季[ ._·-]*第?)([0-9]{1,4})(?:集|话|話|v[0-9]+)?(?:$|[^a-z0-9])").unwrap().captures(t)?;
     Some((c[1].parse().ok()?, c[2].parse().ok()?))
 }
@@ -86,7 +115,8 @@ pub fn number(v: &Value, raw: &str) -> Option<i64> {
         tagged = true;
     }
     let title = reference.replace_all(&title, " ");
-    let ep=Regex::new(r"(?i)(?:s(?:eason)?[ ._-]*\d{1,3}[ ._-]*e(?:p(?:isode)?)?[ ._]*\d{1,4}|\d{1,3}x\d{1,4}|第\d+季[ ._·-]*第?\d+[集话話])").unwrap();
+    let title = canonical_episode(&title);
+    let ep=Regex::new(r"(?i)(?:s(?:eason)?[ ._-]*\d{1,3}[ ._-]*e(?:p(?:isode)?)?[ ._]*\d{1,4}|\b\d{1,3}x\d{1,4}\b|第\d+季[ ._·-]*第?\d+[集话話])").unwrap();
     let (prefix, n) = if v["kind"] == "series" {
         let token = ep.find(&title)?;
         let (season, n) = episode(&title)?;
@@ -276,6 +306,27 @@ pub const INDEX_ERRORS: &[&str] = &[
     "Torrents.csv HTTP 503",
     "Torrents.csv HTTP 504",
     "Torrents.csv HTTP 请求失败",
+    "Torrents.csv 请求超时",
+    "来源请求超时",
+    "来源连接失败",
+    "来源暂时不可用",
+    "无法解析来源",
+    "来源响应不完整",
+    "来源 HTTP 302，拒绝重定向",
+    "来源重定向，未跟随",
+    "来源 HTTP 403",
+    "来源 HTTP 404",
+    "来源 HTTP 429，已限流",
+    "来源 HTTP 502",
+    "来源 HTTP 503",
+    "来源 HTTP 504",
+    "来源请求失败",
+    "合集清单格式无效",
+    "合集清单暂时不可用",
+    "合集清单 HTTP 302，拒绝重定向",
+    "合集清单 HTTP 404",
+    "合集清单请求超时",
+    "合集清单连接失败",
 ];
 fn indexed(query: &str) -> Result<Vec<Value>> {
     if sensitive(query) || query.trim().is_empty() {
@@ -284,20 +335,32 @@ fn indexed(query: &str) -> Result<Vec<Value>> {
     let url = "https://torrents-csv.com/service/search";
     #[cfg(any(test, feature = "fixtures"))]
     let url = crate::support::index_url(url);
-    let mut response = send(client().get(url).query(&[("q", query), ("size", "100")]))
-        .map_err(|_| "Torrents.csv 无法连接索引服务")?;
-    if !response.status().is_success() {
-        let message = format!("Torrents.csv HTTP {}", response.status().as_u16());
-        return Err(INDEX_ERRORS
-            .iter()
-            .copied()
-            .find(|&m| m == message)
-            .unwrap_or("Torrents.csv HTTP 请求失败"));
-    }
-    let invalid = "Torrents.csv 响应格式无效";
-    let d: Value = serde_json::from_slice(&bounded(&mut response).map_err(|_| invalid)?)
-        .map_err(|_| invalid)?;
-    d["torrents"].as_array().cloned().ok_or(invalid)
+    #[cfg(any(test, feature = "fixtures"))]
+    let url = url.as_str();
+    crate::network::retry_read(|| {
+        let mut response = crate::network::public_response(
+            client().get(url).query(&[("q", query), ("size", "100")]),
+        )
+        .map_err(|e| {
+            if e == "来源请求超时" {
+                "Torrents.csv 请求超时"
+            } else {
+                "Torrents.csv 无法连接索引服务"
+            }
+        })?;
+        if !response.status().is_success() {
+            let message = format!("Torrents.csv HTTP {}", response.status().as_u16());
+            return Err(INDEX_ERRORS
+                .iter()
+                .copied()
+                .find(|&m| m == message)
+                .unwrap_or("Torrents.csv HTTP 请求失败"));
+        }
+        let invalid = "Torrents.csv 响应格式无效";
+        let d: Value = serde_json::from_slice(&bounded(&mut response).map_err(|_| invalid)?)
+            .map_err(|_| invalid)?;
+        d["torrents"].as_array().cloned().ok_or(invalid)
+    })
 }
 fn private_pages(code: &str) -> Vec<Value> {
     let mut urls = vec![];
@@ -519,12 +582,7 @@ fn season_pack(show: &Value, title: &str) -> bool {
         return false;
     };
     let value = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
-    let number = value.parse::<i64>().unwrap_or_else(|_| {
-        "零一二三四五六七八九十"
-            .chars()
-            .position(|x| value.contains(x))
-            .unwrap_or(0) as i64
-    });
+    let number = season_number(value);
     if number != season
         || season_re.is_match(&title[c.get(1).or_else(|| c.get(2)).unwrap().end()..])
     {
@@ -630,7 +688,7 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     let mut packs = 0;
-    let mut unavailable = false;
+    let mut unavailable = None;
     for item in source {
         let title = catalog_title(&item);
         let mut matcher = show.clone();
@@ -677,9 +735,19 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
                     "https://itorrents.net/torrent/{}.torrent",
                     hash.to_ascii_uppercase()
                 );
-                let Ok(bytes) = crate::network::fetch(&url) else {
-                    unavailable = true;
-                    continue;
+                let bytes = match crate::network::manifest(&url) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        unavailable = Some(match e {
+                            "来源 HTTP 302，拒绝重定向" => "合集清单 HTTP 302，拒绝重定向",
+                            "来源 HTTP 404" => "合集清单 HTTP 404",
+                            "来源请求超时" => "合集清单请求超时",
+                            "来源连接失败" => "合集清单连接失败",
+                            other if INDEX_ERRORS.contains(&other) => other,
+                            _ => "合集清单暂时不可用",
+                        });
+                        continue;
+                    }
                 };
                 let Some(file) = crate::season_packs::manifest::complete_episode(
                     &bytes,
@@ -700,8 +768,10 @@ pub fn search(sources: crate::Sources, mode: &str, show: &mut Value) -> Result<V
         }
         out.push(v)
     }
-    if unavailable && out.is_empty() {
-        return Err("合集清单暂时不可用");
+    if let Some(error) = unavailable
+        && out.is_empty()
+    {
+        return Err(error);
     }
     Ok(out)
 }

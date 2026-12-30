@@ -1,7 +1,7 @@
 use crate::{
     Result,
     model::{self, PERSONAL, matches},
-    network::{self, client, fetch, text},
+    network::{self, client, fetch},
     num, remove, rows, s,
     season_packs::manifest,
 };
@@ -140,7 +140,13 @@ pub fn parse(data: &[u8]) -> Result<Vec<Value>> {
             static RANGE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"(?i)(?:\[|【|\s)([0-9]{1,3})\s*[-~～]\s*([0-9]{1,3})(?:\s*(?:END|FIN|全集|合集))?(?:\]|】|\s|$)").unwrap()
             });
-            if let Some(c) = RANGE.captures(s(&release["title"])) {
+            static SEASON: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"(?i)\bs(?:eason)?\s*$").unwrap());
+            let title = s(&release["title"]);
+            if let Some(c) = RANGE
+                .captures_iter(title)
+                .find(|c| !SEASON.is_match(&title[..c.get(1).unwrap().start()]))
+            {
                 let start = c[1].parse::<i64>().unwrap_or(0);
                 let end = c[2].parse::<i64>().unwrap_or(0);
                 if start > 0 && end > start && end - start < 100 {
@@ -187,7 +193,8 @@ pub fn quality_episode(mut release: Value, season: i64, target: i64) -> Result<O
     {
         return Ok(None);
     }
-    let Some(file) = manifest::anime_episode(&fetch(url)?, season, first, last, target) else {
+    let Some(file) = manifest::anime_episode(&network::manifest(url)?, season, first, last, target)
+    else {
         return Ok(None);
     };
     if mikan
@@ -251,20 +258,24 @@ pub fn mikan(show: &Value) -> Result<Vec<Value>> {
         result => result,
     }
 }
+fn mikan_page(request: impl Fn() -> reqwest::blocking::RequestBuilder) -> Result<String> {
+    String::from_utf8(network::retry_read(|| network::public_bytes(request()))?)
+        .map_err(|_| "来源内容无效")
+}
 fn mikan_search(show: &Value, title: &str) -> Result<Vec<Value>> {
     let base = "https://mikanani.me";
-    let page = text(
+    let page = mikan_page(|| {
         client()
             .get(format!("{base}/Home/Search"))
-            .query(&[("searchstr", title)]),
-    )?;
+            .query(&[("searchstr", title)])
+    })?;
     for c in Regex::new(r#"/Home/Bangumi/(\d+)"#)
         .unwrap()
         .captures_iter(&page)
         .take(5)
     {
         let mid = &c[1];
-        let doc = text(client().get(format!("{base}/Home/Bangumi/{mid}")))?;
+        let doc = mikan_page(|| client().get(format!("{base}/Home/Bangumi/{mid}")))?;
         if matches(
             &format!(
                 r#"https?://(?:bgm\.tv|bangumi\.tv|chii\.in)/subject/{}[/"]"#,
@@ -272,7 +283,9 @@ fn mikan_search(show: &Value, title: &str) -> Result<Vec<Value>> {
             ),
             &doc,
         ) {
-            let mut result = parse(&fetch(&format!("{base}/RSS/Bangumi?bangumiId={mid}"))?)?;
+            let mut result = parse(&network::public_feed(&format!(
+                "{base}/RSS/Bangumi?bangumiId={mid}"
+            ))?)?;
             result.retain(|r| {
                 matches(
                     r"^https://mikanani\.me/Download/[0-9]+/[a-fA-F0-9]{40}\.torrent$",
@@ -328,6 +341,8 @@ pub fn releases(params: Option<&Value>, show: &Value) -> (Vec<Value>, Vec<String
         let bgm = num(&show["bgm"]);
         let fetched = if url == PERSONAL {
             params.ok_or("请先连接个人 RSS").and_then(personal)
+        } else if url == model::feed(bgm) {
+            network::public_feed(url).and_then(|data| parse(&data))
         } else {
             fetch(url).and_then(|data| parse(&data))
         };
@@ -345,7 +360,9 @@ pub fn releases(params: Option<&Value>, show: &Value) -> (Vec<Value>, Vec<String
                 Err(e) => errors.push(format!("蜜柑 · {e}")),
             }
         }
-        if automatic {
+        // A verified split-season link already supplies both numbering systems.
+        // Do not apply an inferred group offset a second time.
+        if automatic && show["_qualitySplit"] != true {
             if bgm > 0
                 && (url == PERSONAL || url == model::feed(bgm))
                 && let Ok(map) = network::read(

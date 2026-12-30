@@ -483,3 +483,48 @@ pub fn quality_aliases_are_bound_to_the_correct_subject_and_season() {
         assert!(!season_pack(&show, bad), "{bad}");
     }
 }
+
+#[cfg_attr(test, test)]
+pub fn explicit_season_singles_never_trigger_pack_lookups() {
+    let show =
+        json!({"kind":"series","title":"Re：从零开始的异世界生活","season":3,"_qualityEpisode":1});
+    for tag in ["第三季 - 06", "第三季 第06集", "Season 3 - 06", "S03 - 06"] {
+        let title = format!(
+            "[Up to 21°C] Re：从零开始的异世界生活 {tag} (B-Global 3840x2160 HEVC AAC MKV)"
+        );
+        assert_eq!(number(&show, &title), Some(6), "{tag}");
+        assert!(!season_pack(&show, &title));
+    }
+    for tag in [
+        "第二季 - 06",
+        "第三季 - 06~12",
+        "第三季 - 720p",
+        "第三季 - 1080p",
+    ] {
+        assert_eq!(
+            number(&show, &format!("Re：从零开始的异世界生活 {tag}")),
+            None
+        );
+    }
+    assert!(season_pack(
+        &show,
+        "[Group][Re：从零开始的异世界生活 第三季][01-24TV全集+SP]"
+    ));
+}
+
+#[cfg_attr(test, test)]
+pub fn mikan_distinguishes_season_from_range_start() {
+    for (suffix, ep, range) in [
+        ("Season 2 - 12 [1080p]", 12, None),
+        ("Season 2 [01-12]", 1, Some("1-12")),
+        ("S 2 - 07 [1080p]", 7, None),
+    ] {
+        let xml = format!(
+            "<rss><channel><item><title>Demo {suffix}</title><link>https://mikanani.me/Download/1/{}.torrent</link></item></channel></rss>",
+            "a".repeat(40)
+        );
+        let rows = crate::feeds::parse(xml.as_bytes()).unwrap();
+        assert_eq!(rows[0]["ep"], ep);
+        assert_eq!(rows[0]["episodeRange"].as_str(), range);
+    }
+}
