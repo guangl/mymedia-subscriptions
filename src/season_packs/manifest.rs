@@ -3,6 +3,7 @@ use crate::{
     num, releases,
     torrent::{skip, torrent_hash},
 };
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -53,10 +54,13 @@ pub fn safe(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-pub fn parse(data: &[u8], hash: &str, show: &Value, names: &[String]) -> Option<Value> {
-    if torrent_hash(data)? != hash {
-        return None;
-    }
+struct FlatPack<'a> {
+    root: &'a str,
+    sizes: BTreeMap<&'a str, u64>,
+    videos: Vec<&'a str>,
+}
+
+fn flat(data: &[u8], count: i64) -> Option<FlatPack<'_>> {
     let mut info = dict(dict(data)?.get("info")?)?;
     if let Some(private) = info.remove("private")
         && integer(private)? != 0
@@ -92,7 +96,6 @@ pub fn parse(data: &[u8], hash: &str, show: &Value, names: &[String]) -> Option<
             _ => return None,
         }
     }
-    let count = num(&show["total"]);
     let pieces = info.get("pieces")?;
     let bytes = sizes.values().sum::<u64>().div_ceil(piece) * 20;
     if !pieces.starts_with(format!("{bytes}:").as_bytes())
@@ -108,6 +111,85 @@ pub fn parse(data: &[u8], hash: &str, show: &Value, names: &[String]) -> Option<
     {
         return None;
     }
+    Some(FlatPack {
+        root,
+        sizes,
+        videos,
+    })
+}
+
+// A range in the feed is advertised at the size of the entire torrent.
+// Accept bare episode numbers only in a consistent first-season sequence.
+pub(crate) fn anime_episode(
+    data: &[u8],
+    season: i64,
+    first: i64,
+    last: i64,
+    target: i64,
+) -> Option<Value> {
+    if first < 1 || !(first..=last).contains(&target) || last > 9999 {
+        return None;
+    }
+    let pack = flat(data, last - first + 1)?;
+    let marker = Regex::new(r"(?i)(?: - |[ ._-]S([0-9]{1,3})E)([0-9]{1,4})(?:v[0-9]+)?\b").unwrap();
+    let other_season =
+        Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]+|第[0-9]+季)(?:$|[^a-z0-9])")
+            .unwrap();
+    let sample = Regex::new(r"(?i)(?:^|[^a-z0-9])(?:sample|trailer|preview|ncop|nced|ova|sp|pv|样片|特典)(?:$|[^a-z0-9])").unwrap();
+    let mut prefix = None;
+    let mut numbers = BTreeSet::new();
+    let mut selected = None;
+    for (&name, &size) in &pack.sizes {
+        let path = Path::new(name);
+        if !crate::file_names::video(path) {
+            continue;
+        }
+        let stem = path.file_stem()?.to_str()?;
+        let mut matches = marker.captures_iter(stem);
+        let captures = matches.next()?;
+        let number = captures[2].parse::<i64>().ok()?;
+        let series = &stem[..captures.get(2)?.start()];
+        let suffix = &stem[captures.get(0)?.end()..];
+        if matches.next().is_some()
+            || sample.is_match(stem)
+            || other_season.is_match(stem)
+            || (captures.get(1).is_none() && !suffix.is_empty() && !suffix.starts_with(" ["))
+            || prefix.replace(series).is_some_and(|old| old != series)
+            || captures
+                .get(1)
+                .map_or("1", |m| m.as_str())
+                .parse::<i64>()
+                .ok()?
+                != season
+            || releases::episode(stem).is_some_and(|id| id != (season, number))
+            || !numbers.insert(number)
+        {
+            return None;
+        }
+        if number == target {
+            selected = Some(json!({
+                "path":format!("{}/{name}",pack.root), "size":size,
+                "digest":torrent_hash(data)?, "fileCount":pack.sizes.len(),
+                "season":season, "episode":target
+            }));
+        }
+    }
+    if !numbers.into_iter().eq(first..=last) {
+        return None;
+    }
+    selected
+}
+
+pub fn parse(data: &[u8], hash: &str, show: &Value, names: &[String]) -> Option<Value> {
+    if torrent_hash(data)? != hash {
+        return None;
+    }
+    let count = num(&show["total"]);
+    let FlatPack {
+        root,
+        sizes,
+        videos,
+    } = flat(data, count)?;
     for alias in names {
         let mut v = show.clone();
         v["title"] = json!(alias);

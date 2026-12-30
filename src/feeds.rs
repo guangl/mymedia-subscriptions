@@ -3,6 +3,7 @@ use crate::{
     model::{self, PERSONAL, matches},
     network::{self, client, fetch, text},
     num, remove, rows, s,
+    season_packs::manifest,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::DateTime;
@@ -10,7 +11,10 @@ use regex::Regex;
 use reqwest::Url;
 use roxmltree::Document;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 fn release_url(id: &str) -> Result<String> {
     if !matches(r"^o?rel_[A-Za-z0-9_-]{1,175}$", id) {
@@ -126,10 +130,51 @@ pub fn parse(data: &[u8]) -> Result<Vec<Value>> {
         } else {
             0
         };
-        output.push(json!({"published":DateTime::parse_from_rfc2822(field("pubDate")).map(|x|x.timestamp()).unwrap_or(0),"title":title,"url":url,"group":field("groupName"),"subtitle":field("subtitle"),"resolution":field("resolution"),"version":field("version"),"ep":ep,"bgm":bgm,"animeTitle":field("animeTitle"),"size":size}))
+        let mut release = json!({"published":DateTime::parse_from_rfc2822(field("pubDate")).map(|x|x.timestamp()).unwrap_or(0),"title":title,"url":url,"group":field("groupName"),"subtitle":field("subtitle"),"resolution":field("resolution"),"version":field("version"),"ep":ep,"bgm":bgm,"animeTitle":field("animeTitle"),"size":size});
+        if field("episodeKey").contains('-') {
+            release["episodeRange"] = json!(field("episodeKey"));
+        }
+        output.push(release)
     }
     Ok(output)
 }
+/// Resolve an AniBT range before a single-episode quality comparison.
+/// A missing result means the pack cannot be safely mapped to this episode.
+pub fn quality_episode(mut release: Value, season: i64, target: i64) -> Result<Option<Value>> {
+    static PACK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)合集|全集|\b(?:batch|complete|pack)\b|\[[0-9]{1,4}\s*[-~～]\s*[0-9]{1,4}\b",
+        )
+        .unwrap()
+    });
+    let range = s(&release["episodeRange"]);
+    if range.is_empty() {
+        return Ok((!PACK.is_match(s(&release["title"]))).then_some(release));
+    }
+    let Some((first, last)) = range
+        .split_once('-')
+        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+    else {
+        return Ok(None);
+    };
+    let url = s(&release["url"]);
+    if first != num(&release["ep"])
+        || !(first..=last).contains(&target)
+        || !matches(
+            r"^https://anibt\.net/api/(?:other-)?torrent/o?rel_[a-zA-Z0-9_-]{1,175}\.torrent$",
+            url,
+        )
+    {
+        return Ok(None);
+    }
+    let Some(file) = manifest::anime_episode(&fetch(url)?, season, first, last, target) else {
+        return Ok(None);
+    };
+    release["size"] = file["size"].clone();
+    release["episodeFile"] = file;
+    Ok(Some(release))
+}
+
 pub fn credentials(link: &str) -> Result<Value> {
     let err = "请粘贴 AniBT「我的订阅」生成的完整个人 RSS 链接";
     let u = Url::parse(link.trim()).map_err(|_| err)?;
