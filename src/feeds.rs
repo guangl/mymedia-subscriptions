@@ -13,7 +13,7 @@ use roxmltree::Document;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 fn release_url(id: &str) -> Result<String> {
@@ -161,7 +161,16 @@ pub fn parse(data: &[u8]) -> Result<Vec<Value>> {
 }
 /// Resolve an AniBT range before a single-episode quality comparison.
 /// A missing result means the pack cannot be safely mapped to this episode.
-pub fn quality_episode(mut release: Value, season: i64, target: i64) -> Result<Option<Value>> {
+pub fn quality_episode(release: Value, season: i64, target: i64) -> Result<Option<Value>> {
+    quality_episode_with(release, season, target, network::manifest)
+}
+
+pub fn quality_episode_with(
+    mut release: Value,
+    season: i64,
+    target: i64,
+    load: impl FnOnce(&str) -> Result<Arc<[u8]>>,
+) -> Result<Option<Value>> {
     static PACK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)合集|全集|\b(?:batch|complete|pack)\b|\[[0-9]{1,4}\s*[-~～]\s*[0-9]{1,4}\b",
@@ -193,8 +202,7 @@ pub fn quality_episode(mut release: Value, season: i64, target: i64) -> Result<O
     {
         return Ok(None);
     }
-    let Some(file) = manifest::anime_episode(&network::manifest(url)?, season, first, last, target)
-    else {
+    let Some(file) = manifest::anime_episode(&load(url)?, season, first, last, target) else {
         return Ok(None);
     };
     if mikan

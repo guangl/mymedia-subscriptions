@@ -1,7 +1,7 @@
-use super::{ManifestCache, client, fetch, public, public_feed, text, tmdb, validate_addresses};
+use super::{client, fetch, public, public_feed, text, tmdb, validate_addresses};
 use crate::support::{with_env, with_http};
 use axum::http::Response;
-use std::sync::Arc;
+use std::{env::current_exe, net::TcpListener, process::Command, time::Duration};
 
 #[cfg_attr(test, test)]
 pub fn rejects_private_reserved_and_mixed_dns_answers() {
@@ -125,10 +125,87 @@ pub fn public_reads_retry_transient_failures_once_and_stop_at_redirects() {
             || assert_eq!(public_feed("https://example.org/test"), expected),
         );
     }
-    let cache = ManifestCache::default();
-    assert!(cache.read("a", || Err("来源请求超时")).is_err());
-    let data = cache.read("a", || Ok(Arc::from([1]))).unwrap();
-    assert!(Arc::ptr_eq(&data, &cache.read("a", || panic!()).unwrap()));
-    assert!(cache.read("b", || Err("来源 HTTP 404")).is_err());
-    assert_eq!(cache.read("b", || panic!()), Err("来源 HTTP 404"));
+    let mut n = 0;
+    with_http(
+        move |_| {
+            n += 1;
+            Ok(Response::new(format!("d{n}e")).into())
+        },
+        || {
+            for value in [b"d1e", b"d2e"] {
+                assert_eq!(&*super::manifest("https://example.org/a").unwrap(), value);
+            }
+        },
+    );
+}
+
+#[cfg_attr(test, test)]
+pub fn public_reads_distinguish_status_and_manifest_errors() {
+    for (status, message) in [
+        (301, "来源重定向，未跟随"),
+        (403, "来源 HTTP 403"),
+        (404, "来源 HTTP 404"),
+        (500, "来源请求失败"),
+        (502, "来源 HTTP 502"),
+        (504, "来源 HTTP 504"),
+    ] {
+        with_http(
+            move |_| Ok(Response::builder().status(status).body("").unwrap().into()),
+            || {
+                assert_eq!(
+                    super::public_bytes(client().get("https://example.org")),
+                    Err(message)
+                )
+            },
+        );
+    }
+    for invalid in ["html", "dincomplete!"] {
+        with_http(
+            move |_| Ok(Response::new(invalid).into()),
+            || {
+                assert_eq!(
+                    super::manifest("https://example.org/a"),
+                    Err("合集清单格式无效")
+                )
+            },
+        );
+    }
+}
+
+#[cfg_attr(test, test)]
+pub fn runtime_translates_local_transport_failures() {
+    // Run only this test in runtime mode, leaving parallel provider fixtures isolated.
+    if !crate::support::runtime() {
+        let child = Command::new(current_exe().unwrap())
+            .args([
+                "--exact",
+                "network::tests::runtime_translates_local_transport_failures",
+            ])
+            .env("MYMEDIA_TEST_RUNTIME", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let timeout = client().get(&url).timeout(Duration::from_millis(100));
+    assert_eq!(super::public_response(timeout).unwrap_err(), "来源请求超时");
+    drop(listener);
+    assert_eq!(
+        super::public_response(client().get(&url)).unwrap_err(),
+        "来源连接失败"
+    );
+    assert_eq!(
+        super::send(client().get(&url)).unwrap_err(),
+        "来源暂时不可用"
+    );
+    assert_eq!(
+        super::public_response(client().get("invalid")).unwrap_err(),
+        "来源暂时不可用"
+    );
 }

@@ -7,11 +7,10 @@ use reqwest::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    sync::{Arc, LazyLock, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, LazyLock},
+    time::Duration,
 };
 
 // A host build denies provider I/O before URL parsing, DNS or transport selection.
@@ -143,74 +142,12 @@ pub(crate) fn public_feed(address: &str) -> Result<Vec<u8>> {
     retry_read(|| pinned_get(address, public_bytes))
 }
 
-// Share only allowlisted public torrent metadata. One lock per URL keeps
-// unrelated lookups independent. Every caller must still verify the manifest.
-type Manifest = Result<Arc<[u8]>>;
-type Slot = Arc<Mutex<Option<(Instant, Manifest)>>>;
-#[derive(Default)]
-struct ManifestCache(Mutex<HashMap<String, Slot>>);
-impl ManifestCache {
-    fn read(&self, url: &str, load: impl FnOnce() -> Manifest) -> Manifest {
-        let slot = {
-            let mut entries = self.0.lock().unwrap();
-            if entries.len() >= 16 && !entries.contains_key(url) {
-                entries.retain(|_, v| {
-                    Arc::strong_count(v) > 1
-                        || v.lock()
-                            .unwrap()
-                            .as_ref()
-                            .is_some_and(|(until, _)| *until > Instant::now())
-                });
-                if entries.len() >= 16 {
-                    if let Some(key) = entries
-                        .iter()
-                        .find(|(_, v)| Arc::strong_count(v) == 1)
-                        .map(|(k, _)| k.clone())
-                    {
-                        entries.remove(&key);
-                    } else {
-                        drop(entries);
-                        return load();
-                    }
-                }
-            }
-            entries.entry(url.to_owned()).or_default().clone()
-        };
-        let mut cached = slot.lock().unwrap();
-        if let Some((until, data)) = cached.as_ref()
-            && *until > Instant::now()
-        {
-            return data.clone();
-        }
-        let data = load();
-        let ttl = match &data {
-            Ok(_) => 600,
-            Err(
-                "来源 HTTP 302，拒绝重定向"
-                | "来源重定向，未跟随"
-                | "来源 HTTP 404"
-                | "来源 HTTP 429，已限流",
-            ) => 60,
-            Err(_) => 0,
-        };
-        *cached = (ttl > 0).then(|| (Instant::now() + Duration::from_secs(ttl), data.clone()));
-        data
+pub(crate) fn manifest(url: &str) -> Result<Arc<[u8]>> {
+    let bytes = public_feed(url)?;
+    if !bytes.starts_with(b"d") || !bytes.ends_with(b"e") {
+        return Err("合集清单格式无效");
     }
-}
-pub(crate) fn manifest(url: &str) -> Manifest {
-    static CACHE: LazyLock<ManifestCache> = LazyLock::new(ManifestCache::default);
-    let load = || {
-        let bytes = public_feed(url)?;
-        if !bytes.starts_with(b"d") || !bytes.ends_with(b"e") {
-            return Err("合集清单格式无效");
-        }
-        Ok(Arc::from(bytes))
-    };
-    #[cfg(any(test, feature = "fixtures"))]
-    if crate::support::mocking() {
-        return load();
-    }
-    CACHE.read(url, load)
+    Ok(Arc::from(bytes))
 }
 
 pub fn send(req: RequestBuilder) -> Result<Response> {

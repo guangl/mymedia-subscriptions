@@ -71,7 +71,7 @@ impl Query {
             }
             Self::Torrent(input) => feeds::torrent(&input)?,
             Self::Payload(url) => {
-                let raw = network::fetch(&url)?;
+                let raw = network::public_feed(&url)?;
                 torrent::torrent_hash(&raw).ok_or("种子内容无效")?;
                 json!(STANDARD.encode(raw))
             }

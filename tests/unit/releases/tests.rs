@@ -2,7 +2,11 @@ use super::{
     aliases, anime_score, height, indexed, number, private_index, private_pages, rank, search,
     season_pack, sensitive, tokyo,
 };
-use crate::support::{reply, with_env, with_http};
+use crate::{
+    season_packs::manifest::tests::two_episodes,
+    support::{reply, with_env, with_http},
+    torrent::torrent_hash,
+};
 use axum::http::Response;
 use serde_json::{Value, json};
 use std::fs;
@@ -479,6 +483,9 @@ pub fn quality_aliases_are_bound_to_the_correct_subject_and_season() {
         "Overlord S03",
         "Overlord S04 S05",
         "Overlord S04 Movie",
+        "Overlord",
+        "Overlord S04 token=123",
+        &"x".repeat(1025),
     ] {
         assert!(!season_pack(&show, bad), "{bad}");
     }
@@ -499,6 +506,8 @@ pub fn explicit_season_singles_never_trigger_pack_lookups() {
         "第二季 - 06",
         "第三季 - 06~12",
         "第三季 - 720p",
+        "第三季 - 720",
+        "第三季 - 480",
         "第三季 - 1080p",
     ] {
         assert_eq!(
@@ -517,6 +526,9 @@ pub fn mikan_distinguishes_season_from_range_start() {
     for (suffix, ep, range) in [
         ("Season 2 - 12 [1080p]", 12, None),
         ("Season 2 [01-12]", 1, Some("1-12")),
+        ("Season 2 [00-12]", 0, None),
+        ("Season 2 [12-01]", 0, None),
+        ("Season 2 [01-101]", 0, None),
         ("S 2 - 07 [1080p]", 7, None),
     ] {
         let xml = format!(
@@ -526,5 +538,153 @@ pub fn mikan_distinguishes_season_from_range_start() {
         let rows = crate::feeds::parse(xml.as_bytes()).unwrap();
         assert_eq!(rows[0]["ep"], ep);
         assert_eq!(rows[0]["episodeRange"].as_str(), range);
+    }
+}
+
+#[cfg_attr(test, test)]
+pub fn filters_aliases_and_bounds_the_number_of_queries() {
+    let doc = json!({"id":88, "type":2, "infobox":[
+        {"key":"作者","value":"Unrelated"},
+        {"key":"别名","value":[{"v":"Show: Winter"},{"v":"中文: Star"},{"v":"Blue Lake: Dawn"},{"v":"blue lake"},{"v":"123"},{"v":"Title"},{"v":"Final"},{"v":"Too Many"}]}
+    ]});
+    assert!(aliases(&json!({}), &doc).is_empty());
+    let mut show = json!({"_qualityBgm":88, "season":2, "qualityTitle":"123"});
+    assert_eq!(
+        aliases(&show, &doc),
+        [
+            "Show: Winter",
+            "中文: Star",
+            "Blue Lake: Dawn",
+            "Blue Lake",
+            "Title",
+            "Final"
+        ]
+    );
+    show["season"] = json!(1);
+    show["qualityTitle"] = json!("中文 第一季");
+    show["qualityOriginal"] = json!("Blue Lake");
+    let mut alternate =
+        json!({"id":88,"type":1,"infobox":[{"key":"英文名","value":"Different Lake: Dawn"}]});
+    assert_eq!(aliases(&show, &alternate), ["中文 第一季", "Blue Lake"]);
+    alternate["type"] = json!(2);
+    assert_eq!(
+        aliases(&show, &alternate),
+        ["中文 第一季", "Blue Lake", "Different Lake: Dawn"]
+    );
+}
+
+#[cfg_attr(test, test)]
+pub fn verified_alias_selects_just_the_requested_file_and_limits_pack_lookups() {
+    let manifest = two_episodes("Show S02E01", "Show S02E02");
+    let hash = torrent_hash(&manifest).unwrap();
+    let expected_hash = hash.clone();
+    with_http(
+        move |req| match req.url().host_str().unwrap() {
+            "api.bgm.tv" => {
+                reply(json!({"id":42,"type":2,"infobox":[{"key":"英文名","value":"Show"}]}))
+            }
+            "torrents-csv.com" => {
+                let q = req.url().query_pairs().next().unwrap().1;
+                if q == "作品" {
+                    return reply(json!({"torrents":[]}));
+                }
+                assert_eq!(q, "Show S02E02");
+                let mut hits = vec![];
+                for (id, seeds) in [
+                    ("a".repeat(40), 0),
+                    ("b".repeat(40), 1),
+                    ("c".repeat(40), 1),
+                    ("d".repeat(40), 1),
+                    (hash.clone(), 3),
+                    ("e".repeat(40), 1),
+                ] {
+                    hits.push(json!({"name":"Show S02 [1080p]","infohash":id,"seeders":seeds,"size_bytes":5000000}));
+                }
+                reply(json!({"torrents":hits}))
+            }
+            "itorrents.net" => {
+                let path = req.url().path();
+                if path.starts_with("/torrent/B") {
+                    return Err("来源 HTTP 404");
+                }
+                if path.starts_with("/torrent/C") {
+                    return Ok(Response::new("de").into());
+                }
+                assert!(
+                    path.starts_with("/torrent/D")
+                        || path == format!("/torrent/{}.torrent", hash.to_ascii_uppercase())
+                );
+                Ok(Response::new(manifest.clone()).into())
+            }
+            _ => panic!("{}", req.url()),
+        },
+        || {
+            let mut show = json!({"kind":"series","title":"作品","season":2,"_qualityBgm":42,"_qualityEpisode":2});
+            let hits = search(crate::Sources::default(), "", &mut show).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["matchName"], "Show");
+            assert_eq!(hits[0]["episodeFile"]["digest"], expected_hash);
+            assert_eq!(hits[0]["episodeFile"]["path"], "Show/Show S02E02.mkv");
+            assert_eq!(hits[0]["size"], 1_234_567);
+        },
+    );
+}
+
+#[cfg_attr(test, test)]
+pub fn translates_pack_and_index_failures_without_leaking_transport_details() {
+    with_http(
+        |_| Err("来源请求超时"),
+        || assert_eq!(indexed("Show"), Err("Torrents.csv 请求超时")),
+    );
+    for (error, message) in [
+        ("来源 HTTP 302，拒绝重定向", "合集清单 HTTP 302，拒绝重定向"),
+        ("来源 HTTP 404", "合集清单 HTTP 404"),
+        ("来源请求超时", "合集清单请求超时"),
+        ("来源连接失败", "合集清单连接失败"),
+        ("来源 HTTP 403", "来源 HTTP 403"),
+        ("private details", "合集清单暂时不可用"),
+    ] {
+        with_http(
+            move |req| match req.url().host_str().unwrap() {
+                "torrents-csv.com" => {
+                    reply(json!({"torrents":[{"name":"Show S02","infohash":"f".repeat(40)}]}))
+                }
+                "itorrents.net" => Err(error),
+                _ => panic!("{}", req.url()),
+            },
+            || {
+                let mut show =
+                    json!({"kind":"series","title":"Show","season":2,"_qualityEpisode":1});
+                assert_eq!(
+                    search(crate::Sources::default(), "", &mut show),
+                    Err(message)
+                );
+            },
+        );
+    }
+}
+
+#[cfg_attr(test, test)]
+pub fn split_season_preserves_verified_feed_episode() {
+    for split in [true, false] {
+        with_http(
+            move |req| match req.url().path() {
+                "/rss/anime.xml" => {
+                    let rss = "<rss><channel><item><episode>13</episode></item></channel></rss>";
+                    Ok(Response::new(rss).into())
+                }
+                "/Home/Search" => Ok(Response::new("empty").into()),
+                "/api/anime/groups" if !split => reply(json!({"data":{"seriesNumberMap":[
+                    {"seriesFrom":13,"seriesTo":24,"episodeFrom":1}
+                ]}})),
+                _ => panic!("{}", req.url()),
+            },
+            || {
+                let show = json!({"title":"Show","bgm":42,"automatic":true,"_qualitySplit":split,"feeds":[{"url":crate::model::feed(42)}]});
+                let (rows, errors) = crate::feeds::releases(None, &show);
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(rows[0]["ep"], if split { 13 } else { 1 });
+            },
+        );
     }
 }
