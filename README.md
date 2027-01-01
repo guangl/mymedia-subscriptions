@@ -15,6 +15,8 @@
 
 ## 只读查询端点
 
+升级时先更新查询服务，再更新主服务。调度器用 `FeedReport` 区分主来源错误和辅助来源警告。原有的 `Feeds` 查询保留两项返回值，供旧版主服务和画质比较使用。蜜柑仅核对前五个不同的有效番剧编号，跳过未归类的零编号，并按 Bangumi 条目核实季度。
+
 片屿通过 `MYMEDIA_DISCOVERY_URL` 和 `MYMEDIA_DISCOVERY_TOKEN` 调用本服务的 `Execute`。操作 `query` 接收[单次查询](src/discovery.rs)。独立构建只需本仓库。单独调试时设置至少 16 个字符的 `TOKEN`，执行 `cargo run --locked --bin mymedia-discovery`。默认只监听 `127.0.0.1:8879`。使用 Bearer 认证，通过 `SubscriptionsService.Execute` 调用 `capabilities`、`discover`、`original`、`seasons`、`torrent` 或电影和剧集的 `resources`。
 
 旧的有状态服务和查询端点用途不同。请勿用查询镜像覆盖已保存订阅的旧容器，也不要将它用作 `MYMEDIA_SUBSCRIPTIONS_URL`。切换前停止旧调度器，备份整个状态目录并挂载到片屿主服务。移除旧的订阅地址和令牌。主服务 v41 使用 PostgreSQL 保存调度和下载状态。用 `MYMEDIA_SUBSCRIPTIONS_STATE` 指向原状态文件的绝对路径，执行主服务的 `--import-subscriptions`，核对后改用 `MYMEDIA_SUBSCRIPTIONS_ENABLED=1`。

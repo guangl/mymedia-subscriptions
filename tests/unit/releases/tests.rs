@@ -3,6 +3,7 @@ use super::{
     season_pack, sensitive, tokyo,
 };
 use crate::{
+    feeds::mikan,
     season_packs::manifest::tests::two_episodes,
     support::{reply, with_env, with_http},
     torrent::torrent_hash,
@@ -519,6 +520,59 @@ pub fn explicit_season_singles_never_trigger_pack_lookups() {
         &show,
         "[Group][Re：从零开始的异世界生活 第三季][01-24TV全集+SP]"
     ));
+}
+
+#[cfg_attr(test, test)]
+pub fn mikan_counts_only_distinct_valid_candidates() {
+    let show = json!({"title":"Demo","bgm":42});
+    with_http(
+        |req| match req.url().path() {
+            "/Home/Search" => Ok(Response::new(
+                r#"{"bangumiUrl":"https://mikanani.me/Home/Bangumi/0"}
+                /Home/Bangumi/31 /Home/Bangumi/031 /Home/Bangumi/31
+                /Home/Bangumi/12 /Home/Bangumi/55 /Home/Bangumi/7
+                <a href="/Home/Bangumi/8">Demo</a> /Home/Bangumi/6"#,
+            )
+            .into()),
+            "/Home/Bangumi/31" | "/Home/Bangumi/12" | "/Home/Bangumi/55" | "/Home/Bangumi/7" => {
+                Ok(Response::new("https://bgm.tv/subject/421/").into())
+            }
+            "/Home/Bangumi/8" => Ok(Response::new("https://bgm.tv/subject/42/").into()),
+            "/RSS/Bangumi" => {
+                assert_eq!(req.url().query(), Some("bangumiId=8"));
+                Ok(Response::new(format!(
+                    "<rss><channel><item><title>Demo</title><link>https://mikanani.me/Download/1/{}.torrent</link></item></channel></rss>",
+                    "a".repeat(40)
+                ))
+                .into())
+            }
+            path => panic!("unexpected lookup: {path}"),
+        },
+        || {
+            let items = mikan(&show).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["title"], "Demo");
+            assert!(mikan(&json!({"title":"Demo","bgm":43})).unwrap().is_empty());
+        },
+    );
+    with_http(
+        |req| {
+            assert_eq!(req.url().path(), "/Home/Search");
+            Ok(Response::new(
+                "/Home/Bangumi/0 /Home/Bangumi/000 /Home/Bangumi/-3 /Home/Bangumi/5x /Home/Bangumi/18446744073709551616",
+            )
+            .into())
+        },
+        || assert!(mikan(&show).unwrap().is_empty()),
+    );
+    with_http(
+        |req| match req.url().path() {
+            "/Home/Search" => Ok(Response::new("/Home/Bangumi/8").into()),
+            "/Home/Bangumi/8" => Ok(Response::builder().status(302).body("").unwrap().into()),
+            path => panic!("unexpected lookup: {path}"),
+        },
+        || assert_eq!(mikan(&show), Err("来源 HTTP 302，拒绝重定向")),
+    );
 }
 
 #[cfg_attr(test, test)]

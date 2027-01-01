@@ -23,6 +23,7 @@ pub enum Query {
     Credits(Value, bool, Value),
     Personal(Value),
     Feeds(Option<Value>, Value),
+    FeedReport(Option<Value>, Value),
     Resources(String, Value),
     Quality(Value, i64, i64),
     Pack(Value),
@@ -56,6 +57,7 @@ impl Query {
             }
             Self::Personal(params) => json!(feeds::personal(&params)?),
             Self::Feeds(personal, show) => json!(feeds::releases(personal.as_ref(), &show)),
+            Self::FeedReport(personal, show) => json!(feeds::feed_report(personal.as_ref(), &show)),
             Self::Resources(mode, mut show) => {
                 let data = releases::search(sources, &mode, &mut show)?;
                 json!((data, &show["_english"]))

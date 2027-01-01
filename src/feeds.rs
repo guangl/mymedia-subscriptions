@@ -10,9 +10,11 @@ use chrono::DateTime;
 use regex::Regex;
 use reqwest::Url;
 use roxmltree::Document;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
     sync::{Arc, LazyLock},
 };
 
@@ -277,12 +279,16 @@ fn mikan_search(show: &Value, title: &str) -> Result<Vec<Value>> {
             .get(format!("{base}/Home/Search"))
             .query(&[("searchstr", title)])
     })?;
-    for c in Regex::new(r#"/Home/Bangumi/(\d+)"#)
-        .unwrap()
+    // Unassigned releases link to /Home/Bangumi/0, which redirects to the homepage.
+    static SUBJECT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"/Home/Bangumi/([0-9]+)(?:["'/?#<>\s]|$)"#).unwrap());
+    let mut seen = BTreeSet::new();
+    for mid in SUBJECT
         .captures_iter(&page)
+        .filter_map(|c| c[1].parse::<NonZeroU64>().ok())
+        .filter(|id| seen.insert(*id))
         .take(5)
     {
-        let mid = &c[1];
         let doc = mikan_page(|| client().get(format!("{base}/Home/Bangumi/{mid}")))?;
         if matches(
             &format!(
@@ -341,9 +347,24 @@ pub fn normalize(rows: &mut [Value]) {
         }
     }
 }
+#[derive(Serialize, Deserialize)]
+pub struct FeedReport {
+    pub items: Vec<Value>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+// Preserve the original read for quality comparisons and older controllers.
 pub fn releases(params: Option<&Value>, show: &Value) -> (Vec<Value>, Vec<String>) {
+    let mut report = feed_report(params, show);
+    report.errors.extend(report.warnings);
+    (report.items, report.errors)
+}
+
+pub fn feed_report(params: Option<&Value>, show: &Value) -> FeedReport {
     let mut all = vec![];
     let mut errors = vec![];
+    let mut primary_ok = false;
     for (i, f) in rows(&show["feeds"]).iter().enumerate() {
         let url = s(&f["url"]);
         let bgm = num(&show["bgm"]);
@@ -354,6 +375,10 @@ pub fn releases(params: Option<&Value>, show: &Value) -> (Vec<Value>, Vec<String
         } else {
             fetch(url).and_then(|data| parse(&data))
         };
+        // A parsed but empty primary feed is normal before the season premieres.
+        if i == 0 {
+            primary_ok = fetched.is_ok();
+        }
         let mut list = fetched.unwrap_or_else(|e| {
             errors.push(format!("来源 {} · {e}", i + 1));
             vec![]
@@ -399,5 +424,14 @@ pub fn releases(params: Option<&Value>, show: &Value) -> (Vec<Value>, Vec<String
             all.push(r)
         }
     }
-    (all, errors)
+    let warnings = if primary_ok {
+        std::mem::take(&mut errors)
+    } else {
+        vec![]
+    };
+    FeedReport {
+        items: all,
+        errors,
+        warnings,
+    }
 }
