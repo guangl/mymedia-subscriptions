@@ -108,6 +108,23 @@ pub fn normalize_feeds(v: &mut Value) -> Result<()> {
     }
     Ok(())
 }
+// One Bangumi subject, one release number and one explicit archive slot.
+// A series-wide feed or a correction would break that correspondence.
+pub fn single_special(v: &Value) -> bool {
+    v["kind"] == "anime"
+        && v["season"] == 0
+        && v["total"] == 1
+        && matches!(v["start"].as_i64(), Some(1..=5000))
+        && v["end"] == v["start"]
+        && matches!(rows(&v["feeds"]), [f] if f["offset"] == 0
+            && v["bgm"].as_i64().is_some_and(|id| id > 0 && f["url"] == feed(id)))
+        && v.get("corrections")
+            .is_none_or(|rules| rules.as_object().is_some_and(|m| m.is_empty()))
+        && ["renew", "upgrade"]
+            .iter()
+            .all(|k| v.get(*k).is_none_or(|flag| flag == false))
+}
+
 pub fn validate(v: &Value) -> Result<()> {
     let title = s(&v["title"]);
     if title.trim() != title
@@ -115,7 +132,7 @@ pub fn validate(v: &Value) -> Result<()> {
         || title.chars().any(char::is_control)
         || !(1..=200).contains(&title.chars().count())
         || title.contains(['/', '\\'])
-        || !(1..=999).contains(&num(&v["season"]))
+        || !(1..=999).contains(&num(&v["season"])) && !single_special(v)
         || !(0..=5000).contains(&num(&v["total"]))
         || !v["enabled"].is_boolean()
         || !v["skip"].is_array()

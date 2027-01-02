@@ -365,6 +365,7 @@ pub fn feed_report(params: Option<&Value>, show: &Value) -> FeedReport {
     let mut all = vec![];
     let mut errors = vec![];
     let mut primary_ok = false;
+    let special = model::single_special(show);
     for (i, f) in rows(&show["feeds"]).iter().enumerate() {
         let url = s(&f["url"]);
         let bgm = num(&show["bgm"]);
@@ -383,10 +384,12 @@ pub fn feed_report(params: Option<&Value>, show: &Value) -> FeedReport {
             errors.push(format!("来源 {} · {e}", i + 1));
             vec![]
         });
-        if url == PERSONAL {
+        if url == PERSONAL || special {
             list.retain(|r| r["bgm"] == bgm)
         }
-        let automatic = show["automatic"] == true && num(&f["offset"]) == 0;
+        // A special can share its title with the main series. Never supplement
+        // its dedicated subject feed or infer another numbering scheme.
+        let automatic = !special && show["automatic"] == true && num(&f["offset"]) == 0;
         if automatic && i == 0 && url == model::feed(bgm) {
             match mikan(show) {
                 Ok(extra) => list.extend(extra),

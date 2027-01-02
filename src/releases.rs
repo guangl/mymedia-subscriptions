@@ -1,7 +1,7 @@
 use crate::{
     Result,
     catalog::{english, terms},
-    model::{code, matches, pattern},
+    model::{code, matches, pattern, single_special},
     network::{bounded, client, read, text},
     num, rows, s,
     torrent::{digest, magnet},
@@ -182,10 +182,13 @@ pub fn number(v: &Value, raw: &str) -> Option<i64> {
 }
 pub fn anime_score(show: &Value, r: &Value) -> Result<i64> {
     let title = s(&r["title"]);
+    let special = single_special(show);
     if matches(
-        r"(?i)\b(?:OVA|OAD|SP|NCOP|NCED)\b|剧场版|总集篇|\d+\.5\b|\d+\s*[-~]\s*\d+\]",
+        r"(?i)\b(?:NCOP|NCED)\b|剧场版|总集篇|\d+\.5\b|\d+\s*[-~]\s*\d+\]",
         title,
-    ) {
+    ) || !special && matches(r"(?i)\b(?:OVA|OAD|SP)\b", title)
+        || special && !r["episodeRange"].is_null()
+    {
         return Err("待确认集数或特别篇");
     }
     let n = num(&r["n"]);

@@ -3,7 +3,8 @@ use super::{
     season_pack, sensitive, tokyo,
 };
 use crate::{
-    feeds::mikan,
+    feeds::{feed_report, mikan},
+    model::{build, feed, single_special, validate},
     season_packs::manifest::tests::two_episodes,
     support::{reply, with_env, with_http},
     torrent::torrent_hash,
@@ -69,6 +70,96 @@ pub fn requires_one_complete_identified_episode_or_movie() {
 fn release(title: &str) -> Value {
     json!({"n":2,"title":title,"url":magnet("a"),"size":1048577})
 }
+
+fn special() -> Value {
+    build(
+        &json!({"kind":"anime","title":"Demo","automatic":true,"bgm":42,"season":0,
+            "start":35,"end":35,"total":1,"feeds":[{"url":feed(42)}],"exclude":[]}),
+        true,
+        false,
+    )
+    .unwrap()
+}
+
+#[cfg_attr(test, test)]
+pub fn season_zero_requires_one_explicit_special_and_its_own_subject_feed() {
+    let show = special();
+    assert!(single_special(&show));
+    assert_eq!(show["feeds"][0]["offset"], 0);
+    for change in [
+        json!({"kind":"series","ref":"tmdb:42"}),
+        json!({"season":null}),
+        json!({"total":2}),
+        json!({"start":0,"end":0}),
+        json!({"start":5001,"end":5001}),
+        json!({"end":36}),
+        json!({"bgm":0,"feeds":[{"url":feed(0),"offset":0}]}),
+        json!({"feeds":[]}),
+        json!({"feeds":[{"url":feed(1),"offset":0}]}),
+        json!({"feeds":[{"url":feed(42),"offset":1}]}),
+        json!({"feeds":[{"url":feed(42),"offset":0},{"url":feed(42),"offset":0}]}),
+        json!({"corrections":{"Demo":35}}),
+        json!({"renew":true}),
+        json!({"upgrade":true}),
+    ] {
+        let mut invalid = show.clone();
+        crate::merge(&mut invalid, change);
+        assert!(!single_special(&invalid), "{invalid}");
+        assert!(validate(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[cfg_attr(test, test)]
+pub fn special_keeps_subject_number_and_never_searches_the_main_series() {
+    with_http(
+        |req| {
+            assert_eq!(req.url().as_str(), feed(42));
+            Ok(Response::new(
+                "<rss><channel>
+                 <item><title>Demo SP 1080p</title><type>anime</type><bgmId>42</bgmId><episode>1</episode></item>
+                 <item><title>Demo 1080p</title><bgmId>43</bgmId><episode>1</episode></item>
+                 <item><title>Demo S01E01</title><episode>1</episode></item>
+                 </channel></rss>",
+            ).into())
+        },
+        || {
+            let report = feed_report(None, &special());
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+            assert_eq!(report.items.len(), 1);
+            assert_eq!(report.items[0]["ep"], 1);
+            assert_eq!(report.items[0]["title"], "Demo SP 1080p");
+        },
+    );
+}
+
+#[cfg_attr(test, test)]
+pub fn special_markers_do_not_bypass_other_episode_filters() {
+    let show = special();
+    let mut regular = show.clone();
+    regular["season"] = json!(1);
+    for marker in ["SP", "OVA", "OAD"] {
+        let mut row = release(&format!("Demo [{marker}] 1080p"));
+        row["n"] = json!(35);
+        assert!(anime_score(&show, &row).is_ok());
+        assert_eq!(anime_score(&regular, &row), Err("待确认集数或特别篇"));
+        row["episodeRange"] = json!("1-2");
+        assert!(anime_score(&show, &row).is_err());
+    }
+    for name in [
+        "SP NCOP 1080p",
+        "NCED 1080p",
+        "剧场版 1080p",
+        "总集篇 1080p",
+        "SP 720p",
+        "SP 合集 1080p",
+        "SP 1.5 1080p",
+    ] {
+        let mut row = release(name);
+        row["n"] = json!(35);
+        assert!(anime_score(&show, &row).is_err(), "{name}");
+    }
+}
+
 #[cfg_attr(test, test)]
 pub fn filters_ranges_specials_links_and_automatic_resolution() {
     let auto = json!({"automatic":true});

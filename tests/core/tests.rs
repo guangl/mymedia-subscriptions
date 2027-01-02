@@ -14,6 +14,26 @@ fn accepts_only_unambiguous_imports() {
     assert_eq!(prefetch(&show).unwrap().id, "55");
 }
 #[test]
+fn anime_receipts_use_the_resolved_episode_even_for_a_single_special() {
+    let mut state = json!({"shows":{"show":{"kind":"anime","season":0,"bgm":42,
+        "total":1,"start":35,"end":35}},
+        "jobs":{"tag":{"tag":"tag","key":"show","state":"完成","n":35}}});
+    let proof = json!([1, 2, 3, 4]);
+    let job = readiness::delivery(&state, "tag", &proof).unwrap();
+    assert_eq!(job.kind, "series");
+    assert_eq!(job.episode, Some((0, 35)));
+    state["jobs"]["tag"]["n"] = json!(1);
+    assert!(readiness::delivery(&state, "tag", &proof).is_none());
+    state["shows"]["show"]["kind"] = json!("series");
+    assert!(readiness::delivery(&state, "tag", &proof).is_none());
+    state["shows"]["show"] = json!({"kind":"anime","season":2});
+    assert_eq!(
+        readiness::delivery(&state, "tag", &proof).unwrap().episode,
+        Some((2, 1))
+    );
+}
+
+#[test]
 fn specials_keep_their_season_and_source() {
     let mut item =
         json!({"kind":"anime","ref":"bangumi:42","episode":"4","season":"00","genres":"Animation"});

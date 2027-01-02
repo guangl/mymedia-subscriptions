@@ -23,10 +23,17 @@ pub fn delivery(state: &Value, tag: &str, receipt: &Value) -> Option<Delivery> {
     }
     let episode = match kind {
         "movie" | "av" => None,
-        "series" => {
+        "series" | "anime" => {
             let season = show["season"].as_u64()?;
             let number = job["n"].as_u64()?;
-            if !(1..=999).contains(&season) || number == 0 {
+            let special = kind == "anime"
+                && season == 0
+                && show["total"] == 1
+                && show["start"] == number
+                && show["end"] == number
+                && number <= 5000
+                && show["bgm"].as_u64()? > 0;
+            if number == 0 || !special && !(1..=999).contains(&season) {
                 return None;
             }
             Some((season, number))
@@ -52,7 +59,7 @@ pub fn delivery(state: &Value, tag: &str, receipt: &Value) -> Option<Delivery> {
     Some(Delivery {
         tag: tag.to_owned(),
         prefix: format!("{device}:{inode}:{size}:{seconds}:{nanos}:"),
-        kind: kind.to_owned(),
+        kind: if kind == "anime" { "series" } else { kind }.to_owned(),
         episode,
     })
 }
